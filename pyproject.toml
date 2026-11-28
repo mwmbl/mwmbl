@@ -129,6 +129,10 @@ norecursedirs = ["rust-xgboost", "mwmbl_rank/vendor"]
 
 [tool.coverage.run]
 source = ["mwmbl"]
+# Measure the Python processes the tests start, such as the gunicorn master in
+# test_index_server_process.py and the index server it spawns. pytest-cov 7 no longer does
+# this itself.
+patch = ["subprocess"]
 omit = [
     "mwmbl/migrations/*",
     "mwmbl/asgi.py",
