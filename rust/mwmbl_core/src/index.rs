@@ -6,7 +6,6 @@
 //! while Python holds them.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -14,6 +13,7 @@ use std::io;
 use std::iter::zip;
 use std::os::unix::fs::FileExt;
 
+use itertools::Itertools;
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -301,9 +301,10 @@ pub fn write_index_page<T: Serialize>(
     Ok(num_stored)
 }
 
-/// The tokens to index a document under, with no repeats and in no particular order: the
+/// The tokens to index a document under, with no repeats, in the order first met: the
 /// first tokens of its title, URL and extract, and the bigrams of the first tokens of each.
-/// The same as `tokenize_document` in `mwmbl/indexer/index.py`.
+/// The same as `tokenize_document` in `mwmbl/indexer/index.py`. Which of a document's terms
+/// a page keeps it under, when several share the page, follows this order.
 #[must_use]
 pub fn tokenize_document(url: &str, title: &str, extract: &str) -> Vec<String> {
     let token_lists = [
@@ -311,11 +312,11 @@ pub fn tokenize_document(url: &str, title: &str, extract: &str) -> Vec<String> {
         tokenize(&prepare_url_for_tokenizing(url)),
         tokenize(extract),
     ];
-    let tokens: HashSet<String> = token_lists
+    token_lists
         .iter()
         .flat_map(|tokens| first_tokens_and_bigrams(tokens))
-        .collect();
-    tokens.into_iter().collect()
+        .unique()
+        .collect()
 }
 
 fn first_tokens_and_bigrams(tokens: &[String]) -> Vec<String> {

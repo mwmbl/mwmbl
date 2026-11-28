@@ -52,7 +52,7 @@ def prepare_url_for_tokenizing(url: str):
 def get_index_tokens(tokens):
     first_tokens = tokens[:NUM_FIRST_TOKENS]
     bigrams = get_bigrams(NUM_BIGRAMS, tokens)
-    return set(first_tokens + bigrams)
+    return first_tokens + bigrams
 
 
 def tokenize_document(url, title_cleaned, extract, score):
@@ -61,7 +61,11 @@ def tokenize_document(url, title_cleaned, extract, score):
     url_tokens = tokenize(prepared_url)
     extract_tokens = tokenize(extract)
     # print("Extract tokens", extract_tokens)
-    tokens = get_index_tokens(title_tokens) | get_index_tokens(url_tokens) | get_index_tokens(extract_tokens)
+    # Deduplicated in the order first met, not as a set: which of a document's terms a page
+    # keeps it under, when several share the page, follows this order, and the Rust indexer
+    # (mwmbl_core's tokenize_document) uses the same one.
+    index_tokens = get_index_tokens(title_tokens) + get_index_tokens(url_tokens) + get_index_tokens(extract_tokens)
+    tokens = dict.fromkeys(index_tokens)
     # doc = Document(title_cleaned, url, extract, score)
     # token_scores = {token: score_result([token], doc, True) for token in tokens}
     # high_scoring_tokens = [k for k, v in token_scores.items() if v > 0.5]

@@ -130,10 +130,10 @@ bytes. A caller's write therefore resets it, as Python's locked `page()` does to
 `IndexClient` wraps the endpoints and returns the same `IndexedDocuments` and `Counter`
 types as today. `stored_urls` and `new_urls` map to `IndexedURLs`. The page read and write
 are thin, and pass documents through as the server sends them, `extra` included, for
-PR 8 to build on. Requests retry with backoff for a bounded time, which covers restarts
+PR 9 to build on. Requests retry with backoff for a bounded time, which covers restarts
 and the handover, and then raise `IndexServerUnavailable`. `main.py` starts the server
 before gunicorn when `RUN_INDEX_SERVER` is set. It defaults off, and must not be turned on
-in production until PR 8 has landed. Until then, Python still writes the same file under
+in production until PR 9 has landed. Until then, Python still writes the same file under
 OFD locks that the owner threads don't take, and an owner thread that reads a page while
 Python is writing it would see an undecodable page and reset it. The socket goes in
 `INDEX_SERVER_SOCKET`, which must be in a directory local to the container, never on a
@@ -156,7 +156,7 @@ Lifecycle and failure handling:
   the stats from a retried request may undercount `new_urls`; the client documents this.
 - Batches are chunked to the server's 32 MiB body limit.
 
-## PR 6: Make Rust indexing match Python
+## PR 6: Make Rust indexing match Python (Done)
 **Estimated added lines:** ~300
 **Files:** rust/mwmbl_core/src/indexer.rs, rust/mwmbl_core/src/agreement.rs, rust/mwmbl_core/src/index.rs, rust/mwmbl_core/tests/…, rust/crawler/Cargo.toml
 
@@ -175,23 +175,35 @@ indexing too, so raise the crawler version.
   into the one it keeps. Python drops the later one.
 - Page order: documents of different terms come out in HashMap order, so a page's order
   isn't deterministic. Break ties as Python does, by the order the terms were first met.
-- Tokenization, **pending a decision from the maintainer**: Rust indexes every token and
-  splits a URL on every character but an ASCII letter or digit. Python takes the first 10
-  tokens and 10 bigrams of each field, splits a URL only on `/._`, and unquotes it first.
-  Matching Python keeps production's terms as they are; the alternative is to write down
-  Rust's as intended.
-
+- Tokenization is the same in both since e46258b and 2a949c2 on main, which share one
+  tokenizer. Python took a document's tokens as a set, though, so which of its terms a page
+  kept it under, when several share the page, was random: both now take them in the order
+  first met.
 - Once these are fixed, any difference left in which copy of a URL a page keeps is
-  explained by ranking, or fixed.
+  explained by ranking (see PR 7), or fixed.
 - `make rust-core` passes.
 
-## PR 7: Batch indexing through the server
+## PR 7: Make the Rust heuristic ranker match Python
+**Estimated added lines:** ~170
+**Files:** rust/mwmbl_core/src/rank.rs, rust/mwmbl_core/src/term_matcher.rs, rust/crawler/Cargo.toml
+
+The heuristic ranker orders a term's documents on a page, so it decides which copy of a
+URL a page keeps and which documents the trim of a full page drops.
+- Rust scored an IP host or a URL that doesn't parse as 0, counted the query and the whole
+  text in the majority-terms rule, and counted bytes where Python counts characters. Split
+  a URL as Python's `urlparse` does and count as Python does. The LTR features are
+  unchanged.
+- What is left is near-ties: Rust scores in `f32` and Python in `f64`, so two scores a few
+  ulps apart in Python can tie in Rust.
+- `make rust-core` passes.
+
+## PR 8: Batch indexing through the server
 **Estimated added lines:** ~180
 **Files:** mwmbl/indexer/index_batches.py, mwmbl/indexer/index_client.py, mwmbl/crawler/app.py, test/test_index_client.py, test/test_index_server_parity.py
 
 With `RUN_INDEX_SERVER` on, `index_documents` and `index_pages` in `index_batches.py` call
 the client, and `/documents` is only called after `filter_blacklisted_documents` and text
-cleaning. The old Python path stays until PR 9 deletes it; a setting chooses between them.
+cleaning. The old Python path stays until PR 10 deletes it; a setting chooses between them.
 POST /crawler/results answers 503 when the server is unavailable after the retries, and
 the crawler retries.
 
@@ -205,11 +217,11 @@ Calling the client from the web workers:
 
 - A parity test runs the same fixture batches through the old Python path and through
   the server, and compares the pages, `new_page_doc_counts`, URLs and agreements. It
-  covers URLs with no domain (IP hosts, unparseable URLs). Any difference left after PR 6
-  is fixed in Rust, or written down as intended.
+  covers URLs with no domain (IP hosts, unparseable URLs). Any difference left after PRs 6
+  and 7 is fixed in Rust, or written down as intended.
 - `make check` and `make test` pass.
 
-## PR 8: Curation, purge, external cache and widgets through the server
+## PR 9: Curation, purge, external cache and widgets through the server
 **Estimated added lines:** ~250
 **Files:** mwmbl/tinysearchengine/indexer.py, mwmbl/indexer/index_client.py, mwmbl/views.py, mwmbl/background.py, mwmbl/indexer/purge_blacklisted.py, mwmbl/indexer/external_cache.py, mwmbl/management/commands/index_widgets.py, test/…
 
@@ -237,7 +249,7 @@ Carrying documents through the client:
   (`restore_index`, `create_index`).
 - A test races two `page()` edits on one page through the server and keeps both.
 
-## PR 9: Delete Python page locking
+## PR 10: Delete Python page locking
 **Estimated added lines:** ~50 (mostly deletions)
 **Files:** mwmbl/tinysearchengine/indexer.py, mwmbl/indexer/index_batches.py, mwmbl/tinysearchengine/copy_index.py, test/…
 
@@ -250,7 +262,7 @@ term, as now.
 
 - No `fcntl` page locking is left in the codebase.
 
-## PR 10: Search reads through the server
+## PR 11: Search reads through the server
 **Estimated added lines:** ~250
 **Files:** mwmbl/search_setup.py, mwmbl/tinysearchengine/rank.py, mwmbl/indexer/index_client.py, scripts/bench_retrieve.py, test/…
 

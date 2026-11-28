@@ -1,4 +1,4 @@
-use std::{collections::HashSet, iter::zip};
+use std::collections::HashSet;
 
 use itertools::Itertools;
 use serde::Serialize;
@@ -27,58 +27,100 @@ pub struct Agreement {
     existing_extract: String,
 }
 
+/// Another crawler's copy of a URL, as a page holds it. Its crawl time is left out, since
+/// that is the latest of the copies merged on each page and so can differ between pages
+/// holding the same copy.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct StoredCopy {
+    pub(crate) url: String,
+    /// The last of its `user_ids`, which `combine_documents` keeps for the kept copy's author.
+    pub(crate) author_id: i32,
+    pub(crate) title: String,
+    pub(crate) extract: String,
+}
+
 impl Agreement {
     #[must_use]
     pub fn new(
         document: &Document,
-        copy_title: &str,
-        copy_url: &str,
-        copy_extract: &str,
-        copy_user_id: i32,
+        stored_copy: &StoredCopy,
         stored_last_crawled: Option<i64>,
     ) -> Self {
         Self {
-            url: copy_url.to_owned(),
-            existing_user_id: copy_user_id,
-            title_similarity: trigram_similarity(document.title(), copy_title),
-            extract_similarity: trigram_similarity(document.extract(), copy_extract),
+            url: stored_copy.url.clone(),
+            existing_user_id: stored_copy.author_id,
+            title_similarity: trigram_similarity(document.title(), &stored_copy.title),
+            extract_similarity: trigram_similarity(document.extract(), &stored_copy.extract),
             extract_empty: document.extract().trim().is_empty(),
-            existing_extract_empty: copy_extract.trim().is_empty(),
+            existing_extract_empty: stored_copy.extract.trim().is_empty(),
             last_crawled_delta: document
                 .last_crawled()
                 .and_then(|v| stored_last_crawled.map(|v2| v - v2)),
             title: document.title().to_owned(),
             extract: document.extract().to_owned(),
-            existing_title: copy_title.to_owned(),
-            existing_extract: copy_extract.to_owned(),
+            existing_title: stored_copy.title.clone(),
+            existing_extract: stored_copy.extract.clone(),
         }
     }
 }
 
-/// Jaccard similarity of the two strings' character trigrams
+/// Jaccard similarity of the two strings' character trigrams.
 #[allow(clippy::cast_precision_loss)]
 fn trigram_similarity(first: &str, second: &str) -> f32 {
     let first_trigrams = trigrams(first);
     let second_trigrams = trigrams(second);
-    first_trigrams
-        .intersection(&second_trigrams)
-        .collect::<HashSet<_>>()
-        .len() as f32
-        / first_trigrams
-            .union(&second_trigrams)
-            .collect::<HashSet<_>>()
-            .len() as f32
+    let shared = first_trigrams.intersection(&second_trigrams).count();
+    let all = first_trigrams.union(&second_trigrams).count();
+    shared as f32 / all as f32
 }
 
+/// A string shorter than a trigram is its own only gram, so "" matches "" and "a" doesn't
+/// match "b".
 fn trigrams(text: &str) -> HashSet<String> {
-    let normalised = text.to_lowercase().split_whitespace().join(" ");
-    zip(
-        normalised.chars().take(normalised.len() - 2),
-        zip(
-            normalised.chars().skip(1).take(normalised.len() - 2),
-            normalised.chars().skip(2).take(normalised.len() - 2),
-        ),
-    )
-    .map(|(a, (b, c))| format!("{a}{b}{c}"))
-    .collect()
+    let normalised: Vec<char> = text
+        .to_lowercase()
+        .split_whitespace()
+        .join(" ")
+        .chars()
+        .collect();
+    if normalised.len() < 3 {
+        return HashSet::from([normalised.into_iter().collect()]);
+    }
+    normalised
+        .windows(3)
+        .map(|trigram| trigram.iter().collect())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_empty_strings_are_the_same() {
+        assert!((trigram_similarity("", "") - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_string_shorter_than_a_trigram_is_its_own_gram() {
+        assert!((trigram_similarity("ab", "AB") - 1.0).abs() < f32::EPSILON);
+        assert!(trigram_similarity("a", "b").abs() < f32::EPSILON);
+        assert!(trigram_similarity("ab", "abc").abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn trigrams_count_characters_not_bytes() {
+        assert_eq!(trigrams("éé"), HashSet::from(["éé".to_owned()]));
+        assert_eq!(
+            trigrams("café"),
+            HashSet::from(["caf".to_owned(), "afé".to_owned()])
+        );
+    }
+
+    #[test]
+    fn similarity_ignores_case_and_runs_of_whitespace() {
+        assert!(
+            (trigram_similarity("Rust  is\tgreat", "rust is great") - 1.0).abs() < f32::EPSILON
+        );
+    }
 }

@@ -1,5 +1,5 @@
 use std::{
-    cmp::max,
+    cmp::{Reverse, max},
     collections::{HashMap, HashSet},
     fs::{self, File, TryLockError},
     io::{Read, Write},
@@ -11,14 +11,13 @@ use std::{
 
 use anyhow::{Context, bail};
 use futures_util::future::join_all;
-use itertools::Itertools;
 use reqwest::Url;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::{
-    agreement::Agreement,
+    agreement::{Agreement, StoredCopy},
     blacklist_providers::BlacklistProvider,
     constants::{INDEX_VERSION, ITEM_FACTORY, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE},
     index::{PageIoError, pack_page, tokenize_document},
@@ -504,17 +503,18 @@ impl TinyIndex {
 
     /// Merges each page's new documents into it and writes it back. The pages' owner threads
     /// do the work, so the pages are done in parallel. A page that can't be written is
-    /// skipped, and its owner says why.
+    /// skipped, and its owner says why. The replies come in the order of `page_documents`.
     async fn store_pages(
         &self,
-        page_documents: HashMap<usize, Vec<Document>>,
+        page_documents: impl IntoIterator<Item = (usize, Vec<Document>)>,
         mark_term_synced: Option<&String>,
     ) -> anyhow::Result<Vec<StoredPage>> {
         if matches!(self.mode, IndexMode::READ) {
             bail!("Index is in read only mode");
         }
+        let page_documents: Vec<_> = page_documents.into_iter().collect();
         let num_pages = self.metadata.num_pages;
-        if let Some(page) = page_documents.keys().find(|page| **page >= num_pages) {
+        if let Some((page, _)) = page_documents.iter().find(|(page, _)| *page >= num_pages) {
             bail!("Page {page} is not in an index of {num_pages} pages");
         }
         let mut receivers = Vec::with_capacity(page_documents.len());
@@ -549,29 +549,34 @@ impl TinyIndex {
         let mut submitted_by_url: HashMap<String, Document> = HashMap::new();
 
         for mut doc in documents {
+            // A URL with no domain, such as an IP host or one that doesn't parse, has nothing
+            // to blacklist and is indexed, as Python's filter_blacklisted_documents keeps it.
             if let Ok(url) = Url::from_str(&doc.url)
                 && let Some(domain) = url.domain()
-                && !blacklist.is_domain_blacklisted(domain).await
+                && blacklist.is_domain_blacklisted(domain).await
             {
-                doc.title = clean_unicode(&doc.title);
-                doc.extract = clean_unicode(&doc.extract);
-
-                let tokens = tokenize_document(&doc.url, &doc.title, &doc.extract);
-                for token in tokens {
-                    let page = self.get_key_page_index(&token);
-                    let mut doc = doc.clone();
-                    doc.term = Some(token);
-                    page_documents.push((page, doc));
-                }
-                submitted_by_url.insert(doc.url().to_owned(), doc.clone());
+                continue;
             }
+            doc.title = clean_unicode(&doc.title);
+            doc.extract = clean_unicode(&doc.extract);
+
+            let tokens = tokenize_document(&doc.url, &doc.title, &doc.extract);
+            for token in tokens {
+                let page = self.get_key_page_index(&token);
+                let mut doc = doc.clone();
+                doc.term = Some(token);
+                page_documents.push((page, doc));
+            }
+            submitted_by_url.insert(doc.url().to_owned(), doc.clone());
         }
-        let page_documents = page_documents.into_iter().into_group_map();
+        let page_documents = group_in_first_seen_order(page_documents);
 
         let mut new_page_doc_counts: HashMap<String, usize> = HashMap::new();
         let mut stored_urls: HashSet<String> = HashSet::new();
         let mut held_urls: HashSet<String> = HashSet::new();
-        let mut copies: HashMap<String, Vec<Document>> = HashMap::new();
+        let mut copy_pages: Vec<(StoredCopy, usize)> = Vec::new();
+        let mut copy_positions: HashMap<StoredCopy, usize> = HashMap::new();
+        let mut copy_last_crawled: HashMap<StoredCopy, i64> = HashMap::new();
 
         for page in self.store_pages(page_documents, None).await? {
             for stored in page.stored {
@@ -585,46 +590,30 @@ impl TinyIndex {
             for held in page.existing {
                 held_urls.insert(held.url().to_owned());
             }
-            for copy in page.stored_copies {
-                copies.entry(copy.url().to_owned()).or_default().push(copy);
+            for (stored_copy, last_crawled) in page.stored_copies {
+                if let Some(last_crawled) = last_crawled {
+                    let latest = copy_last_crawled
+                        .entry(stored_copy.clone())
+                        .or_insert(last_crawled);
+                    *latest = max(*latest, last_crawled);
+                }
+                let position = *copy_positions
+                    .entry(stored_copy.clone())
+                    .or_insert_with(|| {
+                        copy_pages.push((stored_copy, 0));
+                        copy_pages.len() - 1
+                    });
+                if let Some((_, count)) = copy_pages.get_mut(position) {
+                    *count += 1;
+                }
             }
         }
-        let agreements: Vec<Agreement> = copies
-            .into_values()
-            .filter_map(|docs| {
-                let Some(((copy_title, copy_url, copy_extract, Some(copy_user_id)), _)) = docs
-                    .iter()
-                    .map(|doc| {
-                        (
-                            (
-                                doc.title(),
-                                doc.url(),
-                                doc.extract(),
-                                doc.user_ids().and_then(|v| v.last()),
-                            ),
-                            (),
-                        )
-                    })
-                    .into_group_map()
-                    .into_iter()
-                    .max_by_key(|(_, v)| v.len())
-                else {
-                    return None;
-                };
-                let last_crawled = docs
-                    .iter()
-                    .map(|doc| doc.last_crawled)
-                    .max()
-                    .unwrap_or(None);
-                let document = submitted_by_url.get(copy_url)?;
-                Some(Agreement::new(
-                    document,
-                    copy_title,
-                    copy_url,
-                    copy_extract,
-                    *copy_user_id,
-                    last_crawled,
-                ))
+        let agreements: Vec<Agreement> = most_held_copies(copy_pages)
+            .into_iter()
+            .filter_map(|stored_copy| {
+                let document = submitted_by_url.get(&stored_copy.url)?;
+                let last_crawled = copy_last_crawled.get(&stored_copy).copied();
+                Some(Agreement::new(document, &stored_copy, last_crawled))
             })
             .collect();
 
@@ -660,6 +649,39 @@ impl TinyIndex {
         }
         Ok(new_page_doc_counts)
     }
+}
+
+/// The documents bound for each page, the pages in the order first met.
+fn group_in_first_seen_order(
+    page_documents: Vec<(usize, Document)>,
+) -> Vec<(usize, Vec<Document>)> {
+    let mut grouped: Vec<(usize, Vec<Document>)> = Vec::new();
+    let mut positions: HashMap<usize, usize> = HashMap::new();
+    for (page, doc) in page_documents {
+        let position = *positions.entry(page).or_insert_with(|| {
+            grouped.push((page, Vec::new()));
+            grouped.len() - 1
+        });
+        if let Some((_, docs)) = grouped.get_mut(position) {
+            docs.push(doc);
+        }
+    }
+    grouped
+}
+
+/// For each URL, the stored copy most of its pages hold, the first met on a tie. Pages need
+/// not all hold the same copy, and taking one gives one agreement per submitted URL.
+fn most_held_copies(mut copy_pages: Vec<(StoredCopy, usize)>) -> Vec<StoredCopy> {
+    copy_pages.sort_by_key(|(_, count)| Reverse(*count));
+    let mut seen_urls = HashSet::new();
+    copy_pages
+        .into_iter()
+        .filter_map(|(stored_copy, _)| {
+            seen_urls
+                .insert(stored_copy.url.clone())
+                .then_some(stored_copy)
+        })
+        .collect()
 }
 
 pub fn create_index(
@@ -834,10 +856,15 @@ pub enum ConditionalWrite {
 pub struct StoredPage {
     pub(crate) stored: Vec<Document>,
     pub(crate) existing: Vec<Document>,
-    pub(crate) stored_copies: Vec<Document>,
+    /// Other crawlers' copies of the incoming documents' URLs the page held, with their crawl
+    /// times.
+    pub(crate) stored_copies: Vec<(StoredCopy, Option<i64>)>,
 }
 
-pub(crate) fn find_stored_copies<'b, 'a, I, J>(incoming: I, existing: J) -> Vec<Document>
+pub(crate) fn find_stored_copies<'b, 'a, I, J>(
+    incoming: I,
+    existing: J,
+) -> Vec<(StoredCopy, Option<i64>)>
 where
     I: IntoIterator<Item = &'b Document>,
     J: IntoIterator<Item = &'a Document>,
@@ -861,7 +888,13 @@ where
             && !submitters.is_empty()
             && !submitters.contains(&author_id)
         {
-            stored_copies.push(document.clone());
+            let stored_copy = StoredCopy {
+                url: document.url.clone(),
+                author_id,
+                title: document.title.clone(),
+                extract: document.extract.clone(),
+            };
+            stored_copies.push((stored_copy, document.last_crawled));
         }
     }
     stored_copies
@@ -880,9 +913,9 @@ impl DocumentState {
     }
 }
 
-/// Ranks and deduplicates a page's documents. Everything up to the end works on borrowed
-/// documents, so each document that is kept is cloned once, and only a document merged
-/// from several copies is built anew.
+/// Ranks and deduplicates a page's documents, keeping the first of each URL and of each
+/// title. The kept copy of a URL takes the latest crawl time of all its copies, and their
+/// user ids in rank order with its own last, so the last id is the author of its text.
 pub(crate) fn combine_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
@@ -894,57 +927,58 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let sorted = sort_documents(existing_documents, documents, ranker);
-    let mut values: Vec<(usize, Document)> = sorted
-        .into_iter()
-        .cloned()
-        .enumerate()
-        .map(|(order, doc)| (doc.url.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .map(|(order, doc)| (doc.title.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .collect();
-    values.sort_by_key(|v| v.0);
-    values
-        .into_iter()
-        .map(|v| {
-            let mut doc = v.1;
-            if mark_term_synced.is_some()
-                && doc.state.is_none()
-                && doc.term.as_ref() == mark_term_synced
-            {
-                doc.state = Some(Coded::Known(DocumentState::SyncedWithMainIndex));
-            }
-            doc
-        })
-        .collect()
-}
 
-/// The first document, with the history of all of them: the latest crawl, and every
-/// user id, latest crawl last. A document with no other copies is returned as it is.
-fn merge_user_ids_last_crawled(mut docs: Vec<(usize, Document)>) -> Option<(usize, Document)> {
-    if docs.len() <= 1 {
-        return docs.pop();
-    }
-    let (idx, mut best_doc) = docs
-        .first()
-        .map(|(idx, best_doc)| (*idx, best_doc.to_owned()))?;
-    docs.sort_by_key(|(_, doc)| doc.last_crawled.unwrap_or(i64::MIN));
-    let mut user_ids: Vec<i32> = Vec::new();
-    for (_, doc) in docs {
-        best_doc.last_crawled = max(best_doc.last_crawled, doc.last_crawled);
-        for &id in doc.user_ids.iter().flatten() {
-            user_ids.retain(|v| *v != id);
-            user_ids.push(id);
+    let mut url_user_ids: HashMap<&str, Option<Vec<i32>>> = HashMap::new();
+    let mut url_last_crawled: HashMap<&str, i64> = HashMap::new();
+    for doc in &sorted {
+        let merged = merge_user_ids(url_user_ids.get(doc.url()).and_then(Option::as_deref), doc);
+        url_user_ids.insert(doc.url(), merged);
+        if let Some(last_crawled) = doc.last_crawled {
+            let latest = url_last_crawled.entry(doc.url()).or_insert(0);
+            *latest = max(*latest, last_crawled);
         }
     }
-    best_doc.user_ids = Some(user_ids);
-    Some((idx, best_doc))
+
+    let mut seen_urls = HashSet::new();
+    let mut seen_titles = HashSet::new();
+    let mut combined = Vec::new();
+    for doc in sorted {
+        if seen_titles.contains(doc.title()) || seen_urls.contains(doc.url()) {
+            continue;
+        }
+        let mut kept = doc.clone();
+        if mark_term_synced.is_some()
+            && kept.state.is_none()
+            && kept.term.as_ref() == mark_term_synced
+        {
+            kept.state = Some(Coded::Known(DocumentState::SyncedWithMainIndex));
+        }
+        kept.user_ids = merge_user_ids(url_user_ids.get(doc.url()).and_then(Option::as_deref), doc);
+        kept.last_crawled = url_last_crawled.get(doc.url()).copied();
+        combined.push(kept);
+        seen_urls.insert(doc.url());
+        seen_titles.insert(doc.title());
+    }
+    combined
 }
 
+/// How many of a document's user ids a page keeps. Only the last, its author, is used.
+const MAX_USER_IDS: usize = 2;
+
+/// `existing` with the document's ids moved or added last, keeping the last `MAX_USER_IDS`.
+fn merge_user_ids(existing: Option<&[i32]>, document: &Document) -> Option<Vec<i32>> {
+    let mut combined = existing.unwrap_or_default().to_vec();
+    for &id in document.user_ids.iter().flatten() {
+        combined.retain(|kept| *kept != id);
+        combined.push(id);
+    }
+    let excess = combined.len().saturating_sub(MAX_USER_IDS);
+    combined.drain(..excess);
+    (!combined.is_empty()).then_some(combined)
+}
+
+/// Curated documents first, then widgets, then the rest by rank within their term. Terms
+/// tie in the order they were first met: the incoming documents', then the page's own.
 fn sort_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
@@ -955,51 +989,188 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let mut curated = Vec::new();
-    let mut widgets = Vec::new();
-    let mut widgets_urls = HashSet::new();
+    let mut existing_widgets = Vec::new();
     let mut existing_other = Vec::new();
-
     for doc in existing_documents {
         if doc.state().is_some_and(DocumentState::is_curated) {
             curated.push(doc);
-        } else if matches!(doc.source(), Some(DocumentSource::Widget)) {
-            widgets_urls.insert(doc.url.clone());
-            widgets.push(doc);
+        } else if is_widget(doc) {
+            existing_widgets.push(doc);
         } else {
             existing_other.push(doc);
         }
     }
+    let (incoming_widgets, incoming_other): (Vec<_>, Vec<_>) =
+        documents.into_iter().partition(|doc| is_widget(doc));
 
-    let mut other_documents = Vec::new();
-
-    for doc in documents {
-        if matches!(doc.source(), Some(DocumentSource::Widget)) {
-            if !widgets_urls.contains(&doc.url) {
-                widgets.push(doc);
-            }
-        } else {
-            other_documents.push(doc);
+    let mut term_documents: Vec<(Option<&str>, bool, Vec<&Document>)> = Vec::new();
+    let mut term_positions: HashMap<Option<&str>, usize> = HashMap::new();
+    let incoming_with_terms = incoming_other
+        .into_iter()
+        .filter(|doc| doc.term.is_some())
+        .map(|doc| (doc, true));
+    let existing = existing_other.into_iter().map(|doc| (doc, false));
+    for (doc, is_incoming) in incoming_with_terms.chain(existing) {
+        let term = doc.term.as_deref();
+        let position = *term_positions.entry(term).or_insert_with(|| {
+            term_documents.push((term, is_incoming, Vec::new()));
+            term_documents.len() - 1
+        });
+        if let Some((_, _, docs)) = term_documents.get_mut(position) {
+            docs.push(doc);
         }
     }
-
-    let mut sorted_documents: Vec<_> = other_documents
+    // Those of the terms no incoming document has are already in order.
+    let mut by_rank: Vec<(usize, &Document)> = term_documents
         .into_iter()
-        .chain(existing_other)
-        .filter_map(|doc| Some((doc.term.as_deref()?, doc)))
-        .into_group_map()
-        .into_iter()
-        .flat_map(|(term, docs)| {
-            ranker
-                .order_results(&term.split_whitespace().collect::<Vec<&str>>(), &docs, true)
-                .into_iter()
-                .enumerate()
+        .flat_map(|(term, is_incoming, docs)| {
+            let ordered = match term {
+                Some(term) if is_incoming => {
+                    let terms: Vec<&str> = term.split_whitespace().collect();
+                    ranker.order_results(&terms, &docs, true)
+                }
+                _ => docs,
+            };
+            ordered.into_iter().enumerate()
         })
         .collect();
-    sorted_documents.sort_by_key(|v| v.0);
+    by_rank.sort_by_key(|(position, _)| *position);
 
     curated
         .into_iter()
-        .chain(widgets)
-        .chain(sorted_documents.into_iter().map(|v| v.1))
+        .chain(widgets_first(&existing_widgets, &incoming_widgets))
+        .chain(by_rank.into_iter().map(|(_, doc)| doc))
         .collect()
+}
+
+fn is_widget(doc: &Document) -> bool {
+    matches!(doc.source(), Some(DocumentSource::Widget))
+}
+
+/// The page's widgets in the order they were first stored, which is the order of preference.
+/// A widget stored again replaces its old copy where it was; new ones go last.
+fn widgets_first<'a>(existing: &[&'a Document], incoming: &[&'a Document]) -> Vec<&'a Document> {
+    let mut incoming_by_url: HashMap<&str, &Document> =
+        incoming.iter().map(|doc| (doc.url(), *doc)).collect();
+    let mut widgets: Vec<&Document> = existing
+        .iter()
+        .map(|doc| incoming_by_url.remove(doc.url()).unwrap_or(doc))
+        .collect();
+    for doc in incoming {
+        if let Some(latest) = incoming_by_url.remove(doc.url()) {
+            widgets.push(latest);
+        }
+    }
+    widgets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps the documents in the order given, so the tests see the merge rules alone.
+    struct GivenOrder;
+
+    impl Ranker for GivenOrder {
+        fn order_results<'a>(
+            &self,
+            _terms: &[&str],
+            results: &[&'a Document],
+            _is_complete: bool,
+        ) -> Vec<&'a Document> {
+            results.to_vec()
+        }
+    }
+
+    fn doc(title: &str, url: &str, term: &str, user_id: i32, last_crawled: i64) -> Document {
+        let (term, ids) = (Some(term.to_owned()), Some(vec![user_id]));
+        Document::new(
+            title.into(),
+            url.into(),
+            String::new(),
+            None,
+            term,
+            None,
+            ids,
+            Some(last_crawled),
+            None,
+        )
+    }
+
+    fn combine(existing: &[Document], incoming: &[Document]) -> Vec<Document> {
+        combine_documents(existing, incoming, None, &GivenOrder)
+    }
+
+    #[test]
+    fn user_ids_merge_in_rank_order_with_the_kept_copys_author_last_and_two_at_most() {
+        let incoming = [
+            doc("A", "u", "t", 1, 5),
+            doc("A", "u", "t", 2, 9),
+            doc("A", "u", "t", 3, 1),
+        ];
+
+        let combined = combine(&[], &incoming);
+
+        let ids: Vec<_> = combined
+            .iter()
+            .map(|d| (d.user_ids.clone(), d.last_crawled))
+            .collect();
+        assert_eq!(ids, [(Some(vec![3, 1]), Some(9))]);
+    }
+
+    #[test]
+    fn a_later_document_with_a_kept_title_is_dropped_with_its_user_ids() {
+        let combined = combine(&[], &[doc("T", "u1", "t", 1, 1), doc("T", "u2", "t", 2, 2)]);
+
+        let kept: Vec<_> = combined
+            .iter()
+            .map(|d| (d.url(), d.user_ids.clone()))
+            .collect();
+        assert_eq!(kept, [("u1", Some(vec![1]))]);
+    }
+
+    #[test]
+    fn terms_tie_in_the_order_first_met_incoming_before_existing() {
+        let existing = [doc("C", "c", "c", 1, 1), doc("A2", "a2", "a", 1, 1)];
+        let incoming = [doc("B", "b", "b", 1, 1), doc("A", "a", "a", 1, 1)];
+
+        let combined = combine(&existing, &incoming);
+
+        let urls: Vec<&str> = combined.iter().map(Document::url).collect();
+        assert_eq!(urls, ["b", "a", "c", "a2"]);
+    }
+
+    #[test]
+    fn a_widget_stored_again_replaces_its_old_copy_where_it_was() {
+        let widget = |title: &str, url: &str| Document {
+            source: Some(Coded::Known(DocumentSource::Widget)),
+            ..doc(title, url, "w", 1, 1)
+        };
+        let existing = [widget("X", "x"), widget("Y", "y")];
+        let incoming = [widget("Z", "z"), widget("Y2", "y")];
+
+        let combined = combine(&existing, &incoming);
+
+        let titles: Vec<&str> = combined.iter().map(Document::title).collect();
+        assert_eq!(titles, ["X", "Y2", "Z"]);
+    }
+
+    #[test]
+    fn the_copy_most_pages_hold_makes_the_agreement_the_first_met_on_a_tie() {
+        let copy = |author_id| StoredCopy {
+            url: "u".to_owned(),
+            author_id,
+            title: String::new(),
+            extract: String::new(),
+        };
+        let authors = |copies| -> Vec<i32> {
+            most_held_copies(copies)
+                .iter()
+                .map(|c| c.author_id)
+                .collect()
+        };
+
+        assert_eq!(authors(vec![(copy(1), 1), (copy(2), 1)]), [1]);
+        assert_eq!(authors(vec![(copy(1), 1), (copy(2), 2)]), [2]);
+    }
 }

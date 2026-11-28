@@ -148,7 +148,7 @@ impl Drop for ScratchIndex {
 }
 
 #[tokio::test]
-async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
+async fn copies_of_a_url_merge_their_history_and_a_later_title_is_dropped() {
     let scratch = ScratchIndex::new(8);
     let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
     let page = index.get_key_page_index("rust");
@@ -172,23 +172,44 @@ async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
     let combined = index.retrieve("rust").await.unwrap();
 
     let urls: Vec<&str> = combined.iter().map(Document::url).collect();
-    assert_eq!(urls.len(), 2, "{urls:?}");
-    assert!(urls.contains(&"https://other.example/rust"), "{urls:?}");
-    // Which URL keeps the title depends on hash order, but either way it carries the
-    // history of all three copies, oldest crawl first.
-    let rust = combined.iter().find(|doc| doc.title() == "Rust").unwrap();
-    assert_eq!(rust.last_crawled(), Some(30));
-    assert_eq!(rust.user_ids(), Some(&vec![1, 2, 3]));
+    assert_eq!(
+        urls,
+        ["https://rust-lang.org/", "https://other.example/rust"]
+    );
+    // The incoming copy ranks first, so its author goes last. The copy with the same title
+    // and another URL is dropped, its history with it.
+    let rust = combined.first().unwrap();
+    assert_eq!(rust.last_crawled(), Some(20));
+    assert_eq!(rust.user_ids(), Some(&vec![1, 2]));
     assert!(
         combined
             .iter()
             .all(|doc| matches!(doc.state(), Some(DocumentState::SyncedWithMainIndex)))
     );
-    let other = combined.iter().find(|doc| doc.title() == "Other").unwrap();
+    let other = combined.get(1).unwrap();
     assert_eq!(
         (other.last_crawled(), other.user_ids()),
         (Some(5), Some(&vec![4]))
     );
+}
+
+#[tokio::test]
+async fn a_url_with_no_domain_is_indexed_and_a_blacklisted_one_is_not() {
+    let scratch = ScratchIndex::new(64);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let blacklist = StaticBlacklistProvider::new(["bad.example".to_owned()].into());
+    let urls = [
+        "http://192.168.1.1/admin",
+        "not a url",
+        "https://bad.example/",
+    ];
+    let documents = urls.map(|url| document("Rust", url, 1, 1));
+
+    let indexed = index.index_documents(documents, &blacklist).await.unwrap();
+
+    let mut stored: Vec<&str> = indexed.stored_urls().iter().map(String::as_str).collect();
+    stored.sort_unstable();
+    assert_eq!(stored, ["http://192.168.1.1/admin", "not a url"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
