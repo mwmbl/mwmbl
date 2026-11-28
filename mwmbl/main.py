@@ -14,6 +14,7 @@ import django
 from django.core.management import call_command
 from gunicorn.app.base import BaseApplication
 
+from mwmbl.indexer.index_client import index_server_paths
 from mwmbl_rank import serve_index
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,9 @@ def run_seed_crawls():
 
 
 PR_SET_PDEATHSIG = 1
+# A worker silent for longer is killed. The index client's budgets fit inside it - see
+# mwmbl.indexer.index_client.
+WORKER_TIMEOUT_SECONDS = 120
 INDEX_SERVER_START_SECONDS = 60
 
 
@@ -167,7 +171,7 @@ def run_gunicorn(
             self.cfg.set("workers", workers)
             self.cfg.set("worker_class", "uvicorn.workers.UvicornWorker")
             self.cfg.set("loglevel", "warning")
-            self.cfg.set("timeout", 120)
+            self.cfg.set("timeout", WORKER_TIMEOUT_SECONDS)
             # Explicit, since the container's stop timeout must cover it and
             # INDEX_SERVER_STOP_SECONDS - see settings_common.
             self.cfg.set("graceful_timeout", 30)
@@ -191,13 +195,6 @@ def post_fork(arbiter, worker):
     # handler would terminate the daemon ones and join the rest: any worker exiting would
     # stop the task queue, the seed crawls and the index server.
     multiprocessing.process._children.clear()  # ty: ignore[unresolved-attribute]
-
-
-def index_server_paths(settings) -> list[tuple[str, str]]:
-    return [
-        ("main", f"{settings.DATA_PATH}/{settings.INDEX_NAME}"),
-        ("external_cache", f"{settings.DATA_PATH}/{settings.EXTERNAL_CACHE_INDEX_NAME}"),
-    ]
 
 
 def load_mwmbl_application():
@@ -255,9 +252,7 @@ def run():
         # Before gunicorn, like the task queue. gunicorn's on_exit stops it once the workers
         # have finished the requests that write through it.
         index_server = (
-            IndexServerProcess(
-                settings.INDEX_SERVER_SOCKET, index_server_paths(settings), settings.INDEX_SERVER_THREADS
-            )
+            IndexServerProcess(settings.INDEX_SERVER_SOCKET, index_server_paths(), settings.INDEX_SERVER_THREADS)
             if settings.RUN_INDEX_SERVER
             else None
         )

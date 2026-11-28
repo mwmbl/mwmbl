@@ -201,7 +201,7 @@ URL a page keeps and which documents the trim of a full page drops.
   PR 8's parity test should leave these out or expect the difference.
 - `make rust-core` passes.
 
-## PR 8: Batch indexing through the server
+## PR 8: Batch indexing through the server (Done)
 **Estimated added lines:** ~180
 **Files:** mwmbl/indexer/index_batches.py, mwmbl/indexer/index_client.py, mwmbl/crawler/app.py, test/test_index_client.py, test/test_index_server_parity.py
 

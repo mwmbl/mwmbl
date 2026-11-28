@@ -4,17 +4,19 @@ once it is turned on. It listens on a Unix socket in this container - see mwmbl.
 """
 
 import json
+import os
 import time
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import cache
 from logging import getLogger
-from typing import Any, Callable, Iterable, Optional, TypeVar
+from typing import Any, Callable, Iterable, NamedTuple, Optional, TypeVar
 
 import httpx
+from django.conf import settings
 
 from mwmbl.indexer.agreement import Agreement
-from mwmbl.indexer.index_batches import IndexedDocuments, IndexedURLs
 from mwmbl.tinysearchengine.indexer import Document
 
 logger = getLogger(__name__)
@@ -22,12 +24,17 @@ logger = getLogger(__name__)
 # The server's body limit, with room for the envelope around the items.
 MAX_BODY_BYTES = 32 * 1024 * 1024 - 64 * 1024
 
-# During a deploy the new container's server queues requests until the old one releases
-# the index lock. Dokku keeps the old container for wait-to-retire (60 s by default) after
-# the new one is live, and then stops it within INDEX_SERVER_STOP_SECONDS, so a request can
-# wait about 60 + 30 s for its answer. Both bounds are twice that.
-TIMEOUT_SECONDS = 180
-RETRY_SECONDS = 180
+# A request's worst case is about RETRY_SECONDS of retries and then one attempt that waits
+# TIMEOUT_SECONDS. POST /crawler/results makes it from a gunicorn worker, so the two must
+# leave the rest of the request time within gunicorn's 120 s worker timeout: the request
+# answers 503 and the crawler submits again, rather than the worker being killed.
+#
+# A deploy can take longer. The new container's server queues requests until the old one
+# releases the index lock, and Dokku keeps the old container for wait-to-retire (60 s by
+# default) after the new one is live and then stops it within INDEX_SERVER_STOP_SECONDS.
+# A write that times out may still be applied once the lock is taken.
+TIMEOUT_SECONDS = 40
+RETRY_SECONDS = 40
 FIRST_BACKOFF_SECONDS = 0.5
 MAX_BACKOFF_SECONDS = 10
 
@@ -35,7 +42,30 @@ T = TypeVar("T")
 
 
 class IndexServerUnavailable(Exception):
-    """The server did not answer within RETRY_SECONDS."""
+    """The server did not answer within RETRY_SECONDS, or an answer took TIMEOUT_SECONDS."""
+
+
+class IndexedURLs(NamedTuple):
+    stored: set[str]
+    """URLs of the documents written, now on at least one of their pages."""
+    new: set[str]
+    """Of those, the URLs none of their pages held beforehand."""
+
+
+class IndexedDocuments(NamedTuple):
+    end_time: datetime
+    new_page_doc_counts: Counter
+    agreements: list[Agreement]
+    """One for each submitted URL another crawler's stored copy of was met."""
+    urls: IndexedURLs
+
+
+def index_server_paths() -> list[tuple[str, str]]:
+    """The name the server serves each index file under."""
+    return [
+        ("main", f"{settings.DATA_PATH}/{settings.INDEX_NAME}"),
+        ("external_cache", f"{settings.DATA_PATH}/{settings.EXTERNAL_CACHE_INDEX_NAME}"),
+    ]
 
 
 def _document_json(document: Document) -> dict[str, Any]:
@@ -146,3 +176,19 @@ class IndexClient:
                 return None
             raise
         return response.json()["num_stored"]
+
+
+@cache
+def _index_client(socket_path: str) -> IndexClient:
+    return IndexClient(socket_path)
+
+
+# A client's pooled connections must not be shared by a forked child, such as a gunicorn
+# worker forked from a master that had made one, so each process makes its own.
+os.register_at_fork(after_in_child=_index_client.cache_clear)
+
+
+def get_index_client() -> IndexClient:
+    """This process's client of the server at INDEX_SERVER_SOCKET. It blocks, so an async
+    caller must run it in a thread."""
+    return _index_client(settings.INDEX_SERVER_SOCKET)

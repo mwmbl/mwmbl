@@ -213,8 +213,8 @@ HAS_DATABASE = True
 RUN_BACKGROUND_TASKS = os.environ.get("RUN_BACKGROUND_TASKS", "false").lower() == "true"
 
 # Whether this container runs the Rust index server (rust/index_server, started by
-# mwmbl.main). See docs/plans/issue-717-rust-index-server.md: PR 8 of that plan sends
-# batch indexing through it.
+# mwmbl.main), and index_documents and index_pages write through it rather than from
+# Python. See docs/plans/issue-717-rust-index-server.md.
 #
 # It MUST stay off in production until PR 9 of that plan has landed. Until then curation,
 # purge, the external cache and widgets still write the same files from Python, under OFD
