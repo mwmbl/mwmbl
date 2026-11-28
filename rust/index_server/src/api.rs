@@ -19,7 +19,7 @@ use mwmbl_core::{
     blacklist_providers::StaticBlacklistProvider,
     indexer::{ConditionalWrite, Document, TinyIndex},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use tower::limit::GlobalConcurrencyLimitLayer;
 
 pub type Indexes = Arc<HashMap<String, TinyIndex>>;
@@ -114,8 +114,17 @@ struct DocumentsRequest {
 struct DocumentsResponse<'a> {
     stored_urls: &'a HashSet<String>,
     new_urls: &'a HashSet<String>,
-    new_page_doc_counts: &'a HashMap<String, usize>,
+    /// A JSON object, its terms in the order first stored.
+    #[serde(serialize_with = "serialize_counts")]
+    new_page_doc_counts: &'a [(String, usize)],
     agreements: &'a [Agreement],
+}
+
+fn serialize_counts<S: Serializer>(
+    counts: &&[(String, usize)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(counts.iter().map(|(term, count)| (term, count)))
 }
 
 /// Indexes the documents under each of their terms. Clients filter out blacklisted
