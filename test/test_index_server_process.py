@@ -1,5 +1,8 @@
 """The index server's child process under gunicorn, as mwmbl.main runs it."""
 
+import contextlib
+import os
+import select
 import signal
 import subprocess
 import sys
@@ -46,7 +49,7 @@ async def app(scope, receive, send):
 
 if __name__ == "__main__":
     socket_path, index_path, bind = sys.argv[1:]
-    daemon = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(60,), daemon=True)
+    daemon = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(30,), daemon=True)
     daemon.start()
     index_server = IndexServerProcess(socket_path, [("main", index_path)], 2)
     print(daemon.pid, index_server.process.pid, flush=True)
@@ -74,6 +77,16 @@ def _is_worker(process: psutil.Process, args: list[str]) -> bool:
         return False
 
 
+def _kill(master: subprocess.Popen):
+    """Kill the script and everything it started, which a failed test would leave behind."""
+    if master.poll() is None:
+        for child in psutil.Process(master.pid).children(recursive=True):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                child.kill()
+    master.kill()
+    master.wait()
+
+
 class Gunicorn(NamedTuple):
     master: subprocess.Popen
     daemon: psutil.Process
@@ -81,27 +94,38 @@ class Gunicorn(NamedTuple):
     workers: Callable[[], list[psutil.Process]]
 
 
-@pytest.fixture
-def gunicorn(tmp_path):
+def _start(tmp_path: Path, bind: str) -> Gunicorn:
+    """The script's gunicorn, once it has started the index server. The daemon child is a
+    stand-in for the task queue that sleeps for less time than a stuck test would take."""
     index_path = str(tmp_path / "index.tinysearch")
     TinyIndex.create(Document, index_path, num_pages=16, page_size=4096)
     script = tmp_path / "serve.py"
     script.write_text(SERVER_SCRIPT)
-    args = [sys.executable, str(script), str(tmp_path / "index.sock"), index_path, f"unix:{tmp_path / 'web.sock'}"]
+    args = [sys.executable, str(script), str(tmp_path / "index.sock"), index_path, bind]
     repo = Path(__file__).parent.parent
-    master = subprocess.Popen(args, cwd=repo, env={"PYTHONPATH": str(repo)}, stdout=subprocess.PIPE, text=True)
+    env = {**os.environ, "PYTHONPATH": str(repo)}
+    master = subprocess.Popen(args, cwd=repo, env=env, stdout=subprocess.PIPE, text=True)
+    ready, _, _ = select.select([master.stdout], [], [], 30)
+    if not ready:
+        _kill(master)
+        pytest.fail("The index server did not start")
+    daemon, index_server = (psutil.Process(int(pid)) for pid in master.stdout.readline().split())
+
+    def workers():
+        # Forks of the master, unlike the server and multiprocessing's resource tracker.
+        return [child for child in psutil.Process(master.pid).children() if _is_worker(child, args)]
+
+    return Gunicorn(master, daemon, index_server, workers)
+
+
+@pytest.fixture
+def gunicorn(tmp_path):
+    started = _start(tmp_path, f"unix:{tmp_path / 'web.sock'}")
     try:
-        daemon, index_server = (psutil.Process(int(pid)) for pid in master.stdout.readline().split())
-
-        def workers():
-            # Forks of the master, unlike the server and multiprocessing's resource tracker.
-            return [child for child in psutil.Process(master.pid).children() if _is_worker(child, args)]
-
-        _wait_for(lambda: len(workers()) == NUM_WORKERS, "the workers")
-        yield Gunicorn(master, daemon, index_server, workers)
+        _wait_for(lambda: len(started.workers()) == NUM_WORKERS, "the workers")
+        yield started
     finally:
-        master.kill()
-        master.wait()
+        _kill(started.master)
 
 
 def test_the_server_outlives_a_worker_and_stops_with_gunicorn(gunicorn, tmp_path):
@@ -125,6 +149,26 @@ def test_gunicorn_stops_with_an_error_when_the_server_dies(gunicorn):
     gunicorn.index_server.kill()
 
     assert gunicorn.master.wait(30) != 0
+
+
+def test_gunicorn_that_cannot_bind_stops_the_server(tmp_path):
+    started = _start(tmp_path, f"unix:{tmp_path / 'missing' / 'web.sock'}")
+    try:
+        assert started.master.wait(30) != 0
+        assert not _alive(started.index_server)
+    finally:
+        _kill(started.master)
+
+
+def test_starting_fails_when_something_else_is_at_the_socket_path(tmp_path):
+    index_path = str(tmp_path / "index.tinysearch")
+    TinyIndex.create(Document, index_path, num_pages=16, page_size=4096)
+    socket_path = tmp_path / "index.sock"
+    socket_path.write_text("not a socket")
+
+    with pytest.raises(RuntimeError, match="exited as it started"):
+        IndexServerProcess(str(socket_path), [("main", index_path)], 2)
+    assert socket_path.read_text() == "not a socket"
 
 
 def test_starting_fails_when_the_server_exits_at_once(tmp_path):

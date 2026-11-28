@@ -1,10 +1,11 @@
-import contextlib
+import atexit
 import ctypes
 import logging
 import multiprocessing
 import multiprocessing.connection
 import os
 import signal
+import stat
 import threading
 from time import monotonic, sleep
 from typing import Optional
@@ -87,6 +88,13 @@ def run_index_server(parent_pid: int, socket_path: str, index_paths: list[tuple[
     serve_index(socket_path, index_paths, num_threads)
 
 
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
 class IndexServerProcess:
     """The index server's child process, from the gunicorn master's side.
 
@@ -97,17 +105,24 @@ class IndexServerProcess:
 
     def __init__(self, socket_path: str, index_paths: list[tuple[str, str]], num_threads: int):
         os.makedirs(os.path.dirname(socket_path), exist_ok=True)
-        # One a server this container ran before left, so that waiting for it means something.
-        with contextlib.suppress(FileNotFoundError):
+        # One a server this container ran before left, so that waiting for it means
+        # something. Anything else at the path is left for the server to refuse.
+        if _is_socket(socket_path):
             os.remove(socket_path)
         args = (os.getpid(), socket_path, index_paths, num_threads)
+        # A daemon, which starts no children of its own, so that multiprocessing's exit
+        # handler stops it however this process exits: gunicorn skips on_exit when it fails
+        # to bind or crashes, and a child left running would hang that handler's join.
         self.process = multiprocessing.get_context("spawn").Process(
-            target=run_index_server, args=args, name="index-server"
+            target=run_index_server, args=args, name="index-server", daemon=True
         )
         self.process.start()
         self.stopping = threading.Event()
+        # Registered after multiprocessing's exit handler, so run before it: the server it
+        # terminates is not one that died.
+        atexit.register(self.stopping.set)
         deadline = monotonic() + INDEX_SERVER_START_SECONDS
-        while not os.path.exists(socket_path):
+        while not _is_socket(socket_path):
             if self._exited(timeout=0.05):
                 raise RuntimeError("The index server exited as it started")
             if monotonic() > deadline:
@@ -237,8 +252,8 @@ def run():
             seed_crawl_process.start()
             logger.info("Started the seed crawl worker (pid %d)", seed_crawl_process.pid)
 
-        # Before gunicorn, like the task queue. Not a daemon: gunicorn stops it once its
-        # workers have finished the requests that write through it.
+        # Before gunicorn, like the task queue. gunicorn's on_exit stops it once the workers
+        # have finished the requests that write through it.
         index_server = (
             IndexServerProcess(
                 settings.INDEX_SERVER_SOCKET, index_server_paths(settings), settings.INDEX_SERVER_THREADS
