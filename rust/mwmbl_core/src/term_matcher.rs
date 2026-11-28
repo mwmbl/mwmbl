@@ -24,6 +24,8 @@ pub struct TermMatch {
     pub end: usize,
     /// The length in bytes of the lowercased match.
     pub len: usize,
+    /// The length in characters of the lowercased match.
+    pub chars: usize,
 }
 
 pub struct TermMatcher {
@@ -150,6 +152,7 @@ impl DistinctMatches {
             term_id,
             end,
             len: self.0.get(term_id).map_or(0, String::len),
+            chars: self.0.get(term_id).map_or(0, |seen| seen.chars().count()),
         }
     }
 }

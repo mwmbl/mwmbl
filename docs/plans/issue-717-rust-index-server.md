@@ -183,7 +183,7 @@ indexing too, so raise the crawler version.
   explained by ranking (see PR 7), or fixed.
 - `make rust-core` passes.
 
-## PR 7: Make the Rust heuristic ranker match Python
+## PR 7: Make the Rust heuristic ranker match Python (Done)
 **Estimated added lines:** ~170
 **Files:** rust/mwmbl_core/src/rank.rs, rust/mwmbl_core/src/term_matcher.rs, rust/crawler/Cargo.toml
 

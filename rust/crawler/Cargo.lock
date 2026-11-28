@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "crawler_rs"
-version = "2.0.16"
+version = "2.0.17"
 dependencies = [
  "anyhow",
  "async-trait",
