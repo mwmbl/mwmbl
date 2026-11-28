@@ -51,8 +51,8 @@ impl Agreement {
             existing_user_id: stored_copy.author_id,
             title_similarity: trigram_similarity(document.title(), &stored_copy.title),
             extract_similarity: trigram_similarity(document.extract(), &stored_copy.extract),
-            extract_empty: document.extract().trim().is_empty(),
-            existing_extract_empty: stored_copy.extract.trim().is_empty(),
+            extract_empty: document.extract().chars().all(is_python_whitespace),
+            existing_extract_empty: stored_copy.extract.chars().all(is_python_whitespace),
             last_crawled_delta: document
                 .last_crawled()
                 .and_then(|v| stored_last_crawled.map(|v2| v - v2)),
@@ -74,12 +74,19 @@ fn trigram_similarity(first: &str, second: &str) -> f32 {
     shared as f32 / all as f32
 }
 
+/// Whitespace as Python's `str.split` and `str.strip` see it, which takes in the
+/// separators U+001C to U+001F too.
+fn is_python_whitespace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
 /// A string shorter than a trigram is its own only gram, so "" matches "" and "a" doesn't
 /// match "b".
 fn trigrams(text: &str) -> HashSet<String> {
     let normalised: Vec<char> = text
         .to_lowercase()
-        .split_whitespace()
+        .split(is_python_whitespace)
+        .filter(|word| !word.is_empty())
         .join(" ")
         .chars()
         .collect();

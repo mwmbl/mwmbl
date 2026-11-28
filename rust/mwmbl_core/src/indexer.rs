@@ -2,16 +2,15 @@ use std::{
     cmp::{Reverse, max},
     collections::{HashMap, HashSet},
     fs::{self, File, TryLockError},
+    hash::Hash,
     io::{Read, Write},
     path::Path,
-    str::FromStr,
     sync::Arc,
     time::Instant,
 };
 
 use anyhow::{Context, bail};
 use futures_util::future::join_all;
-use reqwest::Url;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -549,10 +548,9 @@ impl TinyIndex {
         let mut submitted_by_url: HashMap<String, Document> = HashMap::new();
 
         for mut doc in documents {
-            // A URL with no domain, such as an IP host or one that doesn't parse, has nothing
-            // to blacklist and is indexed, as Python's filter_blacklisted_documents keeps it.
-            if let Ok(url) = Url::from_str(&doc.url)
-                && let Some(domain) = url.domain()
+            // A URL Python's get_domain finds no domain in is indexed, as Python's
+            // filter_blacklisted_documents keeps it.
+            if let Some(domain) = python_domain(&doc.url)
                 && blacklist.is_domain_blacklisted(domain).await
             {
                 continue;
@@ -571,7 +569,8 @@ impl TinyIndex {
         }
         let page_documents = group_in_first_seen_order(page_documents);
 
-        let mut new_page_doc_counts: HashMap<String, usize> = HashMap::new();
+        let mut new_page_doc_counts: Vec<(String, usize)> = Vec::new();
+        let mut term_positions: HashMap<String, usize> = HashMap::new();
         let mut stored_urls: HashSet<String> = HashSet::new();
         let mut held_urls: HashSet<String> = HashSet::new();
         let mut copy_pages: Vec<(StoredCopy, usize)> = Vec::new();
@@ -582,8 +581,14 @@ impl TinyIndex {
             for stored in page.stored {
                 if !matches!(stored.state(), Some(DocumentState::SyncedWithMainIndex))
                     && let Some(term) = stored.term()
+                    && let Some(count) = entry_in_first_seen_order(
+                        &mut new_page_doc_counts,
+                        &mut term_positions,
+                        term.to_owned(),
+                        || 0,
+                    )
                 {
-                    *new_page_doc_counts.entry(term.to_owned()).or_default() += 1;
+                    *count += 1;
                 }
                 stored_urls.insert(stored.url().to_owned());
             }
@@ -597,13 +602,13 @@ impl TinyIndex {
                         .or_insert(last_crawled);
                     *latest = max(*latest, last_crawled);
                 }
-                let position = *copy_positions
-                    .entry(stored_copy.clone())
-                    .or_insert_with(|| {
-                        copy_pages.push((stored_copy, 0));
-                        copy_pages.len() - 1
-                    });
-                if let Some((_, count)) = copy_pages.get_mut(position) {
+                let count = entry_in_first_seen_order(
+                    &mut copy_pages,
+                    &mut copy_positions,
+                    stored_copy,
+                    || 0,
+                );
+                if let Some(count) = count {
                     *count += 1;
                 }
             }
@@ -658,15 +663,36 @@ fn group_in_first_seen_order(
     let mut grouped: Vec<(usize, Vec<Document>)> = Vec::new();
     let mut positions: HashMap<usize, usize> = HashMap::new();
     for (page, doc) in page_documents {
-        let position = *positions.entry(page).or_insert_with(|| {
-            grouped.push((page, Vec::new()));
-            grouped.len() - 1
-        });
-        if let Some((_, docs)) = grouped.get_mut(position) {
+        if let Some(docs) = entry_in_first_seen_order(&mut grouped, &mut positions, page, Vec::new)
+        {
             docs.push(doc);
         }
     }
     grouped
+}
+
+/// The value for `key` in `ordered`, which keeps its keys in the order first met, made with
+/// `new` if `key` is new. `positions` is where each key is in `ordered`.
+fn entry_in_first_seen_order<'a, K: Hash + Eq + Clone, V>(
+    ordered: &'a mut Vec<(K, V)>,
+    positions: &mut HashMap<K, usize>,
+    key: K,
+    new: impl FnOnce() -> V,
+) -> Option<&'a mut V> {
+    let position = *positions.entry(key.clone()).or_insert_with(|| {
+        ordered.push((key, new()));
+        ordered.len() - 1
+    });
+    ordered.get_mut(position).map(|(_, value)| value)
+}
+
+/// The domain of `url` as Python's `get_domain` finds it: everything from the last `://` on
+/// its first line to the next `/`, with any port and user info. None where Python's regex
+/// doesn't match.
+fn python_domain(url: &str) -> Option<&str> {
+    let first_line = url.split('\n').next()?;
+    let after_scheme = first_line.rfind("://")? + "://".len();
+    url.get(after_scheme..)?.split('/').next()
 }
 
 /// For each URL, the stored copy most of its pages hold, the first met on a tie. Pages need
@@ -726,7 +752,9 @@ pub fn create_index(
 
 pub struct IndexedDocuments {
     end_time: Instant,
-    new_page_doc_counts: HashMap<String, usize>,
+    /// In the order the terms were first stored, so that ties between counts break as
+    /// Python's `Counter.most_common` breaks them.
+    new_page_doc_counts: Vec<(String, usize)>,
     agreements: Vec<Agreement>,
     new_urls: HashSet<String>,
     stored_urls: HashSet<String>,
@@ -739,7 +767,7 @@ impl IndexedDocuments {
     }
 
     #[must_use]
-    pub fn new_page_doc_counts(&self) -> &HashMap<String, usize> {
+    pub fn new_page_doc_counts(&self) -> &[(String, usize)] {
         &self.new_page_doc_counts
     }
 
@@ -977,6 +1005,9 @@ fn merge_user_ids(existing: Option<&[i32]>, document: &Document) -> Option<Vec<i
     (!combined.is_empty()).then_some(combined)
 }
 
+/// A term's documents on a page, and whether an incoming document has the term.
+type TermDocuments<'a> = (bool, Vec<&'a Document>);
+
 /// Curated documents first, then widgets, then the rest by rank within their term. Terms
 /// tie in the order they were first met: the incoming documents', then the page's own.
 fn sort_documents<'a, I, J, R: Ranker>(
@@ -1003,7 +1034,7 @@ where
     let (incoming_widgets, incoming_other): (Vec<_>, Vec<_>) =
         documents.into_iter().partition(|doc| is_widget(doc));
 
-    let mut term_documents: Vec<(Option<&str>, bool, Vec<&Document>)> = Vec::new();
+    let mut term_documents: Vec<(Option<&str>, TermDocuments)> = Vec::new();
     let mut term_positions: HashMap<Option<&str>, usize> = HashMap::new();
     let incoming_with_terms = incoming_other
         .into_iter()
@@ -1012,18 +1043,18 @@ where
     let existing = existing_other.into_iter().map(|doc| (doc, false));
     for (doc, is_incoming) in incoming_with_terms.chain(existing) {
         let term = doc.term.as_deref();
-        let position = *term_positions.entry(term).or_insert_with(|| {
-            term_documents.push((term, is_incoming, Vec::new()));
-            term_documents.len() - 1
-        });
-        if let Some((_, _, docs)) = term_documents.get_mut(position) {
+        let entry =
+            entry_in_first_seen_order(&mut term_documents, &mut term_positions, term, || {
+                (is_incoming, Vec::new())
+            });
+        if let Some((_, docs)) = entry {
             docs.push(doc);
         }
     }
     // Those of the terms no incoming document has are already in order.
     let mut by_rank: Vec<(usize, &Document)> = term_documents
         .into_iter()
-        .flat_map(|(term, is_incoming, docs)| {
+        .flat_map(|(term, (is_incoming, docs))| {
             let ordered = match term {
                 Some(term) if is_incoming => {
                     let terms: Vec<&str> = term.split_whitespace().collect();

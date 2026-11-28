@@ -3,7 +3,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
+use mwmbl_core::blacklist_providers::{BuiltInRulesBlacklistProvider, StaticBlacklistProvider};
 use mwmbl_core::index::{pack_page, read_index_page, write_index_page};
 use mwmbl_core::indexer::{
     Document, DocumentSource, DocumentState, IndexMode, PageItem, TinyIndex, create_index,
@@ -194,22 +194,26 @@ async fn copies_of_a_url_merge_their_history_and_a_later_title_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_url_with_no_domain_is_indexed_and_a_blacklisted_one_is_not() {
+async fn a_url_is_blacklisted_by_the_domain_python_finds_in_it() {
     let scratch = ScratchIndex::new(64);
     let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
-    let blacklist = StaticBlacklistProvider::new(["bad.example".to_owned()].into());
     let urls = [
-        "http://192.168.1.1/admin",
         "not a url",
-        "https://bad.example/",
+        "https://www.rust-lang.org/",
+        "http://192.168.1.1/admin",
+        "https://porn site.com/",
+        "http://pornhub.com:99999/",
     ];
     let documents = urls.map(|url| document("Rust", url, 1, 1));
 
-    let indexed = index.index_documents(documents, &blacklist).await.unwrap();
+    let indexed = index
+        .index_documents(documents, &BuiltInRulesBlacklistProvider::new())
+        .await
+        .unwrap();
 
     let mut stored: Vec<&str> = indexed.stored_urls().iter().map(String::as_str).collect();
     stored.sort_unstable();
-    assert_eq!(stored, ["http://192.168.1.1/admin", "not a url"]);
+    assert_eq!(stored, ["https://www.rust-lang.org/", "not a url"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
