@@ -195,6 +195,10 @@ URL a page keeps and which documents the trim of a full page drops.
   unchanged.
 - What is left is near-ties: Rust scores in `f32` and Python in `f64`, so two scores a few
   ulps apart in Python can tie in Rust.
+- Intended difference: Python's `urlparse` raises `ValueError` on an unbalanced bracket
+  (`http://[::1/x`), an invalid bracketed host, or a netloc that NFKC normalization changes,
+  which aborts the combine of that page in Python. Rust scores such a URL like any other.
+  PR 8's parity test should leave these out or expect the difference.
 - `make rust-core` passes.
 
 ## PR 8: Batch indexing through the server

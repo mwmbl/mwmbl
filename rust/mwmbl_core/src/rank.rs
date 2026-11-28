@@ -6,6 +6,7 @@ use std::{
 
 use anyhow::bail;
 use regex::{Regex, RegexBuilder};
+use reqwest::Url;
 
 use crate::{
     constants::{
@@ -62,7 +63,7 @@ impl Ranker for HeuristicRanker {
 
 #[allow(clippy::cast_precision_loss)]
 fn score_result(matchers: &QueryMatchers, result: &Document) -> f32 {
-    let Ok(features) = features_in(matchers, result, Units::Chars) else {
+    let Ok(features) = features_in(matchers, result, Scorer::Heuristic) else {
         eprintln!("Cannot score result");
         return 0.0;
     };
@@ -161,41 +162,58 @@ pub fn get_features(terms: &[&str], doc: &Document, is_complete: bool) -> anyhow
 
 /// The same features as [`get_features_regex`], without compiling a regex per document.
 pub fn get_features_with(matchers: &QueryMatchers, doc: &Document) -> anyhow::Result<Features> {
-    features_in(matchers, doc, Units::Bytes)
+    features_in(matchers, doc, Scorer::Ltr)
 }
 
-/// What match positions and lengths are counted in: the LTR features count bytes, and the
-/// heuristic counts characters, as Python's heuristic does.
+/// Whose features: the LTR features split a URL with the `url` crate and count bytes, as
+/// `mwmbl_rank`'s pipeline does, and the heuristic splits it as Python's `urlparse` does and
+/// counts characters, as Python's heuristic does.
 #[derive(Clone, Copy)]
-enum Units {
-    Bytes,
-    Chars,
+enum Scorer {
+    Ltr,
+    Heuristic,
 }
 
-fn features_in(matchers: &QueryMatchers, doc: &Document, units: Units) -> anyhow::Result<Features> {
+fn features_in(
+    matchers: &QueryMatchers,
+    doc: &Document,
+    scorer: Scorer,
+) -> anyhow::Result<Features> {
     let terms = matchers.text.terms();
-    let (url_path, domain, url_query) = parse_url(terms, doc)?;
+    let (url_path, domain, url_query) = parse_url(terms, doc, scorer)?;
     let features = assemble_features(
         terms,
         doc,
         &url_path,
         &domain,
         &url_query,
-        |text| match_features_in(&matchers.text, text, units),
-        |text| match_features_in(&matchers.url, text, units),
+        |text| match_features_in(&matchers.text, text, scorer),
+        |text| match_features_in(&matchers.url, text, scorer),
     )?;
     Ok(features)
 }
 
-/// The path, netloc and query of a document's URL, or an error if it can't be scored.
+/// The path, domain and query of a document's URL, or an error if it can't be scored.
 fn parse_url(
     terms: &[impl AsRef<str>],
     doc: &Document,
+    scorer: Scorer,
 ) -> anyhow::Result<(String, String, String)> {
     if terms.is_empty() {
         bail!("terms must containt at least 1 element");
     }
-    Ok(split_url(doc.url()))
+    if matches!(scorer, Scorer::Heuristic) {
+        return Ok(split_url(doc.url()));
+    }
+    let parsed_url = Url::parse(doc.url())?;
+    let Some(domain) = parsed_url.domain() else {
+        bail!("Url must have a domain");
+    };
+    Ok((
+        parsed_url.path().to_owned(),
+        domain.to_owned(),
+        parsed_url.query().unwrap_or("").to_owned(),
+    ))
 }
 
 /// The schemes whose URLs Python's `urlparse` splits params off the path of.
@@ -227,6 +245,7 @@ fn split_url(url: &str) -> (String, String, String) {
     let mut netloc = "";
     if let Some(after) = rest.strip_prefix("//") {
         let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        // `end` is the position of an ASCII character or the end, so the split always holds.
         (netloc, rest) = after.split_at_checked(end).unwrap_or((after, ""));
     }
     let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
@@ -256,7 +275,7 @@ pub fn get_features_regex(
     re_text: &Regex,
     re_url: &Regex,
 ) -> anyhow::Result<Features> {
-    let (url_path, domain, url_query) = parse_url(terms, doc)?;
+    let (url_path, domain, url_query) = parse_url(terms, doc, Scorer::Ltr)?;
     Ok(get_features_regex_unchecked(
         terms, doc, &url_path, &domain, &url_query, re_text, re_url,
     ))
@@ -411,18 +430,18 @@ pub fn get_match_features_with(
     matcher: &TermMatcher,
     result_string: &str,
 ) -> Result<MatchFeatures, regex::Error> {
-    match_features_in(matcher, result_string, Units::Bytes)
+    match_features_in(matcher, result_string, Scorer::Ltr)
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn match_features_in(
     matcher: &TermMatcher,
     result_string: &str,
-    units: Units,
+    scorer: Scorer,
 ) -> Result<MatchFeatures, regex::Error> {
-    let length = |text: &str| match units {
-        Units::Bytes => text.len(),
-        Units::Chars => text.chars().count(),
+    let length = |text: &str| match scorer {
+        Scorer::Ltr => text.len(),
+        Scorer::Heuristic => text.chars().count(),
     };
     let mut last_match_char: f32 = 1.0;
     let mut match_length: f32 = 0.0;
@@ -430,10 +449,13 @@ fn match_features_in(
     matcher.for_each_match(result_string, |found| {
         if !seen_term_ids.contains(&found.term_id) {
             seen_term_ids.push(found.term_id);
-            last_match_char = length(result_string.get(..found.end).unwrap_or_default()) as f32;
-            match_length += match units {
-                Units::Bytes => found.len,
-                Units::Chars => found.chars,
+            // `end` is where the matcher found a match in `result_string`, so it is a
+            // character boundary and the prefix is always there.
+            let before_end = result_string.get(..found.end).unwrap_or_default();
+            last_match_char = length(before_end) as f32;
+            match_length += match scorer {
+                Scorer::Ltr => found.len,
+                Scorer::Heuristic => found.chars,
             } as f32;
         }
     })?;
@@ -528,6 +550,13 @@ mod tests {
     }
 
     #[test]
+    fn the_ltr_features_still_split_a_url_with_the_url_crate() {
+        let ltr = get_features(&["a"], &doc("a", "https://example.com/a;p"), true).unwrap();
+        assert_eq!(ltr.path_length, 4.0);
+        assert!(get_features(&["a"], &doc("a", "http://192.168.1.1/"), true).is_err());
+    }
+
+    #[test]
     fn an_ip_host_or_a_url_that_does_not_parse_is_scored() {
         let matchers = QueryMatchers::new(&["rust"], true);
         for url in ["http://192.168.1.1/", "not a url"] {
@@ -539,7 +568,7 @@ mod tests {
     fn match_positions_and_lengths_count_characters() {
         let matchers = QueryMatchers::new(&["müller"], true);
         let title = doc("é müller", "https://a.b/");
-        let features = features_in(&matchers, &title, Units::Chars).unwrap();
+        let features = features_in(&matchers, &title, Scorer::Heuristic).unwrap();
         assert_eq!(features.title.last_match_char, 8.0);
         assert_eq!(features.title.match_length, 6.0);
     }
