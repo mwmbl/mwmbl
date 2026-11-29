@@ -13,7 +13,7 @@ class Command(BaseCommand):
     help = "Apply the index changes recorded since a full dump to the index restored from it"
 
     def add_arguments(self, parser):
-        parser.add_argument("index_path", type=Path, help="The restored index")
+        parser.add_argument("index_path", type=Path, help="The restored index, which nothing else may be writing to")
         since = parser.add_mutually_exclusive_group(required=True)
         since.add_argument("--dump-key", help="The full dump the index was restored from, as dump_index printed it")
         since.add_argument("--since", type=datetime.fromisoformat, help="Replay changes from this ISO time on")

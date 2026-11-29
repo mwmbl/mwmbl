@@ -6,8 +6,10 @@ document that is already on its page changes nothing, so that overlap is harmles
 overlap between change files themselves, whose ids are skipped once applied.
 
 Each recorded document is what a write stored, so it replaces the page's document with the
-same URL and term rather than being merged into it the way a crawled document is: its
-user_ids and crawl time are already the merged ones. The page is then put back in the order
+same URL rather than being merged into it the way a crawled document is: its user_ids and
+crawl time are already the merged ones. By URL whatever the term, because indexing and
+curation keep one document per URL on a page, so a write that stored a URL under a new
+term dropped its copy under the old one. The page is then put back in the order
 indexing would give it (index_batches.sort_documents): curated documents first, then
 widgets, then each term's documents ranked by the HeuristicRanker and interleaved term by
 term. So a page that has filled up since the dump drops the same kind of document indexing
@@ -15,12 +17,17 @@ would have dropped - the lowest-ranked of its most crowded terms.
 
 Removals are not recorded (see mwmbl.indexer.index_changes), so a replay can bring back a
 document purged, reverted or pushed off its page since the dump, until the next full one.
+
+The replay is for a freshly restored index that nothing else is writing to - possibly at
+the search index's own path, with the server stopped. Onto the live index it would put
+flushed versions of documents back over newer writes still in the stream.
 """
 
 import hashlib
 import json
 import tempfile
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from itertools import groupby
 from logging import getLogger
 from pathlib import Path
@@ -36,11 +43,16 @@ from mwmbl.tinysearchengine.rank import HeuristicRanker
 
 logger = getLogger(__name__)
 
+# A dump's `started` is the dumping host's clock and change file ids are Redis's, so the
+# replay starts a little earlier than the dump to cover drift between the two. Overlap is
+# harmless.
+CLOCK_MARGIN = timedelta(minutes=10)
+
 
 def replay_changes_since_dump(client, bucket: str, dump_key: str, index_path: Path) -> int:
     """Replay the changes recorded since this full dump started onto the index restored from it."""
     manifest = json.loads(client.get_object(Bucket=bucket, Key=_manifest_key(dump_key))["Body"].read())
-    since = datetime.fromisoformat(manifest["started"])
+    since = datetime.fromisoformat(manifest["started"]) - CLOCK_MARGIN
     return replay_index_changes(client, bucket, manifest["index_name"], index_path, since)
 
 
@@ -61,10 +73,14 @@ def replay_index_changes(client, bucket: str, index_name: str, index_path: Path,
                 # Streamed rather than loaded: a file can hold up to the stream's cap of entries.
                 entries = (json.loads(line) for line in lines_file)
                 num_file_applied = _apply(index, ranker, _entries_after(entries, applied_up_to))
+                # Ids only rise within a file, and files are in order of their first id. The
+                # last line rather than the manifest's last_id: a flush that another one
+                # trimmed under it uploads fewer entries than its last_id says.
+                lines_file.seek(0)
+                last_line = deque(lines_file, maxlen=1)[0]
+                applied_up_to = max(applied_up_to, _split_id(json.loads(last_line)["id"]))
             logger.info(f"Replayed {num_file_applied} of {manifest['count']} index changes from {key}")
             num_applied += num_file_applied
-            # Ids only rise within a file, and files are in order of their first id.
-            applied_up_to = max(applied_up_to, _split_id(manifest["last_id"]))
     return num_applied
 
 
@@ -123,16 +139,19 @@ def _apply(index: TinyIndex, ranker: HeuristicRanker, entries: Iterable[dict]) -
     # to read and store each page once per write rather than once per document.
     num_applied = 0
     for page_index, page_entries in groupby(entries, key=lambda entry: entry["page"]):
-        # Later entries for the same URL and term are newer writes of it, so they win.
+        # Later entries for the same URL are newer writes of it, so they win.
         incoming = {}
+        num_entries = 0
         for entry in page_entries:
             document = Document(*entry["doc"])
-            incoming[(document.url, document.term)] = document
+            incoming.pop(document.url, None)
+            incoming[document.url] = document
+            num_entries += 1
         try:
             with index.page(page_index) as page:
-                kept = [doc for doc in page.documents if (doc.url, doc.term) not in incoming]
+                kept = [doc for doc in page.documents if doc.url not in incoming]
                 page.store(_ordered(kept, list(incoming.values()), ranker))
-            num_applied += len(incoming)
+            num_applied += num_entries
         except PageError:
             logger.exception("Skipping index page %d", page_index)
     return num_applied

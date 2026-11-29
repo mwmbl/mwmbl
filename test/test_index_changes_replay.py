@@ -3,6 +3,7 @@
 import json
 import os
 from datetime import datetime, timezone
+from itertools import islice
 from unittest.mock import patch
 
 import boto3
@@ -11,7 +12,7 @@ import redis
 from django.core.management import CommandError, call_command
 from moto import mock_aws
 
-from mwmbl.indexer import index_changes
+from mwmbl.indexer import index_changes, index_changes_dump
 from mwmbl.indexer.dump import dump_index
 from mwmbl.indexer.index_changes import register_index_change_recorder, stream_key
 from mwmbl.indexer.index_changes_dump import flush_index_changes
@@ -85,18 +86,18 @@ def test_changes_are_applied_in_order(changes_redis, client, settings, index_pat
     assert _urls(index_path, page=5) == ["https://d.example"]
 
 
-def test_a_newer_write_of_a_url_and_term_replaces_the_older(changes_redis, client, settings, index_path):
+def test_a_newer_write_of_a_url_replaces_the_older_under_any_term(changes_redis, client, settings, index_path):
     with TinyIndex(Document, index_path, "w") as index:
         with index.page(PAGE) as page:
-            page.store([_document("https://a.example", extract="Old"), _document("https://a.example", term="other")])
+            page.store([_document("https://a.example", extract="Old"), _document("https://b.example")])
     _flush(changes_redis, client, settings, [_document("https://a.example", extract="Middle")])
-    _flush(changes_redis, client, settings, [_document("https://a.example", extract="New")], start_second=1)
+    _flush(changes_redis, client, settings, [_document("https://a.example", term="other", extract="New")], 1)
 
     _replay(client, settings, index_path)
 
     with TinyIndex(Document, index_path) as index:
-        stored = {(document.term, document.extract) for document in index.get_page(PAGE)}
-    assert stored == {("term", "New"), ("other", "An extract")}
+        stored = {(document.url, document.term, document.extract) for document in index.get_page(PAGE)}
+    assert stored == {("https://a.example", "other", "New"), ("https://b.example", "term", "An extract")}
 
 
 def test_overlapping_change_files_are_applied_once(changes_redis, client, settings, index_path):
@@ -106,6 +107,19 @@ def test_overlapping_change_files_are_applied_once(changes_redis, client, settin
     _flush(changes_redis, client, settings, [_document("https://b.example")], start_second=1)
 
     assert _replay(client, settings, index_path) == 2
+
+
+def test_a_file_cut_short_by_another_flush_skips_no_later_entries(changes_redis, client, settings, index_path):
+    # A flush that another trimmed under it: its manifest's last_id is past its last entry.
+    read_entries = index_changes_dump._read_entries
+    with (
+        patch.object(changes_redis, "xtrim"),
+        patch.object(index_changes_dump, "_read_entries", lambda *args: islice(read_entries(*args), 1)),
+    ):
+        _flush(changes_redis, client, settings, [_document("https://a.example"), _document("https://b.example")])
+    _flush(changes_redis, client, settings, [_document("https://c.example")], start_second=2)
+
+    assert _replay(client, settings, index_path) == 3
 
 
 def test_change_files_ending_before_since_are_skipped(changes_redis, client, settings, index_path):

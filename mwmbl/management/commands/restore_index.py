@@ -25,5 +25,9 @@ class Command(BaseCommand):
         restore_index(client, bucket, options["key"], options["output_path"])
         self.stdout.write(f"Restored {options['key']} to {options['output_path']}")
         if options["with_changes"]:
+            self.stdout.write(
+                f"Replaying index changes; should this fail, rerun just the replay with "
+                f"replay_index_changes --dump-key {options['key']} {options['output_path']}"
+            )
             num_applied = replay_changes_since_dump(client, bucket, options["key"], options["output_path"])
             self.stdout.write(f"Replayed {num_applied} index changes")
