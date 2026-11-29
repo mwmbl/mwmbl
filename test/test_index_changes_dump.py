@@ -129,6 +129,21 @@ def test_an_empty_stream_uploads_nothing(changes_redis, client):
     assert _keys(client) == []
 
 
+def test_a_flush_overtaken_by_another_uploads_nothing(changes_redis, client, monkeypatch):
+    _add(changes_redis, "1000-0", 1, "https://a.example")
+    xrevrange = changes_redis.xrevrange
+
+    def xrevrange_then_flush_elsewhere(*args, **kwargs):
+        latest = xrevrange(*args, **kwargs)
+        changes_redis.xtrim(KEY, minid="1000-1", approximate=False)
+        return latest
+
+    monkeypatch.setattr(changes_redis, "xrevrange", xrevrange_then_flush_elsewhere)
+
+    assert flush_index_changes(changes_redis, client, BUCKET, INDEX_NAME) is None
+    assert _keys(client) == []
+
+
 def test_a_failed_upload_leaves_the_stream_as_it_was(changes_redis, client, monkeypatch):
     _add(changes_redis, "1000-0", 1, "https://a.example")
 

@@ -69,6 +69,10 @@ def flush_index_changes(redis_client: redis.Redis, client, bucket: str, index_na
                 sha256.update(encoded)
                 size += len(encoded)
                 count += 1
+        # Another flush can trim everything up to last_id between reading it and here.
+        if count == 0:
+            logger.info(f"Another flush has already flushed the index changes for {index_name}")
+            return None
         compressed_file.seek(0)
         object_key = f"{DUMPS_PREFIX}{index_name}/changes/{_sortable_id(first_id)}_{_sortable_id(last_id)}.jsonl.zst"
         logger.info(f"Flushing {count} index changes to {object_key}")
