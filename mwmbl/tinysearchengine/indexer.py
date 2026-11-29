@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum
 from io import UnsupportedOperation
 from logging import getLogger
-from typing import Callable, Generic, List, Optional, TypeVar
+from typing import Callable, Dict, Generic, List, Optional, TypeVar
 
 import mmh3
 
@@ -62,17 +62,21 @@ _page_locking_supported = True
 
 # Called after every _OpenPage.store() with the index, the page index and the documents
 # that store added or changed. This module is also used outside Django, so it does not
-# know what anyone wants done with those; mwmbl.apps registers the recorder that keeps
-# the incremental dumps current - see mwmbl.indexer.index_changes.
+# know what anyone wants done with those; mwmbl.indexer.index_changes registers the
+# recorder that keeps the incremental dumps current.
 StoreListener = Callable[["TinyIndex", int, list], None]
-_store_listeners: List[StoreListener] = []
+# Keyed by the index's resolved path, so a symlinked or relative DATA_PATH names the same
+# file as the real path, and an index nobody listens to - the external cache, a scratch
+# copy - pays nothing for the snapshot _OpenPage takes for listeners.
+_store_listeners: Dict[str, List[StoreListener]] = {}
 
 
-def add_store_listener(listener: StoreListener):
+def add_store_listener(index_path, listener: StoreListener):
+    listeners = _store_listeners.setdefault(os.path.realpath(index_path), [])
     # AppConfig.ready() can run more than once in a process, and a listener registered
     # twice would hear every write twice.
-    if listener not in _store_listeners:
-        _store_listeners.append(listener)
+    if listener not in listeners:
+        listeners.append(listener)
 
 
 def _comparable(document) -> str:
@@ -298,7 +302,8 @@ class _OpenPage(Generic[T]):
             self.reset = True
         # Taken now rather than at store(): callers are free to change `documents` in place
         # while they build what they store.
-        self._previous = {_comparable(document) for document in self.documents} if _store_listeners else set()
+        listening = bool(index.store_listeners)
+        self._previous = {_comparable(document) for document in self.documents} if listening else set()
 
     def store(self, values: List[T]) -> int:
         """Write these values to the page, returning how many of them actually fit.
@@ -308,11 +313,11 @@ class _OpenPage(Generic[T]):
         precisely because what you pass is not necessarily what ends up stored.
         """
         num_stored = self._index.store_in_page(self._page_index, values)
-        if _store_listeners:
+        if self._index.store_listeners:
             stored = values[:num_stored]
             changed = [value for value in stored if _comparable(value) not in self._previous]
             if changed:
-                for listener in _store_listeners:
+                for listener in self._index.store_listeners:
                     listener(self._index, self._page_index, changed)
         return num_stored
 
@@ -336,6 +341,7 @@ class TinyIndex(Generic[T]):
         self.item_factory = item_factory
         self.index_path = index_path
         self.mode = mode
+        self.store_listeners = _store_listeners.get(os.path.realpath(index_path), []) if _store_listeners else []
 
         self.num_pages = metadata.num_pages
         self.page_size = metadata.page_size

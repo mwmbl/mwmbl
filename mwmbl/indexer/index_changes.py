@@ -32,7 +32,7 @@ from typing import Optional
 import redis
 from django.conf import settings
 
-from mwmbl.tinysearchengine.indexer import Document, TinyIndex
+from mwmbl.tinysearchengine.indexer import Document, TinyIndex, add_store_listener
 
 logger = getLogger(__name__)
 
@@ -70,18 +70,22 @@ def get_redis() -> redis.Redis:
     return _redis
 
 
+def register_index_change_recorder():
+    """Record writes to the search index, if RECORD_INDEX_CHANGES is on. Run at startup.
+
+    The whole path rather than the file name: a scratch or rebuilt index may share the
+    search index's name in another directory.
+    """
+    if settings.RECORD_INDEX_CHANGES:
+        add_store_listener(Path(settings.DATA_PATH) / settings.INDEX_NAME, record_index_changes)
+
+
 def record_index_changes(index: TinyIndex, page_index: int, documents: list[Document]):
     """Append these documents, just stored on this page, to the index's change stream.
 
     Each entry has `page`, the page index, and `doc`, the JSON of Document.as_tuple() -
     exactly what the page holds. The entry ID is the time it was recorded, in ms.
     """
-    # The whole path rather than the file name: a scratch or rebuilt index may share the
-    # search index's name in another directory.
-    search_index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
-    if not settings.RECORD_INDEX_CHANGES or Path(index.index_path) != search_index_path:
-        return
-
     key = stream_key(settings.INDEX_NAME)
     try:
         pipeline = get_redis().pipeline(transaction=False)

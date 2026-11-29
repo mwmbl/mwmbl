@@ -4,8 +4,7 @@ from typing import Optional
 from django.apps import AppConfig
 from django.conf import settings
 
-from mwmbl.indexer.index_changes import record_index_changes
-from mwmbl.tinysearchengine.indexer import add_store_listener
+from mwmbl.indexer.index_changes import register_index_change_recorder
 
 
 def create_index(index_name, num_pages, rebuild_on_mismatch=False):
@@ -103,7 +102,7 @@ class MwmblConfig(AppConfig):
         # grace in app.json has to cover.
         create_index(settings.EXTERNAL_CACHE_INDEX_NAME, settings.EXTERNAL_CACHE_NUM_PAGES, rebuild_on_mismatch=True)
 
-        add_store_listener(record_index_changes)
+        register_index_change_recorder()
         if settings.HAS_DATABASE:
             import mwmbl.signals  # noqa: F401 - connects the post_save receivers
 
