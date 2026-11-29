@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<services version="1.0">
+  <container id="default" version="1.0">
+    <search/>
+    <document-api/>
+  </container>
+  <content id="docs" version="1.0">
+    <redundancy>1</redundancy>
+    <documents>
+      <document type="doc" mode="index"/>
+    </documents>
+    <tuning>
+      <!-- The feed block defaults to 75% disk and 80% memory; this container's shared disk sits above that. -->
+      <resource-limits>
+        <disk>0.98</disk>
+        <memory>0.95</memory>
+      </resource-limits>
+    </tuning>
+    <nodes>
+      <node hostalias="node1" distribution-key="0"/>
+    </nodes>
+  </content>
+</services>

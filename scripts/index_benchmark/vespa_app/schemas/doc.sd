@@ -1,0 +1,30 @@
+schema doc {
+    document doc {
+        field title type string {
+            indexing: index | summary
+            index: enable-bm25
+            stemming: none
+        }
+        field url type string {
+            indexing: summary
+        }
+        field urltext type string {
+            indexing: index
+            index: enable-bm25
+            stemming: none
+        }
+        field extract type string {
+            indexing: index | summary
+            index: enable-bm25
+            stemming: none
+        }
+    }
+    fieldset default {
+        fields: title, urltext, extract
+    }
+    rank-profile bm25 {
+        first-phase {
+            expression: bm25(title) + bm25(urltext) + bm25(extract)
+        }
+    }
+}
