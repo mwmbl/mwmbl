@@ -113,13 +113,28 @@ def page_out(pid, marker):
     os.close(pidfd)
 
 
+def resident_data_bytes(pid, marker):
+    """Bytes of pid's data mappings still in memory, to check that page_out worked."""
+    total, current = 0, False
+    for line in open(f"/proc/{pid}/smaps"):
+        fields = line.split()
+        if "-" in fields[0] and len(fields) >= 5:
+            current = len(fields) == 6 and marker in fields[5]
+        elif current and fields[0] == "Rss:":
+            total += int(fields[1]) * 1024
+    return total
+
+
 def make_cold(engine):
+    """Evict the engine's data, and return how many bytes of it are still resident."""
     root = psutil.Process(engine.data_pid())
-    for proc in [root, *root.children(recursive=True)]:
+    procs = [root, *root.children(recursive=True)]
+    for proc in procs:
         page_out(proc.pid, engine.data_marker())
     os.sync()
     with open("/proc/sys/vm/drop_caches", "w") as f:
         f.write("3")
+    return sum(resident_data_bytes(proc.pid, engine.data_marker()) for proc in procs)
 
 
 def disk_reads():
@@ -143,9 +158,9 @@ def evaluate(engine, judgments):
         start = time.perf_counter()
         engine.search(t)
         warm.append((time.perf_counter() - start) * 1000)
-    cold, reads = [], []
+    cold, reads, resident = [], [], []
     for t in random.Random(0).sample(searchable, COLD_QUERIES):
-        make_cold(engine)
+        resident.append(make_cold(engine))
         before = disk_reads()
         start = time.perf_counter()
         engine.search(t)
@@ -160,6 +175,7 @@ def evaluate(engine, judgments):
         cold_p50_ms=cold_p50,
         cold_p95_ms=cold_p95,
         cold_reads_per_query=statistics.mean(reads),
+        resident_after_evict_bytes=statistics.mean(resident),
     )
 
 
@@ -430,7 +446,12 @@ class Elasticsearch:
         return self.work
 
     def size(self):
-        return self.es.indices.stats(index="docs")["indices"]["docs"]["primaries"]["store"]["size_in_bytes"]
+        # Merged-away segment files are deleted asynchronously, so wait for the store size to settle.
+        sizes = []
+        while len(sizes) < 3 or len(set(sizes[-3:])) > 1:
+            time.sleep(5)
+            sizes.append(self.es.indices.stats(index="docs")["indices"]["docs"]["primaries"]["store"]["size_in_bytes"])
+        return sizes[-1]
 
     def ram(self):
         return tree_rss(self.server.pid)

@@ -118,3 +118,48 @@ Run one engine per process, as root (for the cold-cache measurement):
 ```bash
 VENV/bin/python scripts/index_benchmark/alternatives.py CORPUS OUT 1000000 elasticsearch
 ```
+
+### Results (November 2026, 4 CPUs, 15 GB RAM)
+
+At 3.27M docs. Projected size is bytes per doc × 790M. Latency is top 10 with stored fields, warm and
+cold, p50 / p95 in ms. Server latencies include the client round trip (1–3 ms for the HTTP engines).
+
+| Engine | B/doc | 790M projection | NDCG@10 | Warm | Cold | Disk reads/query (cold) | Build | Server RAM |
+|---|---|---|---|---|---|---|---|---|
+| tantivy | 321 | 254 GB | 0.432 | 0.70 / 16 | 35 / 71 | 299 | 28 s | in-process |
+| Elasticsearch 9.4 | 229 | 181 GB | 0.425 | 7.3 / 11 | 21 / 27 | 129 | 246 s | 2.7 GB |
+| Manticore 32 | 439 | 347 GB | 0.430 | 1.4 / 55 | 6.6 / 62 | 55 | 240 s | 0.4 GB |
+| PISA (+ zstd doc store) | 639 | 505 GB | 0.487 | 1.3 / 2.0 | 13 / 27 | 88 | 82 s | in-process |
+| Xapian 1.4 | 898 | 709 GB | 0.487 | 0.63 / 10 | 4.8 / 16 | 73 | 726 s | in-process |
+| Vespa | 752 | 594 GB | 0.428 | 7.4 / 166 | 10.5 / 158 | 16 | 1,038 s | 3.6 GB |
+| Meilisearch 1.40 | 3,344 | 2.6 TB | 0.515 | 6.1 / 15 | 9.7 / 22 | 16 | 421 s | 4.3 GB |
+| Postgres 16 GIN + `ts_rank` | 962 | 760 GB | 0.390 | 30 / 846 | 309 / 2,410 | 19,665 | 233 s | shared |
+
+How each engine scales, from 256k to 1M to 3.27M docs:
+
+| Engine | B/doc | Warm p95 | Cold p50 | Cold reads/query |
+|---|---|---|---|---|
+| tantivy | 330 → 325 → 321 | 1.4 → 5.2 → 16 | 12 → 16 → 35 | 93 → 135 → 299 |
+| Elasticsearch | 257 → 230 → 229 | 6.3 → 7.7 → 11 | 9.6 → 14 → 21 | 31 → 59 → 129 |
+| Manticore | 423 → 438 → 439 | 5.4 → 20 → 55 | 3.5 → 4.7 → 6.6 | 21 → 34 → 55 |
+| PISA | 650 → 650 → 639 | 1.6 → 1.8 → 2.0 | 6.8 → 9.8 → 13 | 42 → 61 → 88 |
+| Xapian | 871 → 896 → 898 | 1.1 → 3.4 → 10 | 1.3 → 2.2 → 4.8 | 17 → 32 → 73 |
+| Vespa | 729 → 774 → 752 | 20 → 58 → 166 | 11 → 12 → 10.5 | 25 → 28 → 16 |
+| Meilisearch | 3,291 → 4,940 → 3,344 | 6.0 → 10 → 15 | 16 → 7.9 → 9.7 | 99 → 15 → 16 |
+| Postgres | 967 → 977 → 962 | 102 → 301 → 846 | 11 → 89 → 309 | 1,513 → 6,207 → 19,665 |
+
+- **Size:** Elasticsearch (with `best_compression`) and tantivy are the only two that would fit production
+  in less than the current 419 GB. Meilisearch would need about 2.6 TB and holds much of its index in RAM.
+- **Cold latency**, which is what a 400 GB index on a server with less RAM mostly sees: Xapian is best at
+  every size. Tantivy's disk reads per query grow fastest (93 → 299), so it is the slowest cold at 3.27M
+  apart from Postgres. Vespa and Meilisearch do few cold reads because they keep a large part of the index
+  in process memory (3.6 and 4.3 GB here), which cannot be evicted and would not fit at 790M docs.
+- **Tail latency:** Postgres (`ts_rank` scores every matching row) and Vespa's and Manticore's p95 grow
+  fastest with corpus size. PISA's p95 stays flat, but its index is static and must be rebuilt to update.
+- **NDCG:** PISA and Xapian (all fields in one BM25 field) hold up better with more distractors than the
+  engines that sum per-field BM25 (tantivy, Elasticsearch, Vespa): 0.487 against about 0.43. That is a
+  schema choice that tantivy could make too, not an engine difference. Meilisearch's own ranking, which
+  favours title and proximity matches, scores best at 3.27M (0.515).
+- **Caveats:** one machine, one shard, sequential queries; the largest corpus is 0.4% of production, so the
+  790M figures are linear extrapolations. Postgres's 128 MB `shared_buffers` survive the cold step.
+  Meilisearch's size at 1M is an outlier that we did not investigate.
