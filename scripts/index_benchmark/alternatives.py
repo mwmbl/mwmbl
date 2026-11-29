@@ -417,7 +417,11 @@ class Elasticsearch:
         helpers.bulk(es, ({"_index": "docs", "_id": i, "_source": d} for i, d in enumerate(docs)), chunk_size=5000)
         es.indices.refresh(index="docs")
         es.indices.forcemerge(index="docs", max_num_segments=1)
+        # Without a flush, the pre-merge segments stay on disk and in the store size.
+        es.indices.flush(index="docs")
         es.indices.refresh(index="docs")
+        segments = es.indices.stats(index="docs", metric="segments")["indices"]["docs"]["primaries"]["segments"]
+        assert segments["count"] == 1, segments
 
     def data_pid(self):
         return self.server.pid
