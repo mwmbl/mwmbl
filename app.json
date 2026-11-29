@@ -8,6 +8,10 @@
     {
       "command": "ionice -c2 -n7 /venv/bin/python /app/manage.py dump_index",
       "schedule": "17 3 1 * *"
+    },
+    {
+      "command": "ionice -c2 -n7 /venv/bin/python /app/manage.py dump_index_changes",
+      "schedule": "41 * * * *"
     }
   ],
   "healthchecks": {

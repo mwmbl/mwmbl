@@ -246,10 +246,19 @@ def restore_index(client, bucket: str, key: str, output_path: Path):
 def list_dumps(client, bucket: str, public_url: str) -> list[dict]:
     """Every finished dump in the bucket, newest first: its manifest and where to download it."""
     paginator = client.get_paginator("list_objects_v2")
+    # Each index's full dumps are listed on their own, because beside them are its hourly
+    # change files (mwmbl.indexer.index_changes_dump), which have manifests too and which
+    # would make listing all of index/ cost more B2 requests every hour.
+    index_prefixes = [
+        common_prefix["Prefix"]
+        for page in paginator.paginate(Bucket=bucket, Prefix=DUMPS_PREFIX, Delimiter="/")
+        for common_prefix in page.get("CommonPrefixes", [])
+    ]
     # S3 leaves Contents out of a page with no objects on it.
     sizes = {
         listed["Key"]: listed["Size"]
-        for page in paginator.paginate(Bucket=bucket, Prefix=DUMPS_PREFIX)
+        for index_prefix in index_prefixes
+        for page in paginator.paginate(Bucket=bucket, Prefix=f"{index_prefix}full/")
         for listed in page.get("Contents", [])
     }
     # A manifest is written only once its dump has finished uploading, and manifests have
