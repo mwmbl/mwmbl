@@ -432,6 +432,10 @@ EXTERNAL_CACHE_ENABLED = os.environ.get("EXTERNAL_CACHE_ENABLED", "true").lower(
 # the request path that reaches for Redis, and the CI test job runs none.
 SEARCH_TRAFFIC_COUNTING = os.environ.get("SEARCH_TRAFFIC_COUNTING", "true").lower() != "false"
 
+# Recording the documents written to the search index in Redis, for the incremental dumps
+# (mwmbl.indexer.index_changes). Off in the test settings, which write the index all over.
+RECORD_INDEX_CHANGES = os.environ.get("RECORD_INDEX_CHANGES", "true").lower() != "false"
+
 # Counting calls to the paid providers (mwmbl.provider_usage), for the provider costs page.
 PROVIDER_USAGE_COUNTING = os.environ.get("PROVIDER_USAGE_COUNTING", "true").lower() != "false"
 

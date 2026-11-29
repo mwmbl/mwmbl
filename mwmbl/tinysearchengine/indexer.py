@@ -60,6 +60,18 @@ UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.EINVAL, errno.ENOLCK, errno.ENOSYS, e
 _page_locking_supported = True
 
 
+# Called after every _OpenPage.store() with the index, the page index and the documents
+# that store added or changed. This module is also used outside Django, so it does not
+# know what anyone wants done with those; mwmbl.apps registers the recorder that keeps
+# the incremental dumps current - see mwmbl.indexer.index_changes.
+StoreListener = Callable[["TinyIndex", int, list], None]
+_store_listeners: List[StoreListener] = []
+
+
+def add_store_listener(listener: StoreListener):
+    _store_listeners.append(listener)
+
+
 def _set_page_lock(fileno: int, lock_type: int, start: int, length: int):
     fcntl.fcntl(fileno, F_OFD_SETLKW, struct.pack(_FLOCK_STRUCT, lock_type, os.SEEK_SET, start, length, 0))
 
@@ -275,6 +287,9 @@ class _OpenPage(Generic[T]):
             logger.error("Index page %d is corrupt; resetting it", page_index)
             self.documents = []
             self.reset = True
+        # Taken now rather than at store(): callers are free to change `documents` in place
+        # while they build what they store.
+        self._previous_tuples = [document.as_tuple() for document in self.documents]
 
     def store(self, values: List[T]) -> int:
         """Write these values to the page, returning how many of them actually fit.
@@ -283,7 +298,14 @@ class _OpenPage(Generic[T]):
         pass them best-first. It is store() rather than an assignment to `documents`
         precisely because what you pass is not necessarily what ends up stored.
         """
-        return self._index.store_in_page(self._page_index, values)
+        num_stored = self._index.store_in_page(self._page_index, values)
+        if _store_listeners:
+            stored = values[:num_stored]
+            changed = [value for value in stored if value.as_tuple() not in self._previous_tuples]
+            if changed:
+                for listener in _store_listeners:
+                    listener(self._index, self._page_index, changed)
+        return num_stored
 
 
 class TinyIndex(Generic[T]):

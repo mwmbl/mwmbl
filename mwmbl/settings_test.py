@@ -19,6 +19,9 @@ EXTERNAL_CACHE_NUM_PAGES = 10
 # override_settings and a fakeredis client of their own.
 SEARCH_TRAFFIC_COUNTING = False
 PROVIDER_USAGE_COUNTING = False
+# Every test that writes the search index would otherwise record it in REDIS_URL's Redis.
+# test_index_changes turns it on, against the test Redis.
+RECORD_INDEX_CHANGES = False
 
 # Use fakeredis for cache so tests don't need a real Redis server
 CACHES = {
