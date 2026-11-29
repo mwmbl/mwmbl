@@ -7,12 +7,17 @@ documents come first, so NDCG@10 is always over the same 849 judged queries, wit
 distractors. One JSON line per engine is appended to OUT/alternatives.jsonl. See the README for setup.
 
 Every engine indexes title, URL (tokenized as we tokenize URLs) and extract, stores title, URL and extract,
-and answers each query with the OR of its lowercased alphanumeric tokens, ranked by the engine's BM25 (or its
-own ranking where it has no BM25). Warm latency is per query for the top 10 with their stored fields, on a
-second pass over all queries. Cold latency drops the page cache before each of 200 queries, which needs root.
-Server engines are timed through their client, as Mwmbl would call them.
+and answers each query with the OR of its lowercased alphanumeric tokens, ranked by the engine's BM25.
+Meilisearch is the exception: it has no BM25 and no plain OR, so it runs with its own ranking rules, matching
+strategy, typo tolerance and prefix matching. Term positions are left out wherever the engine allows it
+(tantivy, Elasticsearch, Xapian, Manticore, PISA); Vespa, Meilisearch and Postgres always keep them.
+
+Warm latency is per query for the top 10 with their stored fields, on a second pass over all queries. Cold
+latency evicts the engine's data before each of 200 queries, which needs root. Server engines are timed
+through their client, as Mwmbl would call them.
 """
 
+import bisect
 import ctypes
 import json
 import math
@@ -24,9 +29,17 @@ import subprocess
 import sys
 import time
 
+import meilisearch
 import psutil
+import psycopg2
+import pymysql
+import pyterrier_pisa
 import requests
+import tantivy
+import xapian
 import zstandard
+from elasticsearch import Elasticsearch as ElasticsearchClient
+from elasticsearch import helpers as elasticsearch_helpers
 
 K = 10
 COLD_QUERIES = 200
@@ -47,19 +60,41 @@ def ndcg(urls, rels):
 
 def du(path):
     """Allocated bytes, so sparse or preallocated files count only what they use."""
-    return int(subprocess.run(["du", "-sB1", path], capture_output=True, text=True, check=True).stdout.split()[0])
+    out = subprocess.run(["du", "-sB1", path], capture_output=True, text=True, check=True).stdout
+    return int(out.split()[0])
 
 
-def block_store_bytes(docs):
-    """A tantivy-like doc store, zstd-3 over 16 KB blocks, for engines that keep only postings."""
-    compressor = zstandard.ZstdCompressor(level=3)
-    total, block = 0, bytearray()
-    for d in docs:
-        block += json.dumps([d["title"], d["url"], d["extract"]]).encode() + b"\n"
-        if len(block) >= 16384:
-            total += len(compressor.compress(bytes(block)))
-            block = bytearray()
-    return total + len(compressor.compress(bytes(block)))
+class BlockStore:
+    """A tantivy-like doc store, zstd-3 over 16 KB blocks, for PISA, which keeps only postings.
+    Reads go through pread rather than mmap, so dropping the page cache makes them cold."""
+
+    def __init__(self, docs, path):
+        compressor = zstandard.ZstdCompressor(level=3)
+        self.first_docs, self.offsets = [], [0]
+        block = bytearray()
+        with open(path, "wb") as f:
+
+            def flush():
+                f.write(compressor.compress(bytes(block)))
+                self.offsets.append(f.tell())
+
+            for i, d in enumerate(docs):
+                if not block:
+                    self.first_docs.append(i)
+                block += json.dumps([d["title"], d["url"], d["extract"]]).encode() + b"\n"
+                if len(block) >= 16384:
+                    flush()
+                    block = bytearray()
+            if block:
+                flush()
+        self.fd = os.open(path, os.O_RDONLY)
+        self.decompressor = zstandard.ZstdDecompressor()
+
+    def get(self, doc_id):
+        index = bisect.bisect_right(self.first_docs, doc_id) - 1
+        start, end = self.offsets[index], self.offsets[index + 1]
+        block = self.decompressor.decompress(os.pread(self.fd, end - start, start))
+        return json.loads(block.split(b"\n")[doc_id - self.first_docs[index]])
 
 
 def tree_rss(pid):
@@ -68,11 +103,15 @@ def tree_rss(pid):
 
 
 def docker_pid(name):
-    return int(
-        subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Pid}}", name], capture_output=True, text=True, check=True
-        ).stdout
+    out = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Pid}}", name], capture_output=True, text=True, check=True
     )
+    return int(out.stdout)
+
+
+def assert_running(server):
+    """A server left over from an earlier run would answer wait_for while ours failed to bind its port."""
+    assert server.poll() is None, f"server exited with {server.returncode}"
 
 
 def wait_for(url, timeout=600):
@@ -137,11 +176,18 @@ def make_cold(engine):
     return sum(resident_data_bytes(proc.pid, engine.data_marker()) for proc in procs)
 
 
-def disk_reads():
+def block_device(path):
+    """The /proc/diskstats name of the device that holds path."""
+    st_dev = os.stat(path).st_dev
+    return os.path.basename(os.readlink(f"/sys/dev/block/{os.major(st_dev)}:{os.minor(st_dev)}"))
+
+
+def disk_reads(device):
     for line in open("/proc/diskstats"):
-        p = line.split()
-        if p[2] == "vda":
-            return int(p[3])
+        fields = line.split()
+        if fields[2] == device:
+            return int(fields[3])
+    raise LookupError(device)
 
 
 def percentiles(times):
@@ -149,7 +195,7 @@ def percentiles(times):
     return statistics.median(times), times[int(0.95 * len(times))]
 
 
-def evaluate(engine, judgments):
+def evaluate(engine, judgments, device):
     queries = [(terms(q), rels) for q, rels in judgments.items()]
     scores = [ndcg(engine.search(t), rels) if t else 0.0 for t, rels in queries]
     searchable = [t for t, _ in queries if t]
@@ -161,11 +207,11 @@ def evaluate(engine, judgments):
     cold, reads, resident = [], [], []
     for t in random.Random(0).sample(searchable, COLD_QUERIES):
         resident.append(make_cold(engine))
-        before = disk_reads()
+        before = disk_reads(device)
         start = time.perf_counter()
         engine.search(t)
         cold.append((time.perf_counter() - start) * 1000)
-        reads.append(disk_reads() - before)
+        reads.append(disk_reads(device) - before)
     warm_p50, warm_p95 = percentiles(warm)
     cold_p50, cold_p95 = percentiles(cold)
     return dict(
@@ -182,9 +228,11 @@ def evaluate(engine, judgments):
 class Tantivy:
     name = "tantivy BM25"
 
-    def build(self, docs, work):
-        import tantivy
+    def __init__(self, threads=1):
+        self.threads = threads
+        self.name = f"tantivy BM25, {threads} indexing thread(s)"
 
+    def build(self, docs, work):
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
         sb = tantivy.SchemaBuilder()
@@ -192,7 +240,9 @@ class Tantivy:
             sb.add_text_field(field, stored=field != "urltext", index_option="freq")
         sb.add_text_field("url", stored=True, tokenizer_name="raw", index_option="basic")
         self.index = tantivy.Index(sb.build(), path=work)
-        writer = self.index.writer(heap_size=1_000_000_000, num_threads=4)
+        # One thread with a large heap writes one segment, like the single-segment merges of the other engines;
+        # tantivy-py has no explicit merge. More threads index faster but leave several segments.
+        writer = self.index.writer(heap_size=4_000_000_000, num_threads=self.threads)
         for d in docs:
             writer.add_document(
                 tantivy.Document(title=d["title"], url=d["url"], urltext=d["urltext"], extract=d["extract"])
@@ -201,6 +251,7 @@ class Tantivy:
         writer.wait_merging_threads()
         self.index.reload()
         self.searcher = self.index.searcher()
+        self.segments = self.searcher.num_segments
         self.work = work
 
     def data_pid(self):
@@ -217,20 +268,25 @@ class Tantivy:
         hits = self.searcher.search(query, K).hits
         return [self.searcher.doc(a)["url"][0] for _, a in hits]
 
+    def ram(self):
+        return None
+
+    def close(self):
+        pass
+
 
 class Pisa:
     name = "PISA BM25 (+ zstd block store)"
 
     def build(self, docs, work):
-        import pyterrier_pisa
-
         shutil.rmtree(work, ignore_errors=True)
-        self.docs, self.work = docs, work
+        self.work = work
         index = pyterrier_pisa.PisaIndex(work, stemmer="none", stops="none", threads=4)
         index.index(
             {"docno": str(i), "text": f"{d['title']} {d['urltext']} {d['extract']}"} for i, d in enumerate(docs)
         )
         self.retriever = index.bm25(num_results=K)
+        self.store = BlockStore(docs, f"{work}/docstore.zst")
 
     def data_pid(self):
         return os.getpid()
@@ -239,19 +295,22 @@ class Pisa:
         return self.work
 
     def size(self):
-        # PISA keeps no stored fields, so add what a compressed doc store for them would take.
-        return du(self.work) + block_store_bytes(self.docs)
+        return du(self.work)
 
     def search(self, t):
-        return [self.docs[int(n)]["url"] for n in self.retriever.search(" ".join(t))["docno"]]
+        return [self.store.get(int(n))[1] for n in self.retriever.search(" ".join(t))["docno"]]
+
+    def ram(self):
+        return None
+
+    def close(self):
+        os.close(self.store.fd)
 
 
 class Xapian:
     name = "Xapian BM25"
 
     def build(self, docs, work):
-        import xapian
-
         shutil.rmtree(work, ignore_errors=True)
         staging = f"{work}-staging"
         shutil.rmtree(staging, ignore_errors=True)
@@ -261,8 +320,7 @@ class Xapian:
             doc = xapian.Document()
             generator.set_document(doc)
             for field in ("title", "urltext", "extract"):
-                generator.index_text(d[field])
-                generator.increase_termpos()
+                generator.index_text_without_positions(d[field])
             doc.set_data(json.dumps([d["title"], d["url"], d["extract"]]))
             db.add_document(doc)
             if i % 100_000 == 0:
@@ -271,7 +329,7 @@ class Xapian:
         db.compact(work)
         db.close()
         shutil.rmtree(staging)
-        self.xapian, self.work = xapian, work
+        self.work = work
         self.enquire = xapian.Enquire(xapian.Database(work))
 
     def data_pid(self):
@@ -284,17 +342,21 @@ class Xapian:
         return du(self.work)
 
     def search(self, t):
-        self.enquire.set_query(self.xapian.Query(self.xapian.Query.OP_OR, t))
+        self.enquire.set_query(xapian.Query(xapian.Query.OP_OR, t))
         return [json.loads(m.document.get_data())[1] for m in self.enquire.get_mset(0, K)]
+
+    def ram(self):
+        return None
+
+    def close(self):
+        pass
 
 
 class Postgres:
     name = "Postgres GIN + ts_rank"
 
     def build(self, docs, work):
-        import psycopg2
-
-        self.conn = psycopg2.connect(os.environ.get("PG_DSN", "dbname=ib"))
+        self.conn = psycopg2.connect(os.environ["PG_DSN"])
         self.conn.autocommit = True
         cur = self.cur = self.conn.cursor()
         cur.execute("drop table if exists fts_docs")
@@ -330,8 +392,11 @@ class Postgres:
         )
         return [url for _, url, _ in self.cur.fetchall()]
 
+    def ram(self):
+        return None
+
     def close(self):
-        self.cur.execute("drop table fts_docs")
+        self.cur.execute("drop table if exists fts_docs")
         self.conn.close()
 
 
@@ -343,8 +408,6 @@ class Meilisearch:
         self.name = f"Meilisearch, matchingStrategy={matching_strategy}"
 
     def build(self, docs, work):
-        import meilisearch
-
         shutil.rmtree(work, ignore_errors=True)
         self.work = work
         self.server = subprocess.Popen(
@@ -353,6 +416,7 @@ class Meilisearch:
             stderr=subprocess.DEVNULL,
         )
         wait_for("http://127.0.0.1:7700/health")
+        assert_running(self.server)
         client = meilisearch.Client("http://127.0.0.1:7700")
         client.wait_for_task(client.create_index("docs", {"primaryKey": "id"}).task_uid)
         self.index = client.index("docs")
@@ -396,9 +460,6 @@ class Elasticsearch:
     name = "Elasticsearch BM25"
 
     def build(self, docs, work):
-        from elasticsearch import Elasticsearch as Client
-        from elasticsearch import helpers
-
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
         user = os.environ["ES_USER"]
@@ -411,7 +472,8 @@ class Elasticsearch:
         env = {**os.environ, "ES_JAVA_OPTS": "-Xms2g -Xmx2g"}
         self.server = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         wait_for("http://127.0.0.1:9200/_cluster/health")
-        self.es = es = Client("http://127.0.0.1:9200", request_timeout=3600)
+        assert_running(self.server)
+        self.es = es = ElasticsearchClient("http://127.0.0.1:9200", request_timeout=3600)
         es.indices.create(
             index="docs",
             settings={
@@ -423,14 +485,16 @@ class Elasticsearch:
             mappings={
                 "_source": {"excludes": ["urltext"]},
                 "properties": {
-                    "title": {"type": "text"},
+                    "title": {"type": "text", "index_options": "freqs"},
                     "url": {"type": "keyword", "index": False, "doc_values": False},
-                    "urltext": {"type": "text"},
-                    "extract": {"type": "text"},
+                    "urltext": {"type": "text", "index_options": "freqs"},
+                    "extract": {"type": "text", "index_options": "freqs"},
                 },
             },
         )
-        helpers.bulk(es, ({"_index": "docs", "_id": i, "_source": d} for i, d in enumerate(docs)), chunk_size=5000)
+        elasticsearch_helpers.bulk(
+            es, ({"_index": "docs", "_id": i, "_source": d} for i, d in enumerate(docs)), chunk_size=5000
+        )
         es.indices.refresh(index="docs")
         es.indices.forcemerge(index="docs", max_num_segments=1)
         # Without a flush, the pre-merge segments stay on disk and in the store size.
@@ -471,11 +535,9 @@ class Elasticsearch:
 
 
 class Manticore:
-    name = "Manticore (proximity_bm25)"
+    name = "Manticore BM25"
 
     def build(self, docs, work):
-        import pymysql
-
         subprocess.run(["docker", "rm", "-f", "manticore"], capture_output=True)
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
@@ -494,7 +556,13 @@ class Manticore:
                     raise
                 time.sleep(1)
         cur = self.cur = self.db.cursor()
-        cur.execute("create table docs(title text, urltext text indexed, extract text, url string)")
+        # hitless_words='all' drops term positions, as the other engines do where they can. Without positions
+        # the default proximity_bm25 ranker has nothing to add, so search() ranks by BM25F, which needs the
+        # field lengths. (The built-in "bm25" ranker is a cruder estimate: NDCG@10 0.544 against 0.609 at 64k.)
+        cur.execute(
+            "create table docs(title text, urltext text indexed, extract text, url string) "
+            "hitless_words='all' index_field_lengths='1'"
+        )
         insert = "insert into docs(id, title, urltext, extract, url) values (%s, %s, %s, %s, %s)"
         for start in range(0, len(docs), 5000):
             batch = docs[start : start + 5000]
@@ -517,12 +585,17 @@ class Manticore:
         return tree_rss(docker_pid("manticore"))
 
     def search(self, t):
-        self.cur.execute("select title, url, extract from docs where match(%s) limit %s", (" | ".join(t), K))
+        self.cur.execute(
+            "select title, url, extract from docs where match(%s) limit %s option ranker=expr('10000*bm25f(1.2,0.75)')",
+            (" | ".join(t), K),
+        )
         return [url for _, url, _ in self.cur.fetchall()]
 
     def close(self):
-        self.db.close()
-        subprocess.run(["docker", "rm", "-f", "manticore"], check=True, capture_output=True)
+        # Also runs after a failed build, so the container may not exist and the connection may not be open.
+        if hasattr(self, "db"):
+            self.db.close()
+        subprocess.run(["docker", "rm", "-f", "manticore"], capture_output=True)
 
 
 class Vespa:
@@ -583,16 +656,25 @@ class Vespa:
             "type": "any",
             "ranking": "bm25",
             "hits": K,
+            "timeout": "10s",
         }
-        hits = self.session.get("http://127.0.0.1:8080/search/", params=params).json()["root"].get("children", [])
+        response = self.session.get("http://127.0.0.1:8080/search/", params=params)
+        response.raise_for_status()
+        root = response.json()["root"]
+        assert "errors" not in root, root["errors"]
+        assert root["coverage"]["full"], root["coverage"]
+        # A query that matches nothing has no "children".
+        hits = root["children"] if root["fields"]["totalCount"] else []
         return [h["fields"]["url"] for h in hits]
 
     def close(self):
-        subprocess.run(["docker", "rm", "-f", "vespa"], check=True, capture_output=True)
+        # Also runs after a failed build, so the container may not exist.
+        subprocess.run(["docker", "rm", "-f", "vespa"], capture_output=True)
 
 
 ENGINES = {
     "tantivy": Tantivy,
+    "tantivy-4threads": lambda: Tantivy(threads=4),
     "pisa": Pisa,
     "xapian": Xapian,
     "postgres": Postgres,
@@ -605,23 +687,28 @@ ENGINES = {
 
 
 def main():
-    corpus, out, n, names = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].split(",")
+    corpus, n, names = sys.argv[1], int(sys.argv[3]), sys.argv[4].split(",")
+    # Absolute, because data_marker() matches it against the paths in /proc/PID/maps.
+    out = os.path.abspath(sys.argv[2])
     os.makedirs(out, exist_ok=True)
+    device = block_device(out)
     with open(f"{corpus}/corpus.jsonl") as f:
         docs = [json.loads(line) for _, line in zip(range(n), f)]
     assert len(docs) == n, f"corpus has only {len(docs)} docs"
     judgments = json.load(open(f"{corpus}/judgments.json"))
     for name in names:
         engine = ENGINES[name]()
-        start = time.time()
-        engine.build(docs, f"{out}/{name}-{n}")
-        build_s = time.time() - start
-        size = engine.size()
-        row = dict(engine=name, system=engine.name, docs=n, bytes=size, bytes_per_doc=size / n, build_s=build_s)
-        row.update(evaluate(engine, judgments))
-        if hasattr(engine, "ram"):
+        try:
+            start = time.time()
+            engine.build(docs, f"{out}/{name}-{n}")
+            build_s = time.time() - start
+            size = engine.size()
+            row = dict(engine=name, system=engine.name, docs=n, bytes=size, bytes_per_doc=size / n, build_s=build_s)
+            row.update(evaluate(engine, judgments, device))
             row["ram_bytes"] = engine.ram()
-        if hasattr(engine, "close"):
+            if isinstance(engine, Tantivy):
+                row["segments"] = engine.segments
+        finally:
             engine.close()
         shutil.rmtree(f"{out}/{name}-{n}", ignore_errors=True)
         print(json.dumps(row), flush=True)
