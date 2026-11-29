@@ -323,7 +323,9 @@ class _OpenPage(Generic[T]):
 
 
 class TinyIndex(Generic[T]):
-    def __init__(self, item_factory: Callable[..., T], index_path, mode="r"):
+    def __init__(self, item_factory: Callable[..., T], index_path, mode="r", notify_store_listeners=True):
+        """notify_store_listeners=False is for writes that must not be heard, such as replaying
+        recorded changes onto the search index, which would otherwise record them again."""
         if mode not in {"r", "w"}:
             raise ValueError(f"Mode should be one of 'r' or 'w', got {mode}")
 
@@ -341,7 +343,8 @@ class TinyIndex(Generic[T]):
         self.item_factory = item_factory
         self.index_path = index_path
         self.mode = mode
-        self.store_listeners = _store_listeners.get(os.path.realpath(index_path), []) if _store_listeners else []
+        listening = notify_store_listeners and _store_listeners
+        self.store_listeners = _store_listeners.get(os.path.realpath(index_path), []) if listening else []
 
         self.num_pages = metadata.num_pages
         self.page_size = metadata.page_size
