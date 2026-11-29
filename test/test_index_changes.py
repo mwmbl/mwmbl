@@ -11,11 +11,16 @@ import pytest
 import redis
 
 from mwmbl.indexer import index_changes
-from mwmbl.indexer.index_changes import record_index_changes, stream_key
+from mwmbl.indexer.index_changes import record_index_changes, register_index_change_recorder, stream_key
 from mwmbl.tinysearchengine import indexer
 from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 
 NUM_PAGES = 8
+
+
+@pytest.fixture(autouse=True)
+def no_store_listeners(monkeypatch):
+    monkeypatch.setattr(indexer, "_store_listeners", {})
 
 
 @pytest.fixture
@@ -34,8 +39,11 @@ def _create_index(directory, name):
 
 @pytest.fixture
 def main_index_path(tmp_path, settings):
+    settings.RECORD_INDEX_CHANGES = True
     settings.DATA_PATH = str(tmp_path)
-    return _create_index(tmp_path, settings.INDEX_NAME)
+    path = _create_index(tmp_path, settings.INDEX_NAME)
+    register_index_change_recorder()
+    return path
 
 
 def _document(url, score=1.0, extract="An extract"):
@@ -53,8 +61,21 @@ def _recorded(client, settings):
     return [(int(fields["page"]), json.loads(fields["doc"])) for _, fields in entries]
 
 
-def test_the_recorder_is_registered_at_startup():
-    assert record_index_changes in indexer._store_listeners
+def test_the_recorder_is_registered_for_the_search_index(settings, tmp_path):
+    settings.RECORD_INDEX_CHANGES = True
+    settings.DATA_PATH = str(tmp_path)
+
+    register_index_change_recorder()
+
+    assert indexer._store_listeners == {str(tmp_path / settings.INDEX_NAME): [record_index_changes]}
+
+
+def test_nothing_is_registered_when_recording_is_off(settings):
+    settings.RECORD_INDEX_CHANGES = False
+
+    register_index_change_recorder()
+
+    assert indexer._store_listeners == {}
 
 
 def test_new_documents_are_recorded(changes_redis, main_index_path, settings):
@@ -141,16 +162,32 @@ def test_user_ids_extended_in_place_are_recorded(changes_redis, main_index_path,
     assert [doc[6] for _, doc in _recorded(changes_redis, settings)] == [[1, 2]]
 
 
-def test_nothing_is_recorded_when_recording_is_off(changes_redis, main_index_path, settings):
-    settings.RECORD_INDEX_CHANGES = False
+def test_a_symlinked_data_path_is_recorded(changes_redis, tmp_path, settings):
+    real_directory = tmp_path / "real"
+    real_directory.mkdir()
+    real_path = _create_index(real_directory, settings.INDEX_NAME)
+    (tmp_path / "link").symlink_to(real_directory)
+    settings.RECORD_INDEX_CHANGES = True
+    settings.DATA_PATH = str(tmp_path / "link")
+    register_index_change_recorder()
 
-    _store(main_index_path, 3, [_document("https://a.example")])
+    document = _document("https://a.example")
+    _store(real_path, 3, [document])
 
-    assert changes_redis.keys("index-changes:*") == []
+    assert _recorded(changes_redis, settings) == [(3, list(document.as_tuple()))]
+
+
+def test_an_index_with_no_listener_takes_no_snapshot(main_index_path, settings):
+    cache_path = _create_index(Path(main_index_path).parent, settings.EXTERNAL_CACHE_INDEX_NAME)
+    _store(cache_path, 3, [_document("https://a.example")])
+
+    with patch.object(indexer, "_comparable") as comparable:
+        _store(cache_path, 3, [_document("https://b.example")])
+
+    comparable.assert_not_called()
 
 
 def test_a_redis_failure_does_not_fail_the_write(main_index_path, settings, caplog):
-    settings.RECORD_INDEX_CHANGES = True
     # Nothing listens on port 1, so every command is a ConnectionError.
     unreachable = redis.from_url("redis://127.0.0.1:1/0")
     document = _document("https://a.example")
