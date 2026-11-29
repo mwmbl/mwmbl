@@ -121,6 +121,8 @@ VENV/bin/python scripts/index_benchmark/alternatives.py CORPUS OUT 1000000 elast
 
 ### Results (November 2026, 4 CPUs, 15 GB RAM)
 
+Report with charts: https://claude.ai/artifact/Bq7jZjh9Ss9GmZao8Z8Ewx
+
 At 3.27M docs. Projected size is bytes per doc × 790M. Latency is top 10 with stored fields, warm and
 cold, p50 / p95 in ms. Server latencies include the client round trip (1–3 ms for the HTTP engines).
 
