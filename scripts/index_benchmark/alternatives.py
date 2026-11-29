@@ -1,51 +1,53 @@
-"""Size, NDCG@10 and warm latency for alternatives to tantivy, on the corpus and queries of index_efficiency.py.
+"""Size, NDCG@10 and warm and cold latency for alternatives to tantivy, at several corpus sizes.
 
-usage (from the repo root):
-  uv run --with tantivy --with bm25s --with pyterrier-pisa --with meilisearch --with typesense \
-      --with 'elasticsearch>=9,<10' --with psutil python scripts/index_benchmark/alternatives.py OUT ENGINE[,ENGINE...]
+usage: python scripts/index_benchmark/alternatives.py CORPUS_DIR OUT N ENGINE[,ENGINE...]
 
-Appends one JSON line per engine to OUT/alternatives.jsonl. Engines are the keys of ENGINES.
+CORPUS_DIR is written by dump_scale_corpus.py. N is how many of its documents to index; the 64k benchmark
+documents come first, so NDCG@10 is always over the same 849 judged queries, with MS MARCO documents as extra
+distractors. One JSON line per engine is appended to OUT/alternatives.jsonl. See the README for setup.
 
 Every engine indexes title, URL (tokenized as we tokenize URLs) and extract, stores title, URL and extract,
-and answers each query with the OR of its lowercased alphanumeric tokens, as tantivy does in
-index_efficiency.py. Latency is per query for the top 10 with their stored fields, measured on a second
-pass over all queries, so the cache is warm. Server engines are timed through their HTTP client, as Mwmbl
-would call them.
-
-Servers are started by this script from binaries named by environment variables:
-  MEILISEARCH_BIN, TYPESENSE_BIN, ELASTICSEARCH_HOME (Elasticsearch refuses to run as root: set ES_USER).
-Postgres is reached through PG_DSN (default "dbname=ib").
+and answers each query with the OR of its lowercased alphanumeric tokens, ranked by the engine's BM25 (or its
+own ranking where it has no BM25). Warm latency is per query for the top 10 with their stored fields, on a
+second pass over all queries. Cold latency drops the page cache before each of 200 queries, which needs root.
+Server engines are timed through their client, as Mwmbl would call them.
 """
 
+import ctypes
 import json
+import math
 import os
+import random
 import shutil
-import sqlite3
 import statistics
 import subprocess
 import sys
 import time
-from urllib.parse import unquote
 
-import index_efficiency as ie
 import psutil
 import requests
 import zstandard
 
-from mwmbl.indexer.index import prepare_url_for_tokenizing
-
 K = 10
-BLOCK = 16384
+COLD_QUERIES = 200
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def terms(q):
     return "".join(c if c.isalnum() else " " for c in q.lower()).split()
 
 
+def ndcg(urls, rels):
+    gains = [rels.get(u, 0) for u in urls[:K]]
+    dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains))
+    ideal = sorted(rels.values(), reverse=True)[:K]
+    idcg = sum(g / math.log2(i + 2) for i, g in enumerate(ideal))
+    return dcg / idcg if idcg else 0.0
+
+
 def du(path):
-    """Allocated bytes under path, so sparse or preallocated files count only what they use."""
-    out = subprocess.run(["du", "-sB1", path], capture_output=True, text=True, check=True).stdout
-    return int(out.split()[0])
+    """Allocated bytes, so sparse or preallocated files count only what they use."""
+    return int(subprocess.run(["du", "-sB1", path], capture_output=True, text=True, check=True).stdout.split()[0])
 
 
 def block_store_bytes(docs):
@@ -53,18 +55,11 @@ def block_store_bytes(docs):
     compressor = zstandard.ZstdCompressor(level=3)
     total, block = 0, bytearray()
     for d in docs:
-        block += json.dumps([d.title, d.url, d.extract]).encode() + b"\n"
-        if len(block) >= BLOCK:
+        block += json.dumps([d["title"], d["url"], d["extract"]]).encode() + b"\n"
+        if len(block) >= 16384:
             total += len(compressor.compress(bytes(block)))
             block = bytearray()
     return total + len(compressor.compress(bytes(block)))
-
-
-def rows(docs):
-    for i, d in enumerate(docs):
-        yield dict(
-            id=i, title=d.title, url=d.url, urltext=prepare_url_for_tokenizing(unquote(d.url)), extract=d.extract
-        )
 
 
 def tree_rss(pid):
@@ -72,11 +67,19 @@ def tree_rss(pid):
     return sum(p.memory_info().rss for p in [proc, *proc.children(recursive=True)])
 
 
-def wait_for(url, timeout=180):
+def docker_pid(name):
+    return int(
+        subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Pid}}", name], capture_output=True, text=True, check=True
+        ).stdout
+    )
+
+
+def wait_for(url, timeout=600):
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            if requests.get(url, timeout=2).status_code < 500:
+            if requests.get(url, timeout=2).status_code == 200:
                 return
         except requests.ConnectionError:
             pass
@@ -84,285 +87,323 @@ def wait_for(url, timeout=180):
     raise TimeoutError(url)
 
 
-def evaluate(search, judgments):
-    """search(terms) -> top-10 URLs. First pass scores NDCG and warms caches; second pass is timed."""
+LIBC = ctypes.CDLL(None, use_errno=True)
+SYS_PIDFD_OPEN, SYS_PROCESS_MADVISE, MADV_PAGEOUT = 434, 440, 21
+
+
+class IoVec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+def page_out(pid, marker):
+    """Evict pid's file mappings whose path contains marker. drop_caches skips pages a process has mapped,
+    so without this every mmap-based engine (tantivy, Lucene, LMDB, Vespa) would stay warm."""
+    ranges = []
+    for line in open(f"/proc/{pid}/maps"):
+        parts = line.split(maxsplit=5)
+        if len(parts) == 6 and marker in parts[5]:
+            lo, hi = (int(x, 16) for x in parts[0].split("-"))
+            ranges.append(IoVec(lo, hi - lo))
+    pidfd = LIBC.syscall(SYS_PIDFD_OPEN, pid, 0)
+    assert pidfd >= 0, os.strerror(ctypes.get_errno())
+    for start in range(0, len(ranges), 512):
+        chunk = ranges[start : start + 512]
+        result = LIBC.syscall(SYS_PROCESS_MADVISE, pidfd, (IoVec * len(chunk))(*chunk), len(chunk), MADV_PAGEOUT, 0)
+        assert result >= 0, os.strerror(ctypes.get_errno())
+    os.close(pidfd)
+
+
+def make_cold(engine):
+    root = psutil.Process(engine.data_pid())
+    for proc in [root, *root.children(recursive=True)]:
+        page_out(proc.pid, engine.data_marker())
+    os.sync()
+    with open("/proc/sys/vm/drop_caches", "w") as f:
+        f.write("3")
+
+
+def disk_reads():
+    for line in open("/proc/diskstats"):
+        p = line.split()
+        if p[2] == "vda":
+            return int(p[3])
+
+
+def percentiles(times):
+    times = sorted(times)
+    return statistics.median(times), times[int(0.95 * len(times))]
+
+
+def evaluate(engine, judgments):
     queries = [(terms(q), rels) for q, rels in judgments.items()]
-    scores = [ie.ndcg(search(t), rels) if t else 0.0 for t, rels in queries]
-    times = []
-    for t, _ in queries:
-        if not t:
-            continue
+    scores = [ndcg(engine.search(t), rels) if t else 0.0 for t, rels in queries]
+    searchable = [t for t, _ in queries if t]
+    warm = []
+    for t in searchable:
         start = time.perf_counter()
-        search(t)
-        times.append((time.perf_counter() - start) * 1000)
-    times.sort()
+        engine.search(t)
+        warm.append((time.perf_counter() - start) * 1000)
+    cold, reads = [], []
+    for t in random.Random(0).sample(searchable, COLD_QUERIES):
+        make_cold(engine)
+        before = disk_reads()
+        start = time.perf_counter()
+        engine.search(t)
+        cold.append((time.perf_counter() - start) * 1000)
+        reads.append(disk_reads() - before)
+    warm_p50, warm_p95 = percentiles(warm)
+    cold_p50, cold_p95 = percentiles(cold)
     return dict(
-        ndcg=ie.mean(scores),
-        p50_ms=statistics.median(times),
-        p95_ms=times[int(0.95 * len(times))],
-        mean_ms=statistics.mean(times),
+        ndcg=statistics.mean(scores),
+        warm_p50_ms=warm_p50,
+        warm_p95_ms=warm_p95,
+        cold_p50_ms=cold_p50,
+        cold_p95_ms=cold_p95,
+        cold_reads_per_query=statistics.mean(reads),
     )
 
 
-def run_tantivy(out, docs, judgments):
-    start = time.time()
-    index, size = ie.tantivy_build(docs, f"{out}/tantivy", positions=False)
-    build_s = time.time() - start
-    searcher = index.searcher()
+class Tantivy:
+    name = "tantivy BM25"
 
-    def search(t):
-        query = index.parse_query(" ".join(t), ["title", "urltext", "extract"])
-        return [searcher.doc(a)["url"][0] for _, a in searcher.search(query, K).hits]
+    def build(self, docs, work):
+        import tantivy
 
-    return dict(system="tantivy BM25", bytes=size, build_s=build_s, **evaluate(search, judgments))
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        sb = tantivy.SchemaBuilder()
+        for field in ("title", "urltext", "extract"):
+            sb.add_text_field(field, stored=field != "urltext", index_option="freq")
+        sb.add_text_field("url", stored=True, tokenizer_name="raw", index_option="basic")
+        self.index = tantivy.Index(sb.build(), path=work)
+        writer = self.index.writer(heap_size=1_000_000_000, num_threads=4)
+        for d in docs:
+            writer.add_document(
+                tantivy.Document(title=d["title"], url=d["url"], urltext=d["urltext"], extract=d["extract"])
+            )
+        writer.commit()
+        writer.wait_merging_threads()
+        self.index.reload()
+        self.searcher = self.index.searcher()
+        self.work = work
+
+    def data_pid(self):
+        return os.getpid()
+
+    def data_marker(self):
+        return self.work
+
+    def size(self):
+        return du(self.work)
+
+    def search(self, t):
+        query = self.index.parse_query(" ".join(t), ["title", "urltext", "extract"])
+        hits = self.searcher.search(query, K).hits
+        return [self.searcher.doc(a)["url"][0] for _, a in hits]
 
 
-def run_sqlite(out, docs, judgments):
-    path = f"{out}/fts5.sqlite"
-    if os.path.exists(path):
-        os.remove(path)
-    start = time.time()
-    db = sqlite3.connect(path)
-    db.execute("create table store(id integer primary key, title text, url text, extract text)")
-    # Contentless: the stored fields live once, in store; FTS5 keeps only postings and column sizes for bm25.
-    db.execute("create virtual table fts using fts5(title, urltext, extract, content='', tokenize='unicode61')")
-    for r in rows(docs):
-        db.execute("insert into store values (?, ?, ?, ?)", (r["id"], r["title"], r["url"], r["extract"]))
-        db.execute(
-            "insert into fts(rowid, title, urltext, extract) values (?, ?, ?, ?)",
-            (r["id"], r["title"], r["urltext"], r["extract"]),
+class Pisa:
+    name = "PISA BM25 (+ zstd block store)"
+
+    def build(self, docs, work):
+        import pyterrier_pisa
+
+        shutil.rmtree(work, ignore_errors=True)
+        self.docs, self.work = docs, work
+        index = pyterrier_pisa.PisaIndex(work, stemmer="none", stops="none", threads=4)
+        index.index(
+            {"docno": str(i), "text": f"{d['title']} {d['urltext']} {d['extract']}"} for i, d in enumerate(docs)
         )
-    db.execute("insert into fts(fts) values ('optimize')")
-    db.commit()
-    db.execute("vacuum")
-    build_s = time.time() - start
-    sql = (
-        "select s.title, s.url, s.extract from fts join store s on s.id = fts.rowid "
-        "where fts match ? order by rank limit ?"
-    )
+        self.retriever = index.bm25(num_results=K)
 
-    def search(t):
-        match = " OR ".join(f'"{w}"' for w in t)
-        return [url for _, url, _ in db.execute(sql, (match, K))]
+    def data_pid(self):
+        return os.getpid()
 
-    return dict(system="SQLite FTS5 bm25", bytes=os.path.getsize(path), build_s=build_s, **evaluate(search, judgments))
+    def data_marker(self):
+        return self.work
+
+    def size(self):
+        # PISA keeps no stored fields, so add what a compressed doc store for them would take.
+        return du(self.work) + block_store_bytes(self.docs)
+
+    def search(self, t):
+        return [self.docs[int(n)]["url"] for n in self.retriever.search(" ".join(t))["docno"]]
 
 
-def run_postgres(out, docs, judgments):
-    import psycopg2
+class Xapian:
+    name = "Xapian BM25"
 
-    conn = psycopg2.connect(os.environ.get("PG_DSN", "dbname=ib"))
-    conn.autocommit = True
-    cur = conn.cursor()
-    start = time.time()
-    cur.execute("drop table if exists fts_docs")
-    cur.execute("create table fts_docs(id int primary key, title text, url text, extract text, tsv tsvector)")
-    batch = []
-    insert = (
-        "insert into fts_docs select id, title, url, extract, "
-        "setweight(to_tsvector('simple', title), 'A') || setweight(to_tsvector('simple', urltext), 'B') "
-        "|| to_tsvector('simple', extract) from json_populate_recordset(null::fts_input, %s)"
-    )
-    cur.execute("drop type if exists fts_input")
-    cur.execute("create type fts_input as (id int, title text, url text, urltext text, extract text)")
-    for r in rows(docs):
-        batch.append(r)
-        if len(batch) == 5000:
+    def build(self, docs, work):
+        import xapian
+
+        shutil.rmtree(work, ignore_errors=True)
+        staging = f"{work}-staging"
+        shutil.rmtree(staging, ignore_errors=True)
+        db = xapian.WritableDatabase(staging, xapian.DB_CREATE_OR_OVERWRITE)
+        generator = xapian.TermGenerator()
+        for i, d in enumerate(docs):
+            doc = xapian.Document()
+            generator.set_document(doc)
+            for field in ("title", "urltext", "extract"):
+                generator.index_text(d[field])
+                generator.increase_termpos()
+            doc.set_data(json.dumps([d["title"], d["url"], d["extract"]]))
+            db.add_document(doc)
+            if i % 100_000 == 0:
+                db.commit()
+        db.commit()
+        db.compact(work)
+        db.close()
+        shutil.rmtree(staging)
+        self.xapian, self.work = xapian, work
+        self.enquire = xapian.Enquire(xapian.Database(work))
+
+    def data_pid(self):
+        return os.getpid()
+
+    def data_marker(self):
+        return self.work
+
+    def size(self):
+        return du(self.work)
+
+    def search(self, t):
+        self.enquire.set_query(self.xapian.Query(self.xapian.Query.OP_OR, t))
+        return [json.loads(m.document.get_data())[1] for m in self.enquire.get_mset(0, K)]
+
+
+class Postgres:
+    name = "Postgres GIN + ts_rank"
+
+    def build(self, docs, work):
+        import psycopg2
+
+        self.conn = psycopg2.connect(os.environ.get("PG_DSN", "dbname=ib"))
+        self.conn.autocommit = True
+        cur = self.cur = self.conn.cursor()
+        cur.execute("drop table if exists fts_docs")
+        cur.execute("drop type if exists fts_input")
+        cur.execute("create type fts_input as (id int, title text, url text, urltext text, extract text)")
+        cur.execute("create table fts_docs(id int primary key, title text, url text, extract text, tsv tsvector)")
+        insert = (
+            "insert into fts_docs select id, title, url, extract, "
+            "setweight(to_tsvector('simple', title), 'A') || setweight(to_tsvector('simple', urltext), 'B') "
+            "|| to_tsvector('simple', extract) from json_populate_recordset(null::fts_input, %s)"
+        )
+        for start in range(0, len(docs), 5000):
+            batch = [dict(id=start + i, **d) for i, d in enumerate(docs[start : start + 5000])]
             cur.execute(insert, (json.dumps(batch),))
-            batch = []
-    cur.execute(insert, (json.dumps(batch),))
-    cur.execute("create index fts_docs_tsv on fts_docs using gin(tsv)")
-    cur.execute("vacuum analyze fts_docs")
-    build_s = time.time() - start
-    cur.execute("select pg_total_relation_size('fts_docs')")
-    size = cur.fetchone()[0]
-    sql = (
-        "select title, url, extract from fts_docs, to_tsquery('simple', %s) q "
-        "where tsv @@ q order by ts_rank(tsv, q) desc limit %s"
-    )
+        cur.execute("create index fts_docs_tsv on fts_docs using gin(tsv)")
+        cur.execute("vacuum analyze fts_docs")
 
-    def search(t):
-        cur.execute(sql, (" | ".join(t), K))
-        return [url for _, url, _ in cur.fetchall()]
+    def data_pid(self):
+        return os.getpid()
 
-    return dict(system="Postgres GIN + ts_rank", bytes=size, build_s=build_s, **evaluate(search, judgments))
+    def data_marker(self):
+        return "postgres reads through shared_buffers, not mmap"
 
+    def size(self):
+        self.cur.execute("select pg_total_relation_size('fts_docs')")
+        return self.cur.fetchone()[0]
 
-def run_pisa(out, docs, judgments):
-    import pyterrier_pisa
+    def search(self, t):
+        self.cur.execute(
+            "select title, url, extract from fts_docs, to_tsquery('simple', %s) q "
+            "where tsv @@ q order by ts_rank(tsv, q) desc limit %s",
+            (" | ".join(t), K),
+        )
+        return [url for _, url, _ in self.cur.fetchall()]
 
-    path = f"{out}/pisa"
-    shutil.rmtree(path, ignore_errors=True)
-    start = time.time()
-    index = pyterrier_pisa.PisaIndex(path, stemmer="none", stops="none", threads=4)
-    index.index({"docno": str(r["id"]), "text": f"{r['title']} {r['urltext']} {r['extract']}"} for r in rows(docs))
-    build_s = time.time() - start
-    retriever = index.bm25(num_results=K)
-
-    def search(t):
-        hits = retriever.search(" ".join(t))
-        return [docs[int(n)].url for n in hits["docno"]]
-
-    postings = du(path)
-    return dict(
-        system="PISA BM25 (+ zstd block store)",
-        bytes=postings + block_store_bytes(docs),
-        postings_bytes=postings,
-        build_s=build_s,
-        **evaluate(search, judgments),
-    )
+    def close(self):
+        self.cur.execute("drop table fts_docs")
+        self.conn.close()
 
 
-def run_bm25s(out, docs, judgments):
-    import bm25s
+class Meilisearch:
+    name = "Meilisearch"
 
-    path = f"{out}/bm25s"
-    shutil.rmtree(path, ignore_errors=True)
-    start = time.time()
-    corpus = [terms(f"{r['title']} {r['urltext']} {r['extract']}") for r in rows(docs)]
-    retriever = bm25s.BM25()
-    retriever.index(corpus, show_progress=False)
-    retriever.save(path)
-    build_s = time.time() - start
-    vocab = retriever.vocab_dict
+    def __init__(self, matching_strategy="last"):
+        self.matching_strategy = matching_strategy
+        self.name = f"Meilisearch, matchingStrategy={matching_strategy}"
 
-    def search(t):
-        known = [w for w in t if w in vocab]
-        if not known:
-            return []
-        ids, _ = retriever.retrieve([known], k=K, show_progress=False)
-        return [docs[i].url for i in ids[0]]
+    def build(self, docs, work):
+        import meilisearch
 
-    postings = du(path)
-    return dict(
-        system="bm25s (+ zstd block store)",
-        bytes=postings + block_store_bytes(docs),
-        postings_bytes=postings,
-        build_s=build_s,
-        **evaluate(search, judgments),
-    )
-
-
-def run_meilisearch(out, docs, judgments, matching_strategy):
-    import meilisearch
-
-    data = f"{out}/meili-{matching_strategy}"
-    shutil.rmtree(data, ignore_errors=True)
-    server = subprocess.Popen(
-        [os.environ["MEILISEARCH_BIN"], "--db-path", data, "--http-addr", "127.0.0.1:7700", "--no-analytics",
-         "--env", "development"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )  # fmt: skip
-    try:
+        shutil.rmtree(work, ignore_errors=True)
+        self.work = work
+        self.server = subprocess.Popen(
+            [os.environ["MEILISEARCH_BIN"], "--db-path", work, "--http-addr", "127.0.0.1:7700", "--no-analytics"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         wait_for("http://127.0.0.1:7700/health")
         client = meilisearch.Client("http://127.0.0.1:7700")
-        start = time.time()
         client.wait_for_task(client.create_index("docs", {"primaryKey": "id"}).task_uid)
-        index = client.index("docs")
-        settings_task = index.update_settings(
-            {
-                "searchableAttributes": ["title", "urltext", "extract"],
-                "displayedAttributes": ["title", "url", "extract"],
-            }
-        )
-        client.wait_for_task(settings_task.task_uid)
-        all_rows = list(rows(docs))
-        tasks = [index.add_documents(all_rows[i : i + 10000]).task_uid for i in range(0, len(all_rows), 10000)]
-        for uid in tasks:
-            client.wait_for_task(uid, timeout_in_ms=3_600_000, interval_in_ms=500)
-        build_s = time.time() - start
-
-        def search(t):
-            hits = index.search(" ".join(t), {"limit": K, "matchingStrategy": matching_strategy})["hits"]
-            return [h["url"] for h in hits]
-
-        result = evaluate(search, judgments)
-        return dict(
-            system=f"Meilisearch, matchingStrategy={matching_strategy}",
-            bytes=du(data),
-            ram_bytes=tree_rss(server.pid),
-            build_s=build_s,
-            **result,
-        )
-    finally:
-        server.terminate()
-        server.wait()
-
-
-def run_typesense(out, docs, judgments):
-    import typesense
-
-    data = f"{out}/typesense"
-    shutil.rmtree(data, ignore_errors=True)
-    os.makedirs(data)
-    server = subprocess.Popen(
-        [os.environ["TYPESENSE_BIN"], "--data-dir", data, "--api-key", "bench", "--api-port", "8108",
-         "--api-address", "127.0.0.1"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )  # fmt: skip
-    try:
-        wait_for("http://127.0.0.1:8108/health")
-        client = typesense.Client(
-            {"nodes": [{"host": "127.0.0.1", "port": "8108", "protocol": "http"}], "api_key": "bench",
-             "connection_timeout_seconds": 600}
-        )  # fmt: skip
-        start = time.time()
-        client.collections.create(
-            {
-                "name": "docs",
-                "fields": [
-                    {"name": "title", "type": "string"},
-                    {"name": "url", "type": "string", "index": False, "optional": True},
-                    {"name": "urltext", "type": "string"},
-                    {"name": "extract", "type": "string"},
-                ],
-            }
-        )
-        all_rows = [{**r, "id": str(r["id"])} for r in rows(docs)]
-        for i in range(0, len(all_rows), 10000):
-            client.collections["docs"].documents.import_(all_rows[i : i + 10000], {"action": "create"})
-        build_s = time.time() - start
-        params = {
-            "query_by": "title,urltext,extract",
-            "per_page": K,
-            "prefix": "false",
-            "include_fields": "title,url,extract",
+        self.index = client.index("docs")
+        settings = {
+            "searchableAttributes": ["title", "urltext", "extract"],
+            "displayedAttributes": ["title", "url", "extract"],
         }
+        client.wait_for_task(self.index.update_settings(settings).task_uid)
+        tasks = [
+            self.index.add_documents(
+                [dict(id=start + i, **d) for i, d in enumerate(docs[start : start + 20000])]
+            ).task_uid
+            for start in range(0, len(docs), 20000)
+        ]
+        for uid in tasks:
+            task = client.wait_for_task(uid, timeout_in_ms=24 * 3_600_000, interval_in_ms=1000)
+            assert task.status == "succeeded", task
 
-        def search(t):
-            hits = client.collections["docs"].documents.search({**params, "q": " ".join(t)})["hits"]
-            return [h["document"]["url"] for h in hits]
+    def data_pid(self):
+        return self.server.pid
 
-        result = evaluate(search, judgments)
-        return dict(system="Typesense", bytes=du(data), ram_bytes=tree_rss(server.pid), build_s=build_s, **result)
-    finally:
-        server.terminate()
-        server.wait()
+    def data_marker(self):
+        return self.work
+
+    def size(self):
+        return du(self.work)
+
+    def ram(self):
+        return tree_rss(self.server.pid)
+
+    def search(self, t):
+        hits = self.index.search(" ".join(t), {"limit": K, "matchingStrategy": self.matching_strategy})["hits"]
+        return [h["url"] for h in hits]
+
+    def close(self):
+        self.server.terminate()
+        self.server.wait()
 
 
-def run_elasticsearch(out, docs, judgments, codec):
-    from elasticsearch import Elasticsearch, helpers
+class Elasticsearch:
+    name = "Elasticsearch BM25"
 
-    data = f"{out}/es-{codec}"
-    shutil.rmtree(data, ignore_errors=True)
-    os.makedirs(data)
-    user = os.environ["ES_USER"]
-    shutil.chown(data, user)
-    home = os.environ["ELASTICSEARCH_HOME"]
-    env = {**os.environ, "ES_JAVA_OPTS": "-Xms1g -Xmx1g"}
-    server = subprocess.Popen(
-        ["runuser", "-u", user, "--", f"{home}/bin/elasticsearch", "-E", "discovery.type=single-node",
-         "-E", "xpack.security.enabled=false", "-E", f"path.data={data}", "-E", f"path.logs={data}",
-         "-E", "http.port=9200", "-E", "xpack.ml.enabled=false"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
-    )  # fmt: skip
-    try:
+    def build(self, docs, work):
+        from elasticsearch import Elasticsearch as Client
+        from elasticsearch import helpers
+
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        user = os.environ["ES_USER"]
+        shutil.chown(work, user)
+        self.work = work
+        home = os.environ["ELASTICSEARCH_HOME"]
+        settings = ["discovery.type=single-node", "xpack.security.enabled=false", f"path.data={work}",
+                    f"path.logs={work}", "http.port=9200", "xpack.ml.enabled=false"]  # fmt: skip
+        command = ["runuser", "-u", user, "--", f"{home}/bin/elasticsearch"] + [a for s in settings for a in ("-E", s)]
+        env = {**os.environ, "ES_JAVA_OPTS": "-Xms2g -Xmx2g"}
+        self.server = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         wait_for("http://127.0.0.1:9200/_cluster/health")
-        es = Elasticsearch("http://127.0.0.1:9200", request_timeout=600)
-        start = time.time()
+        self.es = es = Client("http://127.0.0.1:9200", request_timeout=3600)
         es.indices.create(
             index="docs",
-            settings={"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1", "codec": codec},
+            settings={
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "refresh_interval": "-1",
+                "codec": "best_compression",
+            },
             mappings={
                 "_source": {"excludes": ["urltext"]},
                 "properties": {
@@ -373,64 +414,191 @@ def run_elasticsearch(out, docs, judgments, codec):
                 },
             },
         )
-        actions = ({"_index": "docs", "_id": r["id"], "_source": r} for r in rows(docs))
-        helpers.bulk(es, actions, chunk_size=5000)
+        helpers.bulk(es, ({"_index": "docs", "_id": i, "_source": d} for i, d in enumerate(docs)), chunk_size=5000)
         es.indices.refresh(index="docs")
         es.indices.forcemerge(index="docs", max_num_segments=1)
         es.indices.refresh(index="docs")
-        build_s = time.time() - start
-        size = es.indices.stats(index="docs")["indices"]["docs"]["primaries"]["store"]["size_in_bytes"]
 
-        def search(t):
-            hits = es.search(
-                index="docs",
-                size=K,
-                request_cache=False,
-                source=["title", "url", "extract"],
-                query={
-                    "multi_match": {
-                        "query": " ".join(t),
-                        "fields": ["title", "urltext", "extract"],
-                        "type": "most_fields",
-                    }
-                },
-            )["hits"]["hits"]
-            return [h["_source"]["url"] for h in hits]
+    def data_pid(self):
+        return self.server.pid
 
-        result = evaluate(search, judgments)
-        return dict(
-            system=f"Elasticsearch (Lucene) BM25, codec={codec}",
-            bytes=size,
-            ram_bytes=tree_rss(server.pid),
-            build_s=build_s,
-            **result,
+    def data_marker(self):
+        return self.work
+
+    def size(self):
+        return self.es.indices.stats(index="docs")["indices"]["docs"]["primaries"]["store"]["size_in_bytes"]
+
+    def ram(self):
+        return tree_rss(self.server.pid)
+
+    def search(self, t):
+        query = {
+            "multi_match": {"query": " ".join(t), "fields": ["title", "urltext", "extract"], "type": "most_fields"}
+        }
+        hits = self.es.search(
+            index="docs", size=K, request_cache=False, source=["title", "url", "extract"], query=query
         )
-    finally:
-        server.terminate()
-        server.wait()
+        return [h["_source"]["url"] for h in hits["hits"]["hits"]]
+
+    def close(self):
+        self.server.terminate()
+        self.server.wait()
+
+
+class Manticore:
+    name = "Manticore (proximity_bm25)"
+
+    def build(self, docs, work):
+        import pymysql
+
+        subprocess.run(["docker", "rm", "-f", "manticore"], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        os.chmod(work, 0o777)
+        self.work = work
+        image = "manticoresearch/manticore:latest"
+        subprocess.run(["docker", "run", "-d", "--name", "manticore", "--network", "host", "-v", f"{work}:/var/lib/manticore", image],
+                       check=True, capture_output=True)  # fmt: skip
+        deadline = time.time() + 300
+        while True:
+            try:
+                self.db = pymysql.connect(host="127.0.0.1", port=9306, autocommit=True)
+                break
+            except pymysql.err.OperationalError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(1)
+        cur = self.cur = self.db.cursor()
+        cur.execute("create table docs(title text, urltext text indexed, extract text, url string)")
+        insert = "insert into docs(id, title, urltext, extract, url) values (%s, %s, %s, %s, %s)"
+        for start in range(0, len(docs), 5000):
+            batch = docs[start : start + 5000]
+            cur.executemany(
+                insert, [(start + i + 1, d["title"], d["urltext"], d["extract"], d["url"]) for i, d in enumerate(batch)]
+            )
+        cur.execute("flush ramchunk docs")
+        cur.execute("optimize table docs option cutoff=1, sync=1")
+
+    def data_pid(self):
+        return docker_pid("manticore")
+
+    def data_marker(self):
+        return "/var/lib/manticore"
+
+    def size(self):
+        return du(f"{self.work}/docs")
+
+    def ram(self):
+        return tree_rss(docker_pid("manticore"))
+
+    def search(self, t):
+        self.cur.execute("select title, url, extract from docs where match(%s) limit %s", (" | ".join(t), K))
+        return [url for _, url, _ in self.cur.fetchall()]
+
+    def close(self):
+        self.db.close()
+        subprocess.run(["docker", "rm", "-f", "manticore"], check=True, capture_output=True)
+
+
+class Vespa:
+    name = "Vespa BM25"
+
+    def build(self, docs, work):
+        subprocess.run(["docker", "rm", "-f", "vespa"], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        os.chmod(work, 0o777)
+        subprocess.run(["docker", "run", "-d", "--name", "vespa", "--hostname", "vespa-container", "-p", "8080:8080",
+                        "-p", "19071:19071", "-v", f"{work}:/feed", "vespaengine/vespa:latest"],
+                       check=True, capture_output=True)  # fmt: skip
+        wait_for("http://127.0.0.1:19071/state/v1/health")
+        app = shutil.make_archive(f"{work}/app", "zip", f"{HERE}/vespa_app")
+        with open(app, "rb") as f:
+            response = requests.post(
+                "http://127.0.0.1:19071/application/v2/tenant/default/prepareandactivate",
+                data=f,
+                headers={"Content-Type": "application/zip"},
+            )
+        response.raise_for_status()
+        wait_for("http://127.0.0.1:8080/state/v1/health")
+        with open(f"{work}/feed.jsonl", "w") as f:
+            for i, d in enumerate(docs):
+                f.write(json.dumps({"put": f"id:doc:doc::{i}", "fields": d}) + "\n")
+        feed = subprocess.run(
+            ["docker", "exec", "vespa", "vespa", "feed", "/feed/feed.jsonl"], check=True, capture_output=True
+        )
+        stats = json.loads(feed.stdout)
+        # Vespa rejects a handful of documents with control characters in their text; allow one in 10,000.
+        assert stats["feeder.ok.count"] >= 0.9999 * len(docs), stats
+        os.remove(f"{work}/feed.jsonl")
+        # Write the memory index to disk, so size() counts the index as it would be stored.
+        subprocess.run(
+            ["docker", "exec", "vespa", "vespa-proton-cmd", "--local", "triggerFlush"], check=True, capture_output=True
+        )
+        self.session = requests.Session()
+
+    def data_pid(self):
+        return docker_pid("vespa")
+
+    def data_marker(self):
+        return "/opt/vespa/var/db"
+
+    def size(self):
+        out = subprocess.run(["docker", "exec", "vespa", "du", "-sB1", "/opt/vespa/var/db/vespa/search"],
+                             capture_output=True, text=True, check=True).stdout  # fmt: skip
+        return int(out.split()[0])
+
+    def ram(self):
+        return tree_rss(docker_pid("vespa"))
+
+    def search(self, t):
+        params = {
+            "yql": "select title, url, extract from doc where userQuery()",
+            "query": " ".join(t),
+            "type": "any",
+            "ranking": "bm25",
+            "hits": K,
+        }
+        hits = self.session.get("http://127.0.0.1:8080/search/", params=params).json()["root"].get("children", [])
+        return [h["fields"]["url"] for h in hits]
+
+    def close(self):
+        subprocess.run(["docker", "rm", "-f", "vespa"], check=True, capture_output=True)
 
 
 ENGINES = {
-    "tantivy": run_tantivy,
-    "sqlite": run_sqlite,
-    "postgres": run_postgres,
-    "pisa": run_pisa,
-    "bm25s": run_bm25s,
-    "meilisearch": lambda o, d, j: run_meilisearch(o, d, j, "last"),
-    "meilisearch-frequency": lambda o, d, j: run_meilisearch(o, d, j, "frequency"),
-    "typesense": run_typesense,
-    "elasticsearch": lambda o, d, j: run_elasticsearch(o, d, j, "default"),
-    "elasticsearch-best": lambda o, d, j: run_elasticsearch(o, d, j, "best_compression"),
+    "tantivy": Tantivy,
+    "pisa": Pisa,
+    "xapian": Xapian,
+    "postgres": Postgres,
+    "meilisearch": Meilisearch,
+    "meilisearch-frequency": lambda: Meilisearch("frequency"),
+    "elasticsearch": Elasticsearch,
+    "manticore": Manticore,
+    "vespa": Vespa,
 }
 
 
 def main():
-    out = sys.argv[1]
+    corpus, out, n, names = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].split(",")
     os.makedirs(out, exist_ok=True)
-    docs, judgments = ie.load()
-    for name in sys.argv[2].split(","):
-        row = ENGINES[name](out, docs, judgments)
-        row["docs_per_mb"] = len(docs) / (row["bytes"] / 2**20)
+    with open(f"{corpus}/corpus.jsonl") as f:
+        docs = [json.loads(line) for _, line in zip(range(n), f)]
+    assert len(docs) == n, f"corpus has only {len(docs)} docs"
+    judgments = json.load(open(f"{corpus}/judgments.json"))
+    for name in names:
+        engine = ENGINES[name]()
+        start = time.time()
+        engine.build(docs, f"{out}/{name}-{n}")
+        build_s = time.time() - start
+        size = engine.size()
+        row = dict(engine=name, system=engine.name, docs=n, bytes=size, bytes_per_doc=size / n, build_s=build_s)
+        row.update(evaluate(engine, judgments))
+        if hasattr(engine, "ram"):
+            row["ram_bytes"] = engine.ram()
+        if hasattr(engine, "close"):
+            engine.close()
+        shutil.rmtree(f"{out}/{name}-{n}", ignore_errors=True)
         print(json.dumps(row), flush=True)
         with open(f"{out}/alternatives.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
