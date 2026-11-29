@@ -77,3 +77,44 @@ Latency, per query, mwmbl at 32k pages:
 | mwmbl `retrieve` | 0.28 ms | 0.79 ms | 3.5 |
 | tantivy top 10 + fetch stored docs | 0.08 ms | 3.5 ms | 24 |
 | tantivy top 100 + fetch stored docs | 0.51 ms | 6.3 ms | 42 |
+
+## Alternatives at scale
+
+`alternatives.py` compares tantivy with engines that are built for an index the size of production
+(790M docs, ~400 GB): Elasticsearch (Lucene), Vespa, Manticore, Xapian and PISA. Meilisearch and Postgres
+full-text search are reference points. Typesense, bm25s and SQLite FTS5 were left out: Typesense holds
+its whole index in RAM (2–3× the searchable data), bm25s is in-memory too, and SQLite runs on a single node.
+
+The corpus is the 64k benchmark docs followed by MS MARCO documents (3.2M real web pages with URL and title,
+the body cut to 160 characters like our extracts). A run indexes the first N docs, so NDCG@10 is always the
+849 judged queries, with more distractors as N grows. Cold latency pages out the engine's own mmaps with
+`process_madvise(MADV_PAGEOUT)` and then drops the page cache: `drop_caches` alone leaves mapped pages
+resident, so every mmap-based engine would look warm.
+
+### Setup
+
+```bash
+# MS MARCO documents, cut to our extract length (8.4 GB download, streamed)
+curl -s https://msmarco.z22.web.core.windows.net/msmarcoranking/msmarco-docs.tsv.gz | gunzip \
+  | python3 -c 'import json,sys
+for l in sys.stdin:
+    p = l.rstrip("\n").split("\t")
+    if len(p) != 4: continue
+    b = " ".join(p[3].split()); e = b[:160].rsplit(" ", 1)[0] if len(b) > 160 else b
+    print(json.dumps({"title": "" if p[2] == "." else p[2], "url": p[1], "extract": e}))' > msmarco.jsonl
+uv run --with tantivy python scripts/index_benchmark/dump_scale_corpus.py CORPUS msmarco.jsonl
+
+# Xapian's bindings come from apt, so the harness runs in a venv on the system Python
+apt-get install -y python3-xapian
+uv venv --python /usr/bin/python3.12 --system-site-packages VENV
+VIRTUAL_ENV=VENV uv pip install tantivy pyterrier-pisa meilisearch 'elasticsearch>=9,<10' psutil psycopg2-binary requests zstandard pymysql
+```
+
+Servers: Meilisearch (`MEILISEARCH_BIN`, the release binary), Elasticsearch (`ELASTICSEARCH_HOME`, the
+release tarball, owned by and run as the non-root `ES_USER`), Manticore and Vespa (Docker images
+`manticoresearch/manticore` and `vespaengine/vespa`; Vespa's app is in `vespa_app/`), Postgres (`PG_DSN`).
+Run one engine per process, as root (for the cold-cache measurement):
+
+```bash
+VENV/bin/python scripts/index_benchmark/alternatives.py CORPUS OUT 1000000 elasticsearch
+```
