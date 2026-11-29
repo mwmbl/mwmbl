@@ -4,6 +4,7 @@ import json
 import os
 import random
 import string
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +34,7 @@ def _create_index(directory, name):
 
 @pytest.fixture
 def main_index_path(tmp_path, settings):
+    settings.DATA_PATH = str(tmp_path)
     return _create_index(tmp_path, settings.INDEX_NAME)
 
 
@@ -108,12 +110,35 @@ def test_documents_that_do_not_fit_on_the_page_are_not_recorded(changes_redis, m
     assert _recorded(changes_redis, settings) == [(3, list(document.as_tuple())) for document in documents[:num_stored]]
 
 
-def test_other_indexes_are_not_recorded(changes_redis, tmp_path, settings):
-    cache_path = _create_index(tmp_path, settings.EXTERNAL_CACHE_INDEX_NAME)
+def test_other_indexes_are_not_recorded(changes_redis, main_index_path, settings):
+    cache_path = _create_index(Path(main_index_path).parent, settings.EXTERNAL_CACHE_INDEX_NAME)
 
     _store(cache_path, 3, [_document("https://a.example")])
 
     assert changes_redis.keys("index-changes:*") == []
+
+
+def test_an_index_with_the_search_index_name_elsewhere_is_not_recorded(changes_redis, main_index_path, settings):
+    other_directory = Path(main_index_path).parent / "rebuild"
+    other_directory.mkdir()
+    other_path = _create_index(other_directory, settings.INDEX_NAME)
+
+    _store(other_path, 3, [_document("https://a.example")])
+
+    assert changes_redis.keys("index-changes:*") == []
+
+
+def test_user_ids_extended_in_place_are_recorded(changes_redis, main_index_path, settings):
+    document = Document(title="Title", url="https://a.example", extract="Extract", score=1.0, user_ids=[1])
+    _store(main_index_path, 3, [document])
+    changes_redis.delete(stream_key(settings.INDEX_NAME))
+
+    with TinyIndex(Document, main_index_path, "w") as index:
+        with index.page(3) as page:
+            page.documents[0].user_ids.append(2)
+            page.store(page.documents)
+
+    assert [doc[6] for _, doc in _recorded(changes_redis, settings)] == [[1, 2]]
 
 
 def test_nothing_is_recorded_when_recording_is_off(changes_redis, main_index_path, settings):

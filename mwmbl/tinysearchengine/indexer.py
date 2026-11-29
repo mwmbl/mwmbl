@@ -69,7 +69,16 @@ _store_listeners: List[StoreListener] = []
 
 
 def add_store_listener(listener: StoreListener):
-    _store_listeners.append(listener)
+    # AppConfig.ready() can run more than once in a process, and a listener registered
+    # twice would hear every write twice.
+    if listener not in _store_listeners:
+        _store_listeners.append(listener)
+
+
+def _comparable(document) -> str:
+    # JSON rather than the tuple itself: as_tuple() shares user_ids with the document, so a
+    # caller extending it in place would change the snapshot along with the document.
+    return json.dumps(document.as_tuple())
 
 
 def _set_page_lock(fileno: int, lock_type: int, start: int, length: int):
@@ -289,7 +298,7 @@ class _OpenPage(Generic[T]):
             self.reset = True
         # Taken now rather than at store(): callers are free to change `documents` in place
         # while they build what they store.
-        self._previous_tuples = [document.as_tuple() for document in self.documents]
+        self._previous = {_comparable(document) for document in self.documents} if _store_listeners else set()
 
     def store(self, values: List[T]) -> int:
         """Write these values to the page, returning how many of them actually fit.
@@ -301,7 +310,7 @@ class _OpenPage(Generic[T]):
         num_stored = self._index.store_in_page(self._page_index, values)
         if _store_listeners:
             stored = values[:num_stored]
-            changed = [value for value in stored if value.as_tuple() not in self._previous_tuples]
+            changed = [value for value in stored if _comparable(value) not in self._previous]
             if changed:
                 for listener in _store_listeners:
                     listener(self._index, self._page_index, changed)

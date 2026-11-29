@@ -7,10 +7,12 @@ the documents the write added or changed, which appends them to a Redis stream. 
 flush (a later change) writes the stream out to B2 as change files and trims what it has
 written, and a restore replays those change files onto the last full dump.
 
-What is recorded is each document as stored, not a diff: replaying a page's entries in
-order onto the dump rebuilds what the write put there. The semantics are at-least-once -
-the flush may write an entry twice if it fails between uploading and trimming - which is
-harmless, because replaying a document that is already on its page changes nothing.
+What is recorded is each document as stored, for every document a write added or changed.
+Removals are not recorded - a purge, a reverted curation, or the tail that falls off a full
+page - so a restore can bring back documents that were removed since the last full dump,
+until the next one. The semantics are at-least-once - the flush may write an entry twice if
+it fails between uploading and trimming - which is harmless, because replaying a document
+that is already on its page changes nothing.
 
 Only the search index is recorded. The external results cache is a TinyIndex of its own
 and is disposable, so it is left out.
@@ -47,13 +49,24 @@ def stream_key(index_name: str) -> str:
     return f"index-changes:{index_name}"
 
 
+# Short, because this runs while the page's lock is held and on the request path (curation,
+# POST /crawler/results). A Redis that hangs should cost each write a fraction of a second,
+# not django-redis's 5 s - or no timeout at all.
+REDIS_CONNECT_TIMEOUT_SECONDS = 0.1
+REDIS_TIMEOUT_SECONDS = 0.5
+
 _redis: Optional[redis.Redis] = None
 
 
 def get_redis() -> redis.Redis:
     global _redis
     if _redis is None:
-        _redis = redis.from_url(settings.REDIS_URL, decode_responses=True)
+        _redis = redis.from_url(
+            settings.REDIS_URL,
+            socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=REDIS_TIMEOUT_SECONDS,
+            decode_responses=True,
+        )
     return _redis
 
 
@@ -63,11 +76,13 @@ def record_index_changes(index: TinyIndex, page_index: int, documents: list[Docu
     Each entry has `page`, the page index, and `doc`, the JSON of Document.as_tuple() -
     exactly what the page holds. The entry ID is the time it was recorded, in ms.
     """
-    index_name = Path(index.index_path).name
-    if not settings.RECORD_INDEX_CHANGES or index_name != settings.INDEX_NAME:
+    # The whole path rather than the file name: a scratch or rebuilt index may share the
+    # search index's name in another directory.
+    search_index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
+    if not settings.RECORD_INDEX_CHANGES or Path(index.index_path) != search_index_path:
         return
 
-    key = stream_key(index_name)
+    key = stream_key(settings.INDEX_NAME)
     try:
         pipeline = get_redis().pipeline(transaction=False)
         for document in documents:

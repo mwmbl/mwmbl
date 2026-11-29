@@ -4,6 +4,9 @@ from typing import Optional
 from django.apps import AppConfig
 from django.conf import settings
 
+from mwmbl.indexer.index_changes import record_index_changes
+from mwmbl.tinysearchengine.indexer import add_store_listener
+
 
 def create_index(index_name, num_pages, rebuild_on_mismatch=False):
     """Create the index file if it is missing, and check an existing one is the right shape.
@@ -99,10 +102,6 @@ class MwmblConfig(AppConfig):
         # production cache at the ~0.9 GB/s measured locally, which is what the healthcheck
         # grace in app.json has to cover.
         create_index(settings.EXTERNAL_CACHE_INDEX_NAME, settings.EXTERNAL_CACHE_NUM_PAGES, rebuild_on_mismatch=True)
-
-        # Here rather than at the top for the same reason as in create_index.
-        from mwmbl.indexer.index_changes import record_index_changes
-        from mwmbl.tinysearchengine.indexer import add_store_listener
 
         add_store_listener(record_index_changes)
         if settings.HAS_DATABASE:
