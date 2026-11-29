@@ -6,7 +6,6 @@ import os
 from datetime import datetime, timezone
 from logging import getLogger
 from typing import Any
-from uuid import uuid4
 
 import requests
 import sentry_sdk
@@ -27,6 +26,7 @@ from mwmbl.crawler.batch import (
     Results,
     StatusResponse,
 )
+from mwmbl.crawler.bucket import upload_object
 from mwmbl.crawler.stats import MwmblStats, StatsManager
 from mwmbl.crawler.version import parse_release_version
 from mwmbl.crawler_errors import record_crawler_error
@@ -43,7 +43,7 @@ from mwmbl.settings import (
     USER_ID_LENGTH,
     VERSION,
 )
-from mwmbl.storage_drivers import get_batches_for_prefix, get_subfolders, upload
+from mwmbl.storage_drivers import get_batches_for_prefix, get_subfolders
 from mwmbl.tinysearchengine.indexer import Document
 from mwmbl.tinysearchengine.rank import HeuristicRanker
 from mwmbl.utils import utc_today
@@ -70,22 +70,6 @@ MAX_SINCE_TIMESTAMP = 4_000_000_000
 
 # Module-level router used by the unified v1 API
 router = Router(tags=["Crawler"])
-
-
-def upload_object(model_object: Schema, now: datetime, user_id_hash: str, object_type: str):
-    seconds = (now - datetime(now.year, now.month, now.day, tzinfo=timezone.utc)).seconds
-
-    # How to pad a string with zeros: https://stackoverflow.com/a/39402910
-    # Maximum seconds in a day is 60*60*24 = 86400, so 5 digits is enough
-    padded_seconds = str(seconds).zfill(5)
-
-    # See discussion here: https://stackoverflow.com/a/13484764
-    uid = str(uuid4())[:8]
-
-    filename = f"1/{VERSION}/{now.date()}/{object_type}/{user_id_hash}/{padded_seconds}__{uid}.json.gz"
-    data = gzip.compress(model_object.json().encode("utf8"))
-    upload(data, filename)
-    return filename
 
 
 def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
