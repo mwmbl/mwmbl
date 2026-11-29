@@ -396,8 +396,9 @@ class Postgres:
         return None
 
     def close(self):
-        self.cur.execute("drop table if exists fts_docs")
-        self.conn.close()
+        if hasattr(self, "cur"):
+            self.cur.execute("drop table if exists fts_docs")
+            self.conn.close()
 
 
 class Meilisearch:
