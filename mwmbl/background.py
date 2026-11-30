@@ -6,6 +6,7 @@ Django Background Tasks for periodic maintenance:
   - report_usage_to_polar: reports billable usage overage to Polar once per hour
   - refresh_blacklist_snapshot: rebuilds the blacklist the search path filters against
   - purge_blacklisted_from_queue: removes retrieval-filtered documents from the index
+  - classify_pages_from_queue: removes and blocks the indexed pages the page classifier flags
   - count_index_urls: counts the unique URLs and domains in the index once a week
   - summarise_search_callers: replaces last week's per-caller counts with totals
 """
@@ -29,12 +30,14 @@ from mwmbl.count_urls import count_urls_step, get_redis
 from mwmbl.crawler.agreement import prune_agreements
 from mwmbl.crawler.stats import StatsManager
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist, refresh_snapshot
+from mwmbl.indexer.classify_queue import drain_classification_queue
 from mwmbl.indexer.purge_blacklisted import purge_documents
 from mwmbl.indexer.purge_queue import drain_purge_queue, queue_size
 from mwmbl.models import DomainEvidence, DomainSubmission, OldIndex, UsageBucket
 from mwmbl.moderation.evidence import crawl_domain, store_evidence, store_failure
 from mwmbl.moderation.model import reset_model_cache
 from mwmbl.moderation.suggest import refresh_suggestion
+from mwmbl.page_classification import classify_and_block, fetch_page
 from mwmbl.quota import (
     MONTHLY_TTL,
     _combined_search_api_monthly_key,
@@ -188,6 +191,19 @@ def refresh_blacklist_snapshot():
     so no query ever waits on a blocklist fetch. See mwmbl.indexer.blacklist_snapshot.
     """
     refresh_snapshot()
+
+
+@background(schedule=0)
+def classify_pages_from_queue():
+    """Classify the documents indexing has queued, removing and blocking what the classifier flags."""
+    documents = drain_classification_queue(settings.PAGE_CLASSIFICATION_BATCH_SIZE)
+    if not documents:
+        return
+
+    redis = Redis.from_url(settings.REDIS_URL)
+    index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
+    with TinyIndex(Document, str(index_path), "w") as index:
+        classify_and_block(documents, index, lambda url: fetch_page(url, redis))
 
 
 @background(schedule=0)
