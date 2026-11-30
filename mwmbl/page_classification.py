@@ -20,6 +20,7 @@ from django.utils.module_loading import import_string
 
 from mwmbl.blocked_urls import url_block_key
 from mwmbl.models import BlockedUrl
+from mwmbl.signals import schedule_blacklist_rebuild
 from mwmbl.tinysearchengine.indexer import Document
 
 URL_FIELD_LENGTH = BlockedUrl._meta.get_field("url").max_length
@@ -30,7 +31,7 @@ class PageVerdict:
     category: str
     """One of the categories in mwmbl.page_rules, or a provider's own."""
     reason: str
-    """What the classifier saw, for the moderator reviewing the block."""
+    """What the classifier saw, for the moderator reviewing the block. At most 200 characters."""
 
 
 class PageClassifier(ABC):
@@ -46,8 +47,8 @@ def get_page_classifier() -> PageClassifier:
     return import_string(settings.PAGE_CLASSIFIER)()
 
 
-def record_blocks(source: str, verdicts: dict[str, PageVerdict]) -> list[BlockedUrl]:
-    """Store these verdicts as BlockedUrls, and return the blocks that are new.
+def record_blocks(source: str, verdicts: dict[str, PageVerdict]) -> None:
+    """Store these verdicts as BlockedUrls, and schedule the snapshot rebuild that enforces them.
 
     A URL that already has a block is left alone, whoever made it and whether or not it is
     overridden: a moderator's decision about a page outranks a classifier's.
@@ -60,5 +61,9 @@ def record_blocks(source: str, verdicts: dict[str, PageVerdict]) -> list[Blocked
         for key, (url, verdict) in verdicts_by_key.items()
         if key not in existing_keys
     ]
+    if not new_blocks:
+        return
     # Two runs can classify the same page at once; whichever stores its block second keeps the first's.
-    return BlockedUrl.objects.bulk_create(new_blocks, ignore_conflicts=True)
+    BlockedUrl.objects.bulk_create(new_blocks, ignore_conflicts=True)
+    # bulk_create sends no post_save, so the signal that does this for a moderator's block never fires.
+    schedule_blacklist_rebuild()

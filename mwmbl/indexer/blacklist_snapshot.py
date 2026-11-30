@@ -52,7 +52,7 @@ import numpy as np
 import redis
 from django.conf import settings
 
-from mwmbl.blocked_urls import url_hash_input
+from mwmbl.blocked_urls import key_hash_input, url_hash_input
 from mwmbl.curated_domains import get_curated_domains
 from mwmbl.indexer.blacklist import get_default_blacklist_provider
 from mwmbl.indexer.blacklist_providers import (
@@ -121,11 +121,12 @@ def collect_remote_domains(provider: BlacklistProvider) -> set[str]:
     return set()
 
 
-def get_blocked_urls() -> list[str]:
+def get_blocked_url_keys() -> list[str]:
     # The standalone crawler publishes its own snapshot with no database, see curated_domains.
     if not settings.HAS_DATABASE:
         return []
-    return list(BlockedUrl.objects.filter(overridden=False).values_list("url", flat=True))
+    # The key rather than the url column, which a classifier shortens for a URL too long for it.
+    return list(BlockedUrl.objects.filter(overridden=False).values_list("key", flat=True))
 
 
 def build_snapshot(provider: BlacklistProvider) -> bytes:
@@ -137,14 +138,14 @@ def build_snapshot(provider: BlacklistProvider) -> bytes:
     unblocked = domains_to_unblock(get_curated_domains())
     domains = listed_domains - unblocked
     num_unblocked = len(listed_domains) - len(domains)
-    blocked_urls = get_blocked_urls()
-    all_hashes = np.concatenate([hash_domains(domains), hash_domains(url_hash_input(url) for url in blocked_urls)])
+    blocked_url_keys = get_blocked_url_keys()
+    all_hashes = np.concatenate([hash_domains(domains), hash_domains(key_hash_input(key) for key in blocked_url_keys)])
     hashes = np.unique(all_hashes)  # np.unique sorts, which is what we need
     logger.info(
         "Built blacklist snapshot: %d domains and %d URLs, %d unique hashes, %.1f MB; %d entries removed by "
         "curated domains",
         len(domains),
-        len(blocked_urls),
+        len(blocked_url_keys),
         len(hashes),
         hashes.nbytes / 1e6,
         num_unblocked,

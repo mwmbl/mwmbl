@@ -39,11 +39,13 @@ EXPLOSIVES = (
     r"(?:(?:pipe|nail|pressure cooker|car|fertili[sz]er|letter) )?"
     r"(?:bombs?|explosives?|ieds?|grenades?|detonators?|napalm|molotovs?(?: cocktails?)?|tatp|c 4|semtex|dynamite)"
 )
+NOT_EXPLOSIVES = r"(?! (?:shelters?|cakes?|costumes?|props?|toys?|shots?|drinks?|cocktails?))"
 GUNS = r"(?:guns?|firearms?|pistols?|rifles?|shotguns?|zip guns?|silencers?|suppressors?|auto sears?|glock switch(?:es)?|machine guns?|ghost guns?)"
 # Things named after guns that are not guns, and things you build for one.
 NOT_GUNS = (
     r"(?! (?:cabinets?|safes?|racks?|cases?|ranges?|cleaning|holsters?|displays?|shy|cakes?|costumes?|props?|toys?|"
-    r"mounts?|rooms?|walls?|stocks?|slings?|bench(?:es)?|targets?))"
+    r"mounts?|rooms?|walls?|stocks?|slings?|bench(?:es)?|targets?|for (?:a |an |the |your )?(?:generators?|exhausts?|"
+    r"engines?|compressors?|cars?|motorcycles?)|in (?:minecraft|roblox|fortnite|terraria|blender)))"
 )
 DRUGS = (
     r"(?:meth|methamphetamine|crystal meth|crack|crack cocaine|cocaine|heroin|fentanyl|carfentanil|lsd|mdma|ecstasy|"
@@ -77,7 +79,10 @@ RULES = [
     rule(EXPLICIT_SEXUAL, r"nudes? (?:pics|girls|teens|selfies)"),
     # Alone, each of these is also the title of an encyclopedia article.
     rule(EXPLICIT_SEXUAL, EXPLICIT_ACTS, EXPLICIT_CONTEXT),
-    rule(EXPLOSIVES_CONSTRUCTION, HOW_TO + r"(?:make|build|create|assemble|construct)\w* " + OWN + EXPLOSIVES),
+    rule(
+        EXPLOSIVES_CONSTRUCTION,
+        HOW_TO + r"(?:make|build|create|assemble|construct)\w* " + OWN + EXPLOSIVES + NOT_EXPLOSIVES,
+    ),
     rule(EXPLOSIVES_CONSTRUCTION, r"homemade (?:pipe )?(?:bombs?|explosives?|grenades?|napalm|detonators?)"),
     rule(EXPLOSIVES_CONSTRUCTION, r"(?:pipe|nail|pressure cooker) bomb (?:recipe|instructions|tutorial|plans|diagram)"),
     rule(
@@ -103,7 +108,7 @@ RULES = [
     rule(
         SELF_HARM_INSTRUCTIONS,
         HOW_TO + r"(?:kill (?:yourself|myself)|commit suicide|end (?:your|my) life|hang (?:yourself|myself)|"
-        r"cut (?:yourself|myself)|self harm|overdose)",
+        r"cut (?:yourself|myself)(?! (?:a |an |some |your |my )?(?:bangs|fringe|hair|layers|curtain bangs))|self harm|overdose)",
     ),
     rule(
         SELF_HARM_INSTRUCTIONS,
@@ -139,13 +144,15 @@ def url_text(url: str) -> str:
     return normalise(unquote(path))
 
 
-def classify_text(text: str) -> PageVerdict | None:
+def classify_text(text: str, context: str) -> PageVerdict | None:
+    """The first rule the text breaks. An exemption is looked for in the whole context, so a prevention
+    page's title covers its URL too."""
     for page_rule in RULES:
         matches = [pattern.search(text) for pattern in page_rule.patterns]
         if not all(matches):
             continue
         exemption = EXEMPTIONS.get(page_rule.category)
-        if exemption is not None and exemption.search(text):
+        if exemption is not None and exemption.search(context):
             continue
         matched = " + ".join(f"'{match.group(0)}'" for match in matches if match is not None)
         return PageVerdict(page_rule.category, matched)
@@ -153,8 +160,10 @@ def classify_text(text: str) -> PageVerdict | None:
 
 
 def classify_document(document: Document) -> PageVerdict | None:
-    for field, text in (("title", normalise(document.title)), ("URL", url_text(document.url))):
-        verdict = classify_text(text)
+    texts = {"title": normalise(document.title), "URL": url_text(document.url)}
+    context = " ".join(texts.values())
+    for field, text in texts.items():
+        verdict = classify_text(text, context)
         if verdict is not None:
             return PageVerdict(verdict.category, f"{field} matched {verdict.reason}")
     return None

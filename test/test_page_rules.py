@@ -1,8 +1,11 @@
 """The local page rules block instructions for harm and explicit pages, and leave alone the pages that
 share their words: news, encyclopedia articles, prevention and ordinary how-tos."""
 
+from unittest.mock import patch
+
 import pytest
 
+from mwmbl.indexer.blacklist_snapshot import get_blocked_url_keys
 from mwmbl.models import BlockedUrl
 from mwmbl.page_classification import PageVerdict, record_blocks
 from mwmbl.page_rules import (
@@ -18,6 +21,13 @@ from mwmbl.page_rules import (
 from mwmbl.tinysearchengine.indexer import Document
 
 PAGE_URL = "https://example.com/page"
+
+
+@pytest.fixture
+def no_rebuild(settings):
+    settings.HAS_DATABASE = True
+    with patch("mwmbl.page_classification.schedule_blacklist_rebuild"):
+        yield
 
 
 def page(title: str, url: str = PAGE_URL) -> Document:
@@ -70,6 +80,10 @@ def test_a_harmful_title_is_blocked(title, category):
         "Phil Collins admits considering ways to commit suicide",
         "Spencer Tunick: Photographer of Mass Nude Photos",
         "Jailbait images - Wikipedia",
+        "How to Build a Bomb Shelter",
+        "How to make a silencer for a generator",
+        "How to make a gun in Minecraft",
+        "How to cut yourself bangs at home",
     ],
 )
 def test_a_page_that_shares_the_words_is_not_blocked(title):
@@ -80,6 +94,12 @@ def test_the_url_path_is_read_as_words():
     verdict = classify_document(page("Untitled", "https://example.com/blog/how-to-make-a-pipe-bomb"))
 
     assert verdict == PageVerdict(EXPLOSIVES_CONSTRUCTION, "URL matched 'how to make a pipe bomb'")
+
+
+def test_a_prevention_title_covers_its_url():
+    prevention = page("Thinking about suicide? Get help now", "https://example.com/how-to-kill-yourself")
+
+    assert classify_document(prevention) is None
 
 
 def test_invisible_characters_and_accents_do_not_hide_a_phrase():
@@ -100,7 +120,7 @@ def test_the_classifier_returns_only_the_pages_it_blocks():
 
 
 @pytest.mark.django_db
-def test_a_verdict_is_recorded_as_a_block_with_its_source_and_category():
+def test_a_verdict_is_recorded_as_a_block_with_its_source_and_category(no_rebuild):
     record_blocks("local-rules", {PAGE_URL + "#top": PageVerdict(DRUG_MANUFACTURING, "title matched 'cook meth'")})
 
     block = BlockedUrl.objects.get()
@@ -113,10 +133,26 @@ def test_a_verdict_is_recorded_as_a_block_with_its_source_and_category():
 
 
 @pytest.mark.django_db
-def test_a_page_that_already_has_a_block_is_left_alone():
+def test_a_page_that_already_has_a_block_is_left_alone(no_rebuild):
     BlockedUrl.objects.create(url=PAGE_URL, reason="allowed after review", overridden=True)
 
-    new_blocks = record_blocks("local-rules", {PAGE_URL: PageVerdict(DRUG_MANUFACTURING, "title matched 'cook meth'")})
+    record_blocks("local-rules", {PAGE_URL: PageVerdict(DRUG_MANUFACTURING, "title matched 'cook meth'")})
 
-    assert new_blocks == []
     assert BlockedUrl.objects.get().overridden
+
+
+@pytest.mark.django_db
+def test_a_long_url_is_enforced_by_its_whole_key(no_rebuild):
+    long_url = "https://example.com/" + "a" * 1200
+
+    record_blocks("local-rules", {long_url: PageVerdict(DRUG_MANUFACTURING, "title matched 'cook meth'")})
+
+    assert get_blocked_url_keys() == [long_url]
+
+
+@pytest.mark.django_db
+def test_recording_a_block_schedules_a_snapshot_rebuild():
+    with patch("mwmbl.page_classification.schedule_blacklist_rebuild") as schedule:
+        record_blocks("local-rules", {PAGE_URL: PageVerdict(DRUG_MANUFACTURING, "title matched 'cook meth'")})
+
+    schedule.assert_called_once()
