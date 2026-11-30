@@ -1,6 +1,6 @@
 use mwmbl_index::copies::StoredCopy;
 use mwmbl_index::schema::{create_index, open_index};
-use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl};
+use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl, MAX_RETRIEVED};
 use tempfile::TempDir;
 
 const HEAP_BYTES: usize = 20_000_000;
@@ -178,18 +178,51 @@ fn documents_matching_more_terms_rank_first() -> anyhow::Result<()> {
 }
 
 #[test]
-fn the_cursor_is_committed_with_the_writes() -> anyhow::Result<()> {
+fn the_latest_results_time_is_committed_with_the_writes() -> anyhow::Result<()> {
     let (directory, server) = server()?;
-    server.index(
-        vec![incoming("https://apple.com/", copy("Apple", 1, 100))],
-        Some("results-1".to_owned()),
-    )?;
-    assert_eq!(server.committed_cursor()?, None);
+    let apple = || vec![incoming("https://apple.com/", copy("Apple", 1, 100))];
+    server.index(apple(), Some(200))?;
+    server.index(apple(), Some(100))?;
+    assert_eq!(server.committed_results_time()?, None);
 
     server.commit()?;
     drop(server);
 
     let reopened = IndexServer::new(&open_index(directory.path())?, 1, HEAP_BYTES)?;
-    assert_eq!(reopened.committed_cursor()?.as_deref(), Some("results-1"));
+    assert_eq!(reopened.committed_results_time()?, Some(200));
+    Ok(())
+}
+
+#[test]
+fn retrieve_tokenizes_terms_and_bounds_the_limit() -> anyhow::Result<()> {
+    let (_directory, server) = server()?;
+    server.index(
+        vec![incoming("https://apple.com/", copy("Apple", 1, 100))],
+        None,
+    )?;
+    server.commit()?;
+
+    assert_eq!(urls(&server, &["APPLE,"])?, ["https://apple.com/"]);
+    assert!(server.retrieve(&["apple".to_owned()], 0).is_err());
+    assert!(
+        server
+            .retrieve(&["apple".to_owned()], MAX_RETRIEVED + 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn purging_an_ip_address_covers_uncommitted_writes() -> anyhow::Result<()> {
+    let (_directory, server) = server()?;
+    server.index(vec![incoming("http://[::1]/", copy("Local", 1, 100))], None)?;
+
+    server.purge(&[], &["::1".to_owned()])?;
+    let indexed = server.index(
+        vec![incoming("http://[::1]/", copy("Local again", 2, 200))],
+        None,
+    )?;
+
+    assert!(indexed.iter().all(|indexed| indexed.previous.is_none()));
     Ok(())
 }

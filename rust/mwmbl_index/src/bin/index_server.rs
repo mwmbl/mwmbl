@@ -16,14 +16,18 @@
 //! Serves the tantivy index over a local web API and holds its only writer. See issue #717.
 //!
 //! - `POST /index` `{"documents": [{"url", "title", "extract", "user_ids", "last_crawled",
-//!   "source"}], "cursor"}` merges each copy into the URL's stored one, and returns each
-//!   URL's previous copy.
+//!   "source"}], "results_time"}` merges each copy into the URL's stored one, and returns
+//!   each URL's previous copy. `results_time` is the upload time of the results object the
+//!   copies came from.
 //! - `POST /purge` `{"urls": [...], "domains": [...]}` deletes URLs, and domains with their
 //!   subdomains.
 //! - `POST /retrieve` `{"terms": [...], "limit"}` returns the top documents by BM25.
-//! - `GET /status` returns the cursor of the last commit.
+//! - `GET /status` returns the latest results time of the last commit. Replay after a crash
+//!   starts a margin before it, since results can arrive out of order.
 //!
 //! Writes become searchable at the next commit, every `--commit-seconds`, and on shutdown.
+//! If a commit fails, or a write panics, the server stops, so that it restarts from the last
+//! commit rather than accepting writes it can't commit.
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -42,8 +46,8 @@ use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl, RetrievedDocume
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 
-/// A batch from a crawler is ~100 pages of at most a few kB each; replays send larger ones.
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Enough for `MAX_INDEXED` copies of a few kB each.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(about = "Serve the tantivy search index and hold its writer")]
@@ -63,7 +67,7 @@ struct Cli {
 #[derive(Deserialize)]
 struct IndexRequest {
     documents: Vec<IncomingCopy>,
-    cursor: Option<String>,
+    results_time: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +84,7 @@ struct RetrieveRequest {
 
 #[derive(Serialize)]
 struct Status {
-    cursor: Option<String>,
+    results_time: Option<i64>,
 }
 
 /// An error, returned to the client as a 500.
@@ -115,7 +119,7 @@ async fn index(
     Json(request): Json<IndexRequest>,
 ) -> Result<Json<Vec<IndexedUrl>>, ServerError> {
     blocking(server, move |server| {
-        server.index(request.documents, request.cursor)
+        server.index(request.documents, request.results_time)
     })
     .await
 }
@@ -143,21 +147,22 @@ async fn retrieve(
 async fn status(State(server): State<Shared>) -> Result<Json<Status>, ServerError> {
     blocking(server, |server| {
         Ok(Status {
-            cursor: server.committed_cursor()?,
+            results_time: server.committed_results_time()?,
         })
     })
     .await
 }
 
-async fn commit_periodically(server: Shared, period: Duration) {
+/// Commits every `period` until a commit fails, and returns why.
+async fn commit_periodically(server: Shared, period: Duration) -> anyhow::Error {
     let mut interval = tokio::time::interval(period);
     loop {
         interval.tick().await;
         let committing = Arc::clone(&server);
         match tokio::task::spawn_blocking(move || committing.commit()).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("Commit failed: {error:#}"),
-            Err(error) => eprintln!("Commit panicked: {error}"),
+            Ok(Err(error)) => return error,
+            Err(error) => return error.into(),
         }
     }
 }
@@ -171,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
         .checked_mul(1024 * 1024)
         .context("--heap-mb is too big")?;
     let server = Arc::new(IndexServer::new(&opened, cli.threads, heap_bytes)?);
-    tokio::spawn(commit_periodically(
+    let committer = tokio::spawn(commit_periodically(
         Arc::clone(&server),
         Duration::from_secs(cli.commit_seconds.get()),
     ));
@@ -187,14 +192,16 @@ async fn main() -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     eprintln!("Serving {} on {}", cli.directory.display(), cli.listen);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
-        })
-        .await?;
+    let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    });
+    tokio::select! {
+        stopped = serving => stopped?,
+        error = committer => return Err(error?.context("Stopped because a commit failed")),
+    }
     tokio::task::spawn_blocking(move || server.commit()).await??;
     eprintln!("Committed and stopped");
     Ok(())
