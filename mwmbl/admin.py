@@ -74,11 +74,16 @@ class BlockedUrlAdmin(ModelAdmin):
     A block takes effect when the blacklist snapshot rebuilds, which is scheduled a few minutes after saving
     (BLACKLIST_SNAPSHOT_APPROVAL_DELAY_SECONDS) and then reaches each worker on its next check, so it is not
     instant. A rebuild already running when a block is saved may have missed it, and the next is up to six hours away.
+
+    A page classifier's blocks are listed here too, by their source. Mark a wrong one overridden rather than
+    deleting it, or the classifier will block the page again the next time it sees it.
     """
 
-    list_display = ("key", "reason", "created_at")
+    list_display = ("key", "source", "category", "reason", "overridden", "created_at")
+    list_filter = ("source", "category", "overridden")
     search_fields = ("key", "reason")
-    fields = ("url", "reason")
+    fields = ("url", "reason", "overridden", "source", "category")
+    readonly_fields = ("source", "category")
 
 
 admin.site.register(BlockedUrl, BlockedUrlAdmin)

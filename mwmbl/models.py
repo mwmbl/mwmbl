@@ -666,11 +666,15 @@ class CrawlerAgreement(models.Model):
         ]
 
 
+MODERATOR_BLOCK_SOURCE = "moderator"
+
+
 class BlockedUrl(models.Model):
-    """One URL a moderator has removed from search, without blocking the rest of its domain.
+    """One URL a moderator or a page classifier has removed from search, without blocking the rest of its domain.
 
     The blacklist snapshot is built from these (see mwmbl.indexer.blacklist_snapshot), so a block
-    reaches retrieval, indexing and the background purge, and no search reads this table.
+    reaches retrieval, indexing and the background purge, and no search reads this table. A page
+    classifier's blocks are stored here too, see mwmbl.page_classification.
     """
 
     # Absolute, so a bare domain (which would silently block nothing) is refused by the admin form.
@@ -678,6 +682,13 @@ class BlockedUrl(models.Model):
     # What the snapshot hashes: the canonical page URL for a Commons file, else the URL itself.
     key = models.TextField(unique=True, editable=False)
     reason = models.CharField(max_length=200)
+    # A moderator, or the name of the page classifier that made the block (see mwmbl.page_classification).
+    source = models.CharField(max_length=100, default=MODERATOR_BLOCK_SOURCE)
+    category = models.CharField(max_length=50, blank=True)
+    # Kept rather than deleted, so the classifier does not block the page again.
+    overridden = models.BooleanField(
+        default=False, help_text="A moderator has allowed this page: the block is not enforced."
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     def clean(self):

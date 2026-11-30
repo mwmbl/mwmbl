@@ -125,7 +125,7 @@ def get_blocked_urls() -> list[str]:
     # The standalone crawler publishes its own snapshot with no database, see curated_domains.
     if not settings.HAS_DATABASE:
         return []
-    return list(BlockedUrl.objects.values_list("url", flat=True))
+    return list(BlockedUrl.objects.filter(overridden=False).values_list("url", flat=True))
 
 
 def build_snapshot(provider: BlacklistProvider) -> bytes:
