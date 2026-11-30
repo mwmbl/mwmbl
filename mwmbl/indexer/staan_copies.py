@@ -47,10 +47,15 @@ COMBINED_SEARCH_FOLDER = "combined-search"
 
 # A write that adds nothing new, only URLs already waiting in either hash, does not count towards MIN_WRITES: one
 # query searched again and again would otherwise upload only that query's pages. The cap counts both hashes, since
-# copies an upload waits for, or failed to upload, stay in the second. ARGV holds the cap, then each URL and its entry.
+# copies an upload waits for, or failed to upload, stay in the second. A count outlives its hash only when eviction
+# took the hash, and would let an upload through with fewer searches behind it, so it goes when its hash is new.
+# ARGV holds the cap, then each URL and its entry.
 _BUFFER_SCRIPT = """
 if redis.call('HLEN', KEYS[1]) + redis.call('HLEN', KEYS[3]) >= tonumber(ARGV[1]) then
     return -1
+end
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('DEL', KEYS[2])
 end
 local added = 0
 for i = 2, #ARGV, 2 do
@@ -64,11 +69,19 @@ end
 return added
 """
 
-# One script, so that a copy buffered while it runs is either moved or left for the next upload, never lost.
+# One script, so that a copy buffered while it runs is either moved or left for the next upload, never lost. After a
+# successful upload there is nothing waiting, and the buffer is renamed rather than copied, which would hold up Redis.
 _TAKE_SCRIPT = """
-local buffered = redis.call('HGETALL', KEYS[1])
-for i = 1, #buffered, 2 do
-    redis.call('HSET', KEYS[3], buffered[i], buffered[i + 1])
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    redis.call('DEL', KEYS[4])
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+        redis.call('RENAME', KEYS[1], KEYS[3])
+    end
+else
+    local buffered = redis.call('HGETALL', KEYS[1])
+    for i = 1, #buffered, 2 do
+        redis.call('HSET', KEYS[3], buffered[i], buffered[i + 1])
+    end
 end
 local writes = redis.call('INCRBY', KEYS[4], tonumber(redis.call('GET', KEYS[2]) or '0'))
 redis.call('DEL', KEYS[1], KEYS[2])

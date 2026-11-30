@@ -205,3 +205,14 @@ def test_copies_waiting_for_an_upload_count_towards_the_cap(index_path, redis_ca
     search("okapi")
 
     assert redis_cache.hlen(staan_copies.BUFFER_KEY) == 0
+
+
+@pytest.mark.parametrize("evicted", [staan_copies.BUFFER_KEY, staan_copies.UPLOADING_KEY])
+def test_a_count_whose_copies_were_evicted_is_dropped(index_path, redis_cache, uploads, evicted):
+    search("zebra", count=staan_copies.MIN_WRITES - 1)
+    if evicted == staan_copies.UPLOADING_KEY:
+        staan_copies.upload_staan_copies(NOW)
+    redis_cache.delete(evicted)
+    search("okapi")
+
+    assert staan_copies.upload_staan_copies(NOW) is None
