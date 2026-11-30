@@ -24,7 +24,7 @@ const MAX_PAGE_SIZE: usize = 64 * 1024;
 /// Where the state sits in a document written as a tuple, as in `Document.as_tuple`.
 const STATE_INDEX: usize = 5;
 /// Pages handed to a worker at a time: 4 MB of a 4 KB-page index.
-const PAGES_PER_CHUNK: usize = 1024;
+const PAGES_PER_CHUNK: u64 = 1024;
 
 #[derive(Deserialize)]
 struct IndexMetadata {
@@ -83,25 +83,22 @@ pub fn cat_index(
 
     let pages_to_read = max_pages.map_or(metadata.num_pages, |max| max.min(metadata.num_pages));
     let page_size = metadata.page_size;
+    let size = pages_to_read
+        .checked_mul(page_size as u64)
+        .and_then(|pages_size| pages_size.checked_add(METADATA_SIZE as u64))
+        .context("The index metadata gives an impossible size")?;
     let mut pages_read: u64 = 0;
     let chunks = std::iter::from_fn(|| {
         let remaining = pages_to_read - pages_read;
         if remaining == 0 {
             return None;
         }
-        let num_pages = usize::try_from(remaining)
-            .map_or(PAGES_PER_CHUNK, |remaining| remaining.min(PAGES_PER_CHUNK));
+        let num_pages = remaining.min(PAGES_PER_CHUNK);
         let first_page = pages_read;
-        pages_read += num_pages as u64;
-        let mut chunk = vec![0u8; num_pages * page_size];
+        pages_read += num_pages;
         Some(
-            input
-                .read_exact(&mut chunk)
-                .with_context(|| format!("The index ended before page {pages_read}"))
-                .map(|()| {
-                    sha256.update(&chunk);
-                    (first_page, chunk)
-                }),
+            read_chunk(&mut input, num_pages, page_size, &mut sha256)
+                .map(|chunk| (first_page, chunk)),
         )
     });
     let counters = Counters::default();
@@ -117,13 +114,10 @@ pub fn cat_index(
     output
         .into_inner()
         .map_err(|_| anyhow::anyhow!("A writer panicked"))?
-        .flush()?;
+        .flush()
+        .context("Could not flush output")?;
 
     let read_all = pages_to_read == metadata.num_pages;
-    let size = pages_to_read
-        .checked_mul(page_size as u64)
-        .and_then(|pages_size| pages_size.checked_add(METADATA_SIZE as u64))
-        .context("The index metadata gives an impossible size")?;
     Ok(CatSummary {
         pages: pages_to_read,
         copies: counters.copies.into_inner(),
@@ -136,13 +130,32 @@ pub fn cat_index(
     })
 }
 
+fn read_chunk(
+    input: &mut impl Read,
+    num_pages: u64,
+    page_size: usize,
+    sha256: &mut Sha256,
+) -> anyhow::Result<Vec<u8>> {
+    let chunk_size = usize::try_from(num_pages)?
+        .checked_mul(page_size)
+        .context("A chunk is too big")?;
+    let mut chunk = vec![0u8; chunk_size];
+    input
+        .read_exact(&mut chunk)
+        .context("The index ended before the pages its metadata promises")?;
+    sha256.update(&chunk);
+    Ok(chunk)
+}
+
 fn parse_metadata(bytes: &[u8]) -> anyhow::Result<IndexMetadata> {
     let Some(rest) = bytes.strip_prefix(METADATA_CONSTANT.as_slice()) else {
         bail!("The input is not an index: it doesn't start with the metadata constant");
     };
-    let json: Vec<u8> = rest.iter().copied().take_while(|&byte| byte != 0).collect();
+    let Some(json) = rest.split(|&byte| byte == 0).next() else {
+        bail!("The index metadata is empty");
+    };
     let metadata: IndexMetadata =
-        serde_json::from_slice(&json).context("Could not parse the index metadata")?;
+        serde_json::from_slice(json).context("Could not parse the index metadata")?;
     if !(1..=MAX_PAGE_SIZE).contains(&metadata.page_size) {
         bail!(
             "The index metadata gives a page size of {}",
@@ -154,29 +167,27 @@ fn parse_metadata(bytes: &[u8]) -> anyhow::Result<IndexMetadata> {
 
 /// The document `value` holds, ignoring its state as the new index does, so that an old
 /// document whose state isn't a number still reads. Python fixes these the same way.
-fn parse_document(mut value: Value, page_number: u64, counters: &Counters) -> Option<Document> {
+fn parse_document(mut value: Value) -> serde_json::Result<Document> {
     match &mut value {
-        Value::Array(items) => items.get_mut(STATE_INDEX).map(Value::take),
-        Value::Object(fields) => fields.remove("state"),
-        _ => None,
-    };
-    match serde_json::from_value(value) {
-        Ok(document) => Some(document),
-        Err(error) => {
-            eprintln!("Skipping a document on page {page_number} that won't parse: {error}");
-            counters.skipped_copies.fetch_add(1, Ordering::Relaxed);
-            None
+        Value::Array(items) => {
+            if let Some(state) = items.get_mut(STATE_INDEX) {
+                *state = Value::Null;
+            }
         }
+        Value::Object(fields) => {
+            fields.remove("state");
+        }
+        _ => {}
     }
+    serde_json::from_value(value)
 }
 
 fn read_page(page: &[u8]) -> anyhow::Result<Vec<Value>> {
     let json = decompress_page(page)?;
-    match serde_json::from_slice(&json) {
-        Ok(documents) => Ok(documents),
-        // Rare, so it costs nothing to parse those pages twice.
-        Err(_) => Ok(serde_json::from_slice(&replace_lone_surrogates(&json))?),
-    }
+    // Rare, so it costs nothing to parse those pages twice.
+    serde_json::from_slice(&json)
+        .or_else(|_| serde_json::from_slice(&replace_lone_surrogates(&json)))
+        .context("The page isn't JSON")
 }
 
 /// `json` with each escaped UTF-16 surrogate that has no partner replaced by U+FFFD. Python
@@ -198,30 +209,32 @@ fn replace_lone_surrogates(json: &[u8]) -> Vec<u8> {
         if escaped != b'u' {
             continue;
         }
-        let Some(code) = escaped_code(rest) else {
+        let Some((code, after_code)) = split_code(rest) else {
             continue;
         };
-        let after_code = rest.get(4..).unwrap_or_default();
-        let paired_low = after_code
-            .strip_prefix(b"\\u")
-            .and_then(escaped_code)
-            .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
-        if (0xD800..=0xDBFF).contains(&code) && paired_low {
-            let (pair, after_pair) = rest.split_at_checked(10).unwrap_or((rest, &[]));
-            fixed.extend_from_slice(pair);
-            rest = after_pair;
-        } else if (0xD800..=0xDFFF).contains(&code) {
-            fixed.extend_from_slice(b"fffd");
-            rest = after_code;
+        let low = after_code.strip_prefix(b"\\u").and_then(split_code);
+        match low {
+            Some((low, after_low))
+                if (0xD800..=0xDBFF).contains(&code) && (0xDC00..=0xDFFF).contains(&low) =>
+            {
+                fixed.extend_from_slice(format!(r"{code:04x}\u{low:04x}").as_bytes());
+                rest = after_low;
+            }
+            _ if (0xD800..=0xDFFF).contains(&code) => {
+                fixed.extend_from_slice(b"fffd");
+                rest = after_code;
+            }
+            _ => {}
         }
     }
     fixed
 }
 
-/// The code of the four hex digits at the start of `bytes`.
-fn escaped_code(bytes: &[u8]) -> Option<u32> {
-    let digits = std::str::from_utf8(bytes.get(..4)?).ok()?;
-    u32::from_str_radix(digits, 16).ok()
+/// The code of the four hex digits at the start of `bytes`, and the bytes after them.
+fn split_code(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (digits, rest) = bytes.split_first_chunk::<4>()?;
+    let code = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+    Some((code, rest))
 }
 
 fn chunk_lines(
@@ -241,8 +254,15 @@ fn chunk_lines(
             }
         };
         for value in documents {
-            let Some(document) = parse_document(value, page_number, counters) else {
-                continue;
+            let document = match parse_document(value) {
+                Ok(document) => document,
+                Err(error) => {
+                    eprintln!(
+                        "Skipping a document on page {page_number} that won't parse: {error}"
+                    );
+                    counters.skipped_copies.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             };
             if document.url().contains(['\t', '\n']) {
                 eprintln!("Skipping a URL with a tab or newline: {:?}", document.url());
@@ -255,7 +275,7 @@ fn chunk_lines(
             }
             lines.extend_from_slice(document.url().as_bytes());
             lines.push(b'\t');
-            serde_json::to_writer(&mut lines, &StoredCopy::from(document))?;
+            serde_json::to_writer(&mut lines, &StoredCopy::from(&document))?;
             lines.push(b'\n');
             counters.copies.fetch_add(1, Ordering::Relaxed);
         }

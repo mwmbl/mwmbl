@@ -11,6 +11,7 @@ pub const TOKENIZER_NAME: &str = "mwmbl";
 /// bloat the term dictionary. Long enough for most of a URL slug.
 const MAX_TOKEN_BYTES: usize = 64;
 
+/// Splits text with `mwmbl_core::tokenizer::tokenize`.
 #[derive(Clone, Default)]
 pub struct MwmblTokenizer;
 

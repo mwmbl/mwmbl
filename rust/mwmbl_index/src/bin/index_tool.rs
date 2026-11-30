@@ -1,3 +1,18 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::exit,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::string_slice,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::pedantic
+    )
+)]
 //! Builds the tantivy index from a dump of the `TinyIndex`, streaming end to end:
 //!
 //! ```sh
@@ -17,7 +32,8 @@
 //! status. A page or copy that won't read is skipped and counted rather than failing hours
 //! of work.
 use std::io::{self, BufReader, BufWriter, Read};
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -39,8 +55,8 @@ enum Command {
     /// Download a dump to stdout a range at a time, retrying each range.
     Fetch {
         url: String,
-        #[arg(long, default_value_t = 4)]
-        concurrency: usize,
+        #[arg(long, default_value = "4")]
+        concurrency: NonZeroUsize,
     },
     /// Print a `url<TAB>json` line for each copy of a URL in an uncompressed index.
     Cat {
@@ -82,9 +98,9 @@ fn main() -> anyhow::Result<()> {
             Some(path) => {
                 let file = std::fs::File::open(&path)
                     .with_context(|| format!("Could not open {}", path.display()))?;
-                cat(file, summary_out, max_pages)
+                cat(file, summary_out.as_deref(), max_pages)
             }
-            None => cat(io::stdin(), summary_out, max_pages),
+            None => cat(io::stdin(), summary_out.as_deref(), max_pages),
         },
         Command::Load {
             directory,
@@ -93,18 +109,18 @@ fn main() -> anyhow::Result<()> {
             threads,
             heap_mb,
         } => {
-            std::fs::create_dir_all(&directory)?;
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("Could not create {}", directory.display()))?;
             let options = LoadOptions {
                 num_threads: threads,
-                heap_bytes: heap_mb * 1024 * 1024,
+                heap_bytes: heap_mb
+                    .checked_mul(1024 * 1024)
+                    .context("--heap-mb is too big")?,
             };
             let verify =
                 |summary: &LoadSummary| verify_dump(&manifest, &cat_summary, summary.copies);
             let summary = load(io::stdin().lock(), &directory, &options, verify)?;
-            eprintln!(
-                "Added {} URLs from {} copies, skipping {} URLs that don't parse",
-                summary.urls, summary.copies, summary.skipped_urls
-            );
+            eprintln!("{summary:?}");
             Ok(())
         }
     }
@@ -112,11 +128,11 @@ fn main() -> anyhow::Result<()> {
 
 fn cat(
     input: impl Read + Send,
-    summary_out: Option<PathBuf>,
+    summary_out: Option<&Path>,
     max_pages: Option<u64>,
 ) -> anyhow::Result<()> {
     // A summary left by an earlier run must not vouch for this one if it fails.
-    if let Some(path) = &summary_out {
+    if let Some(path) = summary_out {
         std::fs::remove_file(path).or_else(|error| match error.kind() {
             io::ErrorKind::NotFound => Ok(()),
             _ => Err(error),
@@ -126,7 +142,8 @@ fn cat(
     let summary = cat_index(BufReader::new(input), output, max_pages)?;
     eprintln!("{summary:?}");
     if let Some(path) = summary_out {
-        std::fs::write(path, serde_json::to_vec(&summary)?)?;
+        std::fs::write(path, serde_json::to_vec(&summary)?)
+            .with_context(|| format!("Could not write {}", path.display()))?;
     }
     Ok(())
 }

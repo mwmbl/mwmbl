@@ -10,7 +10,7 @@ use mwmbl_index::schema::{IndexFields, open_index};
 use mwmbl_index::tokenizer::mwmbl_analyzer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, Value as _};
 use tantivy::{TantivyDocument, Term};
@@ -256,12 +256,7 @@ fn load_adds_one_document_per_url() {
         Term::from_field_text(fields.domains, "b.org"),
         IndexRecordOption::Basic,
     );
-    assert_eq!(
-        searcher
-            .search(&domain, &tantivy::collector::Count)
-            .unwrap(),
-        1
-    );
+    assert_eq!(searcher.search(&domain, &Count).unwrap(), 1);
 }
 
 #[test]

@@ -26,6 +26,8 @@ pub struct LoadSummary {
     pub urls: u64,
     /// URLs that don't parse, which are skipped.
     pub skipped_urls: u64,
+    /// Copies crawled after the load started, whose crawl time is dropped.
+    pub future_crawls: u64,
 }
 
 /// Builds an index in the empty `directory` from the `url<TAB>json` lines of `input`, which
@@ -49,43 +51,45 @@ pub fn load(
 
     let loaded_at = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let mut summary = LoadSummary::default();
-    let mut current_url = String::new();
-    let mut copies: Vec<StoredCopy> = Vec::new();
+    let mut current: Option<(String, Vec<StoredCopy>)> = None;
     for line in input.lines() {
         let line = line.context("Could not read input")?;
-        let Some((url, json)) = line.split_once('\t') else {
-            bail!("A line has no tab: {line:?}");
-        };
-        let mut copy: StoredCopy =
-            serde_json::from_str(json).with_context(|| format!("Could not parse {line:?}"))?;
+        let (url, mut copy) = parse_line(&line)?;
+        summary.copies += 1;
         // The latest crawl's text wins, so a copy claiming to be from the future would win
         // over every real crawl.
         if copy.last_crawled.is_some_and(|crawled| crawled > loaded_at) {
             copy.last_crawled = None;
+            summary.future_crawls += 1;
         }
-        summary.copies += 1;
-        if url == current_url {
-            copies.push(copy);
-            continue;
+        match &mut current {
+            Some((current_url, copies)) if url == current_url.as_str() => copies.push(copy),
+            Some((current_url, _)) if url < current_url.as_str() => {
+                bail!("The input isn't sorted: {url:?} comes after {current_url:?}");
+            }
+            _ => {
+                if let Some((previous_url, copies)) = current.replace((url.to_owned(), vec![copy]))
+                {
+                    add_url(&writer, fields, &previous_url, copies, &mut summary)?;
+                }
+            }
         }
-        if url < current_url.as_str() {
-            bail!("The input isn't sorted: {url:?} comes after {current_url:?}");
-        }
-        add_url(
-            &writer,
-            fields,
-            &current_url,
-            std::mem::take(&mut copies),
-            &mut summary,
-        )?;
-        url.clone_into(&mut current_url);
-        copies.push(copy);
     }
-    add_url(&writer, fields, &current_url, copies, &mut summary)?;
+    if let Some((url, copies)) = current {
+        add_url(&writer, fields, &url, copies, &mut summary)?;
+    }
     verify(&summary)?;
     writer.commit()?;
     writer.wait_merging_threads()?;
     Ok(summary)
+}
+
+fn parse_line(line: &str) -> anyhow::Result<(&str, StoredCopy)> {
+    let Some((url, json)) = line.split_once('\t') else {
+        bail!("A line has no tab: {line:?}");
+    };
+    let copy = serde_json::from_str(json).with_context(|| format!("Could not parse {line:?}"))?;
+    Ok((url, copy))
 }
 
 fn add_url(

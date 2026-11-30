@@ -4,7 +4,8 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::thread;
+use std::num::NonZeroUsize;
+use std::thread::{self, ScopedJoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -22,31 +23,40 @@ const RANGE_TIMEOUT: Duration = Duration::from_mins(10);
 /// # Errors
 ///
 /// Fails if the size can't be found, a range fails every attempt, or writing fails.
-pub fn fetch(url: &str, mut output: impl Write, concurrency: usize) -> anyhow::Result<()> {
+pub fn fetch(url: &str, mut output: impl Write, concurrency: NonZeroUsize) -> anyhow::Result<()> {
     let client = Client::builder().timeout(RANGE_TIMEOUT).build()?;
     let size = object_size(&client, url)?;
-    let mut ranges = (0..size)
+    let ranges = (0..size)
         .step_by(usize::try_from(RANGE_SIZE)?)
         .map(|start| (start, (start + RANGE_SIZE).min(size)));
     thread::scope(|scope| {
         let mut in_flight = VecDeque::new();
-        loop {
-            while in_flight.len() < concurrency.max(1) {
-                let Some((start, end)) = ranges.next() else {
-                    break;
-                };
-                let client = &client;
-                in_flight.push_back(scope.spawn(move || fetch_range(client, url, start, end)));
+        for (start, end) in ranges {
+            if in_flight.len() == concurrency.get()
+                && let Some(oldest) = in_flight.pop_front()
+            {
+                write_range(&mut output, oldest)?;
             }
-            let Some(oldest) = in_flight.pop_front() else {
-                return output.flush().context("Could not flush output");
-            };
-            let bytes = oldest
-                .join()
-                .map_err(|_| anyhow::anyhow!("A download thread panicked"))??;
-            output.write_all(&bytes).context("Could not write output")?;
+            let client = &client;
+            in_flight.push_back(scope.spawn(move || fetch_range(client, url, start, end)));
         }
+        while let Some(oldest) = in_flight.pop_front() {
+            write_range(&mut output, oldest)?;
+        }
+        output.flush().context("Could not flush output")
     })
+}
+
+fn write_range(
+    output: &mut impl Write,
+    download: ScopedJoinHandle<'_, anyhow::Result<impl AsRef<[u8]>>>,
+) -> anyhow::Result<()> {
+    let bytes = download
+        .join()
+        .map_err(|_| anyhow::anyhow!("A download thread panicked"))??;
+    output
+        .write_all(bytes.as_ref())
+        .context("Could not write output")
 }
 
 fn object_size(client: &Client, url: &str) -> anyhow::Result<u64> {
@@ -54,11 +64,17 @@ fn object_size(client: &Client, url: &str) -> anyhow::Result<u64> {
     let Some(length) = response.headers().get(CONTENT_LENGTH) else {
         bail!("{url} gave no Content-Length");
     };
-    Ok(length.to_str()?.parse()?)
+    let length = length.to_str().context("Content-Length isn't text")?;
+    length.parse().context("Content-Length isn't a number")
 }
 
 /// Bytes `start` up to `end` of the object, retrying with exponential backoff.
-fn fetch_range(client: &Client, url: &str, start: u64, end: u64) -> anyhow::Result<Vec<u8>> {
+fn fetch_range(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<impl AsRef<[u8]> + Send> {
     let mut attempt = 1;
     loop {
         match try_fetch_range(client, url, start, end) {
@@ -73,7 +89,12 @@ fn fetch_range(client: &Client, url: &str, start: u64, end: u64) -> anyhow::Resu
     }
 }
 
-fn try_fetch_range(client: &Client, url: &str, start: u64, end: u64) -> anyhow::Result<Vec<u8>> {
+fn try_fetch_range(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<impl AsRef<[u8]> + Send> {
     let response = client
         .get(url)
         .header(RANGE, format!("bytes={start}-{}", end - 1))
@@ -86,5 +107,5 @@ fn try_fetch_range(client: &Client, url: &str, start: u64, end: u64) -> anyhow::
     if bytes.len() as u64 != end - start {
         bail!("Got {} bytes, expected {}", bytes.len(), end - start);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

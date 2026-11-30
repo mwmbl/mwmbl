@@ -2,14 +2,15 @@
 
 use std::path::Path;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
+use mwmbl_core::index::prepare_url_for_tokenizing;
 use tantivy::merge_policy::{LogMergePolicy, MergeCandidate, MergePolicy};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, JsonObjectOptions, STORED, STRING, Schema,
     TextFieldIndexing, TextOptions,
 };
 use tantivy::{Index, IndexWriter, SegmentMeta, TantivyDocument};
-use url::Url;
+use url::{Host, Url};
 
 use crate::copies::StoredCopy;
 use crate::tokenizer::{TOKENIZER_NAME, mwmbl_analyzer};
@@ -163,19 +164,20 @@ pub fn to_document(
     copy: &StoredCopy,
 ) -> anyhow::Result<TantivyDocument> {
     let parsed = Url::parse(url)?;
-    let Some(host) = parsed.host_str() else {
-        anyhow::bail!("The URL has no host");
-    };
     let mut document = TantivyDocument::new();
     document.add_text(fields.url, url);
-    for domain in host_and_parents(host) {
-        document.add_text(fields.domains, domain);
+    match parsed.host() {
+        Some(Host::Domain(host)) => {
+            for domain in host_and_parents(host) {
+                document.add_text(fields.domains, domain);
+            }
+        }
+        Some(Host::Ipv4(address)) => document.add_text(fields.domains, address.to_string()),
+        Some(Host::Ipv6(address)) => document.add_text(fields.domains, address.to_string()),
+        None => bail!("The URL has no host"),
     }
     document.add_text(fields.title, &copy.title);
-    document.add_text(
-        fields.url_tokens,
-        mwmbl_core::index::prepare_url_for_tokenizing(url),
-    );
+    document.add_text(fields.url_tokens, prepare_url_for_tokenizing(url));
     document.add_text(fields.extract, &copy.extract);
     if let Some(last_crawled) = copy.last_crawled {
         document.add_i64(fields.last_crawled, last_crawled);
@@ -190,11 +192,9 @@ pub fn to_document(
 }
 
 /// `host` and each domain it is under, short of a bare top-level domain: "a.example.com",
-/// "example.com". An IP address is only itself.
+/// "example.com". Unlike `mwmbl_core::blacklist::domain_and_parents` it leaves out the
+/// top-level domain, whose term would match most of the index.
 fn host_and_parents(host: &str) -> Vec<&str> {
-    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
-        return vec![host];
-    }
     let mut domains = vec![host];
     let mut rest = host;
     while let Some((_, parent)) = rest.split_once('.') {
@@ -239,6 +239,5 @@ mod tests {
             ["a.b.example.com", "b.example.com", "example.com"]
         );
         assert_eq!(host_and_parents("localhost"), ["localhost"]);
-        assert_eq!(host_and_parents("127.0.0.1"), ["127.0.0.1"]);
     }
 }

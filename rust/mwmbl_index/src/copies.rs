@@ -21,8 +21,8 @@ pub struct StoredCopy {
     pub source: Option<i64>,
 }
 
-impl From<Document> for StoredCopy {
-    fn from(document: Document) -> StoredCopy {
+impl From<&Document> for StoredCopy {
+    fn from(document: &Document) -> StoredCopy {
         StoredCopy {
             title: document.title().to_owned(),
             extract: document.extract().to_owned(),
@@ -51,8 +51,12 @@ pub fn merge_copies(mut copies: Vec<StoredCopy>) -> Option<StoredCopy> {
         }
     }
     let mut kept = copies.pop()?;
-    let num_dropped = user_ids.len().saturating_sub(MAX_USER_IDS);
-    user_ids.drain(..num_dropped);
-    kept.user_ids = user_ids;
+    kept.user_ids = user_ids
+        .iter()
+        .rev()
+        .take(MAX_USER_IDS)
+        .rev()
+        .copied()
+        .collect();
     Some(kept)
 }
