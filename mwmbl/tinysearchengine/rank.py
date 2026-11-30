@@ -19,6 +19,7 @@ import mwmbl_rank
 from mwmbl.format import get_query_regex
 from mwmbl.hn_top_domains_filtered import DOMAINS
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
+from mwmbl.indexer.classify_queue import enqueue_shown_for_classification
 from mwmbl.indexer.external_cache import get_cached_external_results, store_external_results
 from mwmbl.indexer.purge_queue import enqueue_for_purge
 from mwmbl.tinysearchengine.completer import Completer
@@ -36,6 +37,8 @@ LENGTH_PENALTY = 0.04
 MATCH_EXPONENT = 2
 DOMAIN_SCORE_SMOOTHING = 0.1
 HTTPS_STRING = "https://"
+# The results of a search queued for the page classifier: about a page of them.
+NUM_RESULTS_CLASSIFIED = 20
 
 
 def score_result(terms: list[str], result: Document, is_complete: bool):
@@ -300,7 +303,8 @@ class Ranker:
         # Autocomplete fires on every keystroke, so it must never trigger external_search
         # (e.g. a live Wikipedia lookup) - that would multiply outbound requests by the
         # length of every query typed and can get us rate-limited (see fix-wiki-overuse).
-        ordered_results, terms, completions = self.get_results(q, [], use_external_search=False)
+        # Nor queue its results for the page classifier: they are never shown.
+        ordered_results, terms, completions = self.get_results(q, [], use_external_search=False, classify_shown=False)
         if len(ordered_results) == 0:
             # There are no results so suggest Google searches instead
             completion_queries = [" ".join(terms[:-1] + [t]) for t in completions]
@@ -318,11 +322,13 @@ class Ranker:
             completed = [" ".join(terms[:-1] + [t]) for t in adjusted_completions]
             return [q, urls + completed]
 
-    def get_results(self, q: str, additional_results: list[Document], use_external_search: bool = True):
+    def get_results(
+        self, q: str, additional_results: list[Document], use_external_search: bool = True, classify_shown: bool = True
+    ):
         logger.info(f"Get results with {len(additional_results)} additional results")
         retrieval = self.retrieve(q)
         external_search_items = self.external_search(q) if use_external_search else []
-        results = self._rank(retrieval, additional_results, external_search_items)
+        results = self._rank(retrieval, additional_results, external_search_items, classify_shown)
         return results, retrieval.terms, retrieval.completions
 
     def retrieve(self, q: str) -> Retrieval:
@@ -372,7 +378,11 @@ class Ranker:
         return Retrieval(q, terms, completions, is_complete, curated_items, pages)
 
     def _rank(
-        self, retrieval: Retrieval, additional_results: list[Document], external_search_items: list[Document]
+        self,
+        retrieval: Retrieval,
+        additional_results: list[Document],
+        external_search_items: list[Document],
+        classify_shown: bool = True,
     ) -> list[Document]:
         candidates = retrieval.pages + additional_results + external_search_items
         candidates, curated_items = self._remove_blacklisted(
@@ -381,7 +391,22 @@ class Ranker:
 
         ordered_results = self.order_results(retrieval.terms, candidates, retrieval.is_complete)
         deduplicated_results = deduplicate(curated_items + ordered_results, set())
+        if classify_shown:
+            self._queue_shown_for_classification(deduplicated_results, retrieval.pages + retrieval.curated_items)
         return [fix_document_state(result) for result in deduplicated_results]
+
+    @staticmethod
+    def _queue_shown_for_classification(results: list[Document], index_items: list[Document]) -> None:
+        """Queue the top results that came from the index for the page classifier, as the index stores them."""
+        if not settings.HAS_DATABASE:
+            return
+        index_items_by_url = {item.url: item for item in index_items}
+        shown = [
+            index_items_by_url[result.url]
+            for result in results[:NUM_RESULTS_CLASSIFIED]
+            if result.url in index_items_by_url
+        ]
+        enqueue_shown_for_classification(shown)
 
     @staticmethod
     def _remove_blacklisted(
