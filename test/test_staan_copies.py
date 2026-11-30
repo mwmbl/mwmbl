@@ -179,3 +179,21 @@ def test_a_failed_upload_keeps_the_copies_for_the_next(index_path, redis_cache, 
 
     ((_, uploaded),) = uploads
     assert len(uploaded["documents"]) == staan_copies.MIN_WRITES + 1
+
+
+def test_a_search_repeated_while_its_copies_wait_does_not_count_as_a_write(index_path, redis_cache, uploads):
+    search(index_path, "zebra")
+    staan_copies.upload_staan_copies(NOW)
+    search(index_path, "zebra")
+
+    assert redis_cache.scard(staan_copies.BUFFER_KEY) == 0
+    assert redis_cache.get(staan_copies.WRITES_KEY) is None
+
+
+def test_copies_waiting_for_an_upload_count_towards_the_cap(index_path, redis_cache, uploads, monkeypatch):
+    search(index_path, "zebra")
+    staan_copies.upload_staan_copies(NOW)
+    monkeypatch.setattr(staan_copies, "MAX_BUFFER_SIZE", 1)
+    search(index_path, "okapi")
+
+    assert redis_cache.scard(staan_copies.BUFFER_KEY) == 0

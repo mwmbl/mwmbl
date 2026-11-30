@@ -44,15 +44,18 @@ MIN_WRITES = 10
 STAAN_RESULTS = "staan-results"
 COMBINED_SEARCH_FOLDER = "combined-search"
 
-# A write that adds nothing new to the buffer, a repeat of an earlier search's copies, does not count towards
-# MIN_WRITES: an hour of one query searched again and again would otherwise upload only that query's copies.
+# A write that adds nothing new, a repeat of copies already waiting in either set, does not count towards MIN_WRITES:
+# one query searched again and again would otherwise upload only that query's copies. The cap counts both sets, since
+# copies an upload waits for, or failed to upload, stay in the second.
 _BUFFER_SCRIPT = """
-if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+if redis.call('SCARD', KEYS[1]) + redis.call('SCARD', KEYS[3]) >= tonumber(ARGV[1]) then
     return -1
 end
 local added = 0
 for i = 2, #ARGV do
-    added = added + redis.call('SADD', KEYS[1], ARGV[i])
+    if redis.call('SISMEMBER', KEYS[3], ARGV[i]) == 0 then
+        added = added + redis.call('SADD', KEYS[1], ARGV[i])
+    end
 end
 if added > 0 then
     redis.call('INCR', KEYS[2])
@@ -80,7 +83,7 @@ def buffer_staan_copies(documents: Iterable[Document]) -> None:
         return
     try:
         added = get_redis_connection("default").eval(
-            _BUFFER_SCRIPT, 2, BUFFER_KEY, WRITES_KEY, MAX_BUFFER_SIZE, *entries
+            _BUFFER_SCRIPT, 3, BUFFER_KEY, WRITES_KEY, UPLOADING_KEY, MAX_BUFFER_SIZE, *entries
         )
     except Exception:
         logger.warning("Could not buffer %d Staan copies for the crawl bucket", len(entries), exc_info=True)
