@@ -492,6 +492,9 @@ IMAGE_SEARCH_ENABLED = os.environ.get("IMAGE_SEARCH_ENABLED", "true").lower() ==
 IMAGE_SEARCH_CANDIDATES = 20
 # How many of the images returned the page shows before its "More" button.
 IMAGES_DISPLAY_COUNT = 4
+# How many web results come before the image strip when the query's image need is below the gate (#673): low enough
+# to find, below the results a navigational or transactional query came for.
+IMAGES_LOW_NEED_POSITION = 3
 # For each request to the judge: they take 0.27s at p50 and 0.37s at p95.
 IMAGE_JUDGE_TIMEOUT_SECONDS = 1.5
 # How long the images may still take once web ranking has finished, before they are given up as unavailable.

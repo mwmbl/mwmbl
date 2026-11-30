@@ -122,15 +122,21 @@ class CombinedSearchResponse(SearchResponse):
     )
     image_outcome: ImageOutcome | None = Field(
         default=None,
-        description="What `images=true` did: `shown` images, or none because images are never shown for the "
-        "query (`query_refused`), the query doesn't call for images (`not_needed`), no image was both relevant "
-        "and safe (`none_relevant`), or image search is switched off, failed or ran out of time "
-        "(`unavailable`). Null without `images=true`.",
+        description="What `images=true` did: `shown` images; `not_needed`, the query doesn't call for images, so "
+        "any it found are shown further down the page (`images_position`); or none because images are never shown "
+        "for the query (`query_refused`), no image was both relevant and safe (`none_relevant`), or image search is "
+        "switched off, failed or ran out of time (`unavailable`). Null without `images=true`.",
         examples=["shown"],
     )
     images_display_count: int = Field(
         description='How many of `images` to show at first. Show the rest behind a "More" button.',
         examples=[settings.IMAGES_DISPLAY_COUNT],
+    )
+    images_position: int = Field(
+        default=0,
+        description="How many of `results` to show before the `images` strip: 0 puts it above them. It is "
+        "more when `image_outcome` is `not_needed`, and never more than the number of results.",
+        examples=[0],
     )
 
 
@@ -246,7 +252,8 @@ DESCRIPTION = (
     "image is an LLM reading its text: nobody looks at the pixels, and violent or otherwise disturbing images are "
     "not screened.\n\n"
     "With `images=true`, the search also looks for more images, which come first in the strip, when the query calls "
-    "for them; `image_outcome` says why there are none. To find "
+    "for them; `image_outcome` says why there are none. When the query doesn't call for images, those found are "
+    "returned with an `images_position` that puts the strip further down. To find "
     "them, Mwmbl's server sends the query to Wikimedia Commons, and the query, the top web results and "
     "the images' text to a third-party LLM service, on every `images=true` request except "
     "`query_refused` ones, including those whose outcome is `not_needed`. The LLM judges each image's "
@@ -292,6 +299,13 @@ def to_image_result(ranked: RankedImage) -> ImageResult:
         # Without an https licence page, the file page, which names the licence, stands in.
         license_url=image.license_url or image.page_url,
     )
+
+
+def strip_position(selection: ImageSelection | None, web_result_count: int) -> int:
+    """How many web results come before the image strip: none, unless the query doesn't call for images."""
+    if selection is None or selection.outcome != ImageOutcome.NOT_NEEDED:
+        return 0
+    return min(settings.IMAGES_LOW_NEED_POSITION, web_result_count)
 
 
 async def find_images(
@@ -494,6 +508,7 @@ def init_router(ranker, tiny_index: TinyIndex) -> None:
             image_outcome=image_selection.outcome if image_selection else None,
             images_display_count=settings.IMAGES_DISPLAY_COUNT,
             images=images,
+            images_position=strip_position(image_selection, len(web_results)),
             widgets=widgets,
         )
 
