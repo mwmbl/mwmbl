@@ -117,7 +117,8 @@ def test_the_upload_is_one_shuffled_object_of_every_copy_that_empties_the_buffer
     uploaded_copies = [Document(**document) for document in uploaded["documents"]]
     assert {staan_copies._entry(document).encode() for document in uploaded_copies} == copies
     assert len(uploaded_copies) == len(copies) == staan_copies.MIN_WRITES
-    assert not redis_cache.keys("staan-copies:*")
+    assert redis_cache.hlen(staan_copies.BUFFER_KEY) == 0
+    assert redis_cache.get(staan_copies.WRITES_KEY) == b"0"
 
 
 def test_the_upload_is_shuffled(index_path, redis_cache, uploads, monkeypatch):
@@ -194,25 +195,21 @@ def test_a_search_repeated_while_its_copies_wait_does_not_count_as_a_write(index
     staan_copies.upload_staan_copies(NOW)
     search("zebra")
 
-    assert redis_cache.hlen(staan_copies.BUFFER_KEY) == 0
-    assert redis_cache.get(staan_copies.WRITES_KEY) is None
+    assert redis_cache.hlen(staan_copies.BUFFER_KEY) == 1
+    assert redis_cache.get(staan_copies.WRITES_KEY) == b"1"
 
 
-def test_copies_waiting_for_an_upload_count_towards_the_cap(index_path, redis_cache, uploads, monkeypatch):
-    search("zebra")
-    staan_copies.upload_staan_copies(NOW)
-    monkeypatch.setattr(staan_copies, "MAX_BUFFER_SIZE", 1)
-    search("okapi")
-
-    assert redis_cache.hlen(staan_copies.BUFFER_KEY) == 0
-
-
-@pytest.mark.parametrize("evicted", [staan_copies.BUFFER_KEY, staan_copies.UPLOADING_KEY])
-def test_a_count_whose_copies_were_evicted_is_dropped(index_path, redis_cache, uploads, evicted):
+def test_a_count_whose_copies_were_evicted_is_dropped(index_path, redis_cache, uploads):
     search("zebra", count=staan_copies.MIN_WRITES - 1)
-    if evicted == staan_copies.UPLOADING_KEY:
-        staan_copies.upload_staan_copies(NOW)
-    redis_cache.delete(evicted)
+    redis_cache.delete(staan_copies.BUFFER_KEY)
     search("okapi")
 
     assert staan_copies.upload_staan_copies(NOW) is None
+
+
+def test_an_evicted_buffer_is_not_uploaded(index_path, redis_cache, uploads):
+    search("zebra", count=staan_copies.MIN_WRITES)
+    redis_cache.delete(staan_copies.BUFFER_KEY)
+
+    assert staan_copies.upload_staan_copies(NOW) is None
+    assert uploads == []
