@@ -3,13 +3,13 @@ use std::io::Cursor;
 use anyhow::Context;
 
 use mwmbl_core::constants::METADATA_CONSTANT;
-use mwmbl_core::index::pack_page;
+use mwmbl_core::index::{pack_page, prepare_url_for_tokenizing};
 use mwmbl_core::tokenizer::tokenize;
 use mwmbl_index::copies::{StoredCopy, merge_copies};
 use mwmbl_index::dump::{CatSummary, Checksum, cat_index, verify_dump};
 use mwmbl_index::load::{LoadOptions, load};
 use mwmbl_index::schema::{IndexFields, open_index};
-use mwmbl_index::tokenizer::mwmbl_analyzer;
+use mwmbl_index::tokenizer::{mwmbl_analyzer, mwmbl_url_analyzer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tantivy::collector::{Count, TopDocs};
@@ -200,6 +200,20 @@ fn tokenizer_matches_the_core_tokenizer() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn url_tokenizer_matches_the_core_url_preparation() -> anyhow::Result<()> {
+    let url = "https://en.wikipedia.org/wiki/Rust_(programming_language)?action=edit";
+    let mut analyzer = mwmbl_url_analyzer();
+    let mut tokens = Vec::new();
+    let mut stream = analyzer.token_stream(url);
+    while let Some(token) = stream.next() {
+        tokens.push(token.text.clone());
+    }
+
+    assert_eq!(tokens, tokenize(&prepare_url_for_tokenizing(url)));
+    Ok(())
+}
+
 fn line(url: &str, copy: &StoredCopy) -> anyhow::Result<String> {
     Ok(format!("{url}\t{}\n", serde_json::to_string(copy)?))
 }
@@ -214,6 +228,8 @@ fn options() -> LoadOptions {
 #[test]
 fn load_adds_one_document_per_url() -> anyhow::Result<()> {
     let input = [
+        line("http://127.0.0.1/rust", &copy("Rust", &[], None))?,
+        line("http://localhost/rust", &copy("Rust", &[], None))?,
         line("https://a.org/rust", &copy("Rust old", &[1], Some(1)))?,
         line("https://a.org/rust", &copy("Rust new", &[2], Some(2)))?,
         line(
@@ -236,7 +252,7 @@ fn load_adds_one_document_per_url() -> anyhow::Result<()> {
     assert!(verified);
     assert_eq!(
         (summary.copies, summary.urls, summary.skipped_urls),
-        (6, 3, 1)
+        (8, 3, 3)
     );
     let index = open_index(directory.path())?;
     let fields = IndexFields::from_schema(&index.schema())?;
@@ -263,6 +279,11 @@ fn load_adds_one_document_per_url() -> anyhow::Result<()> {
         IndexRecordOption::Basic,
     );
     assert_eq!(searcher.search(&domain, &Count)?, 1);
+    let url_word = TermQuery::new(
+        Term::from_field_text(fields.url_tokens, "rust2"),
+        IndexRecordOption::Basic,
+    );
+    assert_eq!(searcher.search(&url_word, &Count)?, 1);
     Ok(())
 }
 

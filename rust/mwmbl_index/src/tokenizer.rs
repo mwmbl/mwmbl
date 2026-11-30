@@ -1,11 +1,15 @@
 //! A tantivy tokenizer that splits text exactly as `mwmbl_core::tokenizer::tokenize` does, so
 //! the index, the crawler and the queries all agree on what a token is.
 
+use mwmbl_core::index::prepare_url_for_tokenizing;
 use mwmbl_core::tokenizer::tokenize;
 use tantivy::tokenizer::{RemoveLongFilter, TextAnalyzer, Token, TokenStream, Tokenizer};
 
 /// The name the tokenizer is registered under, which the schema's text fields refer to.
 pub const TOKENIZER_NAME: &str = "mwmbl";
+
+/// The name the URL tokenizer is registered under.
+pub const URL_TOKENIZER_NAME: &str = "mwmbl_url";
 
 /// Longer tokens are nearly all hashes, ids and base64, which nobody searches for and which
 /// bloat the term dictionary. Long enough for most of a URL slug.
@@ -26,10 +30,30 @@ impl Tokenizer for MwmblTokenizer {
     type TokenStream<'a> = MwmblTokenStream;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> MwmblTokenStream {
+        MwmblTokenStream::new(tokenize(text))
+    }
+}
+
+impl MwmblTokenStream {
+    fn new(tokens: Vec<String>) -> MwmblTokenStream {
         MwmblTokenStream {
-            tokens: tokenize(text).into_iter(),
+            tokens: tokens.into_iter(),
             token: Token::default(),
         }
+    }
+}
+
+/// Splits a URL as the crawler's index does: `prepare_url_for_tokenizing`, then `tokenize`.
+/// Done by the tokenizer rather than when building a document, so that the bulk load and
+/// live upserts can't prepare URLs differently.
+#[derive(Clone, Default)]
+pub struct MwmblUrlTokenizer;
+
+impl Tokenizer for MwmblUrlTokenizer {
+    type TokenStream<'a> = MwmblTokenStream;
+
+    fn token_stream<'a>(&'a mut self, url: &'a str) -> MwmblTokenStream {
+        MwmblTokenStream::new(tokenize(&prepare_url_for_tokenizing(url)))
     }
 }
 
@@ -57,6 +81,14 @@ impl TokenStream for MwmblTokenStream {
 #[must_use]
 pub fn mwmbl_analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(MwmblTokenizer)
+        .filter(RemoveLongFilter::limit(MAX_TOKEN_BYTES))
+        .build()
+}
+
+/// The analyzer to register as [`URL_TOKENIZER_NAME`], and to tokenize URLs with.
+#[must_use]
+pub fn mwmbl_url_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(MwmblUrlTokenizer)
         .filter(RemoveLongFilter::limit(MAX_TOKEN_BYTES))
         .build()
 }
