@@ -6,13 +6,16 @@ from unittest.mock import patch
 import fakeredis
 import pytest
 from test_index_batches import PATCH_TARGET, snapshot_blacklist
+from test_rank_blacklist import FakeCompleter, FakeIndex
 
+from mwmbl.indexer import classify_queue
 from mwmbl.indexer.classify_queue import drain_classification_queue, enqueue_for_classification
 from mwmbl.indexer.index_batches import index_documents, index_pages, preprocess_documents
 from mwmbl.models import BlockedUrl
 from mwmbl.page_classification import classify_and_block, fetch_page
 from mwmbl.page_rules import DRUG_MANUFACTURING
 from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
+from mwmbl.tinysearchengine.rank import HeuristicRanker
 
 NUM_PAGES = 32
 HARMFUL = Document("How to cook meth at home", "https://example.test/meth", "Step one", 1.0)
@@ -25,6 +28,15 @@ def redis_client():
     client = fakeredis.FakeRedis(decode_responses=True)
     with patch("mwmbl.indexer.classify_queue.get_redis", return_value=client):
         yield client
+
+
+@pytest.fixture
+def searching(redis_client, settings):
+    settings.HAS_DATABASE = True
+    classify_queue._recently_queued.clear()
+    with patch("mwmbl.tinysearchengine.rank.get_snapshot_blacklist", return_value=snapshot_blacklist(set())):
+        yield HeuristicRanker(FakeIndex([HARMFUL, CLEAN]), FakeCompleter())
+    classify_queue._recently_queued.clear()
 
 
 @pytest.fixture
@@ -146,3 +158,18 @@ def test_an_error_page_does_not_confirm_a_flag():
 
     with patch("mwmbl.page_classification.crawl_url", return_value=not_found):
         assert fetch_page(HARMFUL.url, fakeredis.FakeRedis()) is None
+
+
+def test_search_queues_the_index_results_it_shows(searching):
+    searching.search("cook", [])
+
+    assert {document.url for document in drain_classification_queue(10)} == {HARMFUL.url, CLEAN.url}
+
+
+def test_a_result_shown_again_is_not_queued_again_the_same_day(searching):
+    searching.search("cook", [])
+    drain_classification_queue(10)
+
+    searching.search("cook", [])
+
+    assert drain_classification_queue(10) == []

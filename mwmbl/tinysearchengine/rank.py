@@ -19,6 +19,7 @@ import mwmbl_rank
 from mwmbl.format import get_query_regex
 from mwmbl.hn_top_domains_filtered import DOMAINS
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
+from mwmbl.indexer.classify_queue import enqueue_shown_for_classification
 from mwmbl.indexer.external_cache import get_cached_external_results, store_external_results
 from mwmbl.indexer.purge_queue import enqueue_for_purge
 from mwmbl.tinysearchengine.completer import Completer
@@ -36,6 +37,8 @@ LENGTH_PENALTY = 0.04
 MATCH_EXPONENT = 2
 DOMAIN_SCORE_SMOOTHING = 0.1
 HTTPS_STRING = "https://"
+# The results of a search queued for the page classifier: about a page of them.
+NUM_RESULTS_CLASSIFIED = 20
 
 
 def score_result(terms: list[str], result: Document, is_complete: bool):
@@ -381,7 +384,21 @@ class Ranker:
 
         ordered_results = self.order_results(retrieval.terms, candidates, retrieval.is_complete)
         deduplicated_results = deduplicate(curated_items + ordered_results, set())
+        self._queue_shown_for_classification(deduplicated_results, retrieval.pages + retrieval.curated_items)
         return [fix_document_state(result) for result in deduplicated_results]
+
+    @staticmethod
+    def _queue_shown_for_classification(results: list[Document], index_items: list[Document]) -> None:
+        """Queue the top results that came from the index for the page classifier, as the index stores them."""
+        if not settings.HAS_DATABASE:
+            return
+        index_items_by_url = {item.url: item for item in index_items}
+        shown = [
+            index_items_by_url[result.url]
+            for result in results[:NUM_RESULTS_CLASSIFIED]
+            if result.url in index_items_by_url
+        ]
+        enqueue_shown_for_classification(shown)
 
     @staticmethod
     def _remove_blacklisted(
