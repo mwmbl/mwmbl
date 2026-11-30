@@ -34,6 +34,10 @@
         <th scope="row"><a href="{% url 'worst_agreements' %}">Worst agreements</a></th>
         <td>A crawler's copies that least match other crawlers' copies of the same URLs, side by side.</td>
       </tr>
+      <tr>
+        <th scope="row"><a href="{% url 'crawler_queue_overflow' %}">Crawler queue overflow</a></th>
+        <td>Crawlers dropping crawled pages because they could not submit them fast enough, per day.</td>
+      </tr>
     </table>
   </div>
 {% endblock %}
