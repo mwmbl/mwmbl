@@ -51,9 +51,9 @@ snapshot's 64-bit hashes of their keys (`mwmbl.blocked_urls.url_block_key`), so 
 matches a URL the same way the server does. Hashes, because the list is public and a list
 of the URLs would be a directory of the pages blocked for child abuse or bomb-making.
 
-## PR 4: Make the crawler skip blocked URLs
+## PR 4: Make the crawler skip blocked URLs (Done)
 **Estimated added lines:** ~300
-**Files:** rust/mwmbl_core/src/blacklist.rs, rust/crawler/src/curated_domains.rs, rust/crawler/src/crawler.rs, rust/crawler/Cargo.toml
+**Files:** rust/mwmbl_core/src/blacklist.rs, rust/mwmbl_core/src/blacklist_providers.rs, rust/mwmbl_core/src/indexer.rs, rust/crawler/src/blocked_urls.rs, rust/crawler/src/curated_domains.rs, rust/crawler/src/retrieve.rs, rust/crawler/Cargo.toml
 
 The crawler downloads the list with the curated domains, refreshes it on the same schedule,
 and neither fetches nor indexes a blocked URL. Raises the crawler version.

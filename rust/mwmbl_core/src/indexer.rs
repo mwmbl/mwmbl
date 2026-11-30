@@ -506,6 +506,7 @@ impl TinyIndex {
             if let Ok(url) = Url::from_str(&doc.url)
                 && let Some(domain) = url.domain()
                 && !blacklist.is_domain_blacklisted(domain).await
+                && !blacklist.is_url_blocked(&doc.url).await
             {
                 doc.title = clean_unicode(&doc.title);
                 doc.extract = clean_unicode(&doc.extract);

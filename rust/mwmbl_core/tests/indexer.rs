@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use mwmbl_core::blacklist_providers::BlacklistProvider;
 use mwmbl_core::indexer::{
     Document, DocumentSource, DocumentState, IndexMode, TinyIndex, create_index,
 };
@@ -125,5 +126,40 @@ async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
     assert_eq!(
         (other.last_crawled(), other.user_ids()),
         (Some(5), Some(&vec![4]))
+    );
+}
+
+/// Blocks exactly these URLs, as the server's blocked-URL list does, and no domain.
+#[derive(Clone)]
+struct BlockedUrlsOnly(HashSet<String>);
+
+impl BlacklistProvider for BlockedUrlsOnly {
+    async fn is_domain_blacklisted(&self, _domain: &str) -> bool {
+        false
+    }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.0.contains(url)
+    }
+    async fn refresh(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_url_is_not_indexed() {
+    let scratch = ScratchIndex::new(8);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE).unwrap();
+    let blocked = document("Rust", "https://blocked.example/rust", 10, 1);
+    let allowed = document("Rust", "https://allowed.example/rust", 10, 1);
+    let blacklist = BlockedUrlsOnly(HashSet::from([blocked.url().to_owned()]));
+
+    let indexed = index
+        .index_documents(vec![blocked, allowed], &blacklist)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        indexed.new_urls(),
+        &HashSet::from(["https://allowed.example/rust".to_owned()])
     );
 }
