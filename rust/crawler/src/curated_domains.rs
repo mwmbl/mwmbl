@@ -14,7 +14,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
-use crate::crawler::Crawler;
+use crate::{blocked_urls::BlockedUrls, crawler::Crawler};
 
 #[derive(Deserialize, Debug)]
 pub struct SingleDomainResponse {
@@ -91,13 +91,15 @@ impl CuratedDomains {
 pub struct CuratedBlacklistProvider<T: BlacklistProvider> {
     parent: T,
     curated_domains: CuratedDomains,
+    blocked_urls: BlockedUrls,
 }
 
 impl<T: BlacklistProvider> CuratedBlacklistProvider<T> {
-    pub fn new(parent: T, curated_domains: CuratedDomains) -> Self {
+    pub fn new(parent: T, curated_domains: CuratedDomains, blocked_urls: BlockedUrls) -> Self {
         Self {
             parent,
             curated_domains,
+            blocked_urls,
         }
     }
 }
@@ -107,8 +109,12 @@ impl<T: BlacklistProvider> BlacklistProvider for CuratedBlacklistProvider<T> {
         self.parent.is_domain_blacklisted(domain).await
             && !self.curated_domains.is_domain_curated(domain).await
     }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.blocked_urls.is_url_blocked(url).await || self.parent.is_url_blocked(url).await
+    }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.curated_domains.refresh().await?;
+        self.blocked_urls.refresh().await?;
         self.parent.refresh().await
     }
 }
@@ -126,6 +132,7 @@ pub type DefaultBlackList = SharedSelfRefreshingBlacklistProvider<
 
 pub async fn get_default_blacklist_provider(
     curated_domains: CuratedDomains,
+    blocked_urls: BlockedUrls,
 ) -> anyhow::Result<DefaultBlackList> {
     let first = BuiltInRulesBlacklistProvider::new();
     let second =
@@ -134,7 +141,7 @@ pub async fn get_default_blacklist_provider(
     let first_second = CombinedBlacklistProvider::new(first, second);
     let combined = CombinedBlacklistProvider::new(first_second, third);
     let normalized = NormalizedBlacklistProvider::new(combined);
-    let curated = CuratedBlacklistProvider::new(normalized, curated_domains);
+    let curated = CuratedBlacklistProvider::new(normalized, curated_domains, blocked_urls);
     let refreshing = SharedSelfRefreshingBlacklistProvider::new(curated);
     refreshing.await
 }

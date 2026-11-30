@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     CrawlerParams,
     batch::{PostResultsResponse, SendResult, SendResults},
+    blocked_urls::BlockedUrls,
     bloomdb::BloomDatabase,
     constants::{
         API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
@@ -92,7 +93,9 @@ impl Crawler {
     pub async fn new(params: CrawlerParams) -> anyhow::Result<Crawler> {
         let username = Arc::new(RwLock::new(None));
         let curated_domains = CuratedDomains::new(&params.remote_server);
-        let blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
+        let blocked_urls = BlockedUrls::new(&params.remote_server);
+        let blacklist =
+            get_default_blacklist_provider(curated_domains.clone(), blocked_urls).await?;
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
         let domainlinkdb = BloomDatabase::new(&params.home).await?;
         let index_path = index_path(&params.home);

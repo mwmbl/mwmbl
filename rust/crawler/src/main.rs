@@ -14,6 +14,7 @@
     )
 )]
 mod batch;
+mod blocked_urls;
 mod bloomdb;
 mod constants;
 mod crawler;

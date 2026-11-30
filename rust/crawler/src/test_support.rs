@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
+use mwmbl_core::blacklist_providers::{BlacklistProvider, StaticBlacklistProvider};
 use reqwest::{Client, Url, redirect::Policy};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -121,6 +121,22 @@ pub fn client() -> Client {
 
 pub fn no_blacklist() -> StaticBlacklistProvider {
     StaticBlacklistProvider::new(HashSet::new())
+}
+
+/// Blocks exactly these URLs, as the server's blocked-URL list does, and no domain.
+#[derive(Clone)]
+pub struct BlockedUrlsOnly(pub HashSet<String>);
+
+impl BlacklistProvider for BlockedUrlsOnly {
+    async fn is_domain_blacklisted(&self, _domain: &str) -> bool {
+        false
+    }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.0.contains(url)
+    }
+    async fn refresh(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// A new, empty directory under the system temp directory, standing in for `$HOME`.

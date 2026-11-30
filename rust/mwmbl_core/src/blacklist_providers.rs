@@ -19,6 +19,8 @@ extern crate reqwest;
 
 pub trait BlacklistProvider: Clone + Send + Sync {
     fn is_domain_blacklisted(&self, domain: &str) -> impl Future<Output = bool>;
+    /// Whether this one page is blocked, whatever its domain: see `blacklist::url_block_hash`.
+    fn is_url_blocked(&self, url: &str) -> impl Future<Output = bool>;
     fn refresh(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send + Sync;
 }
 
@@ -59,6 +61,9 @@ impl BlacklistProvider for BuiltInRulesBlacklistProvider {
         future::ready(false)
     }
 
+    fn is_url_blocked(&self, _url: &str) -> impl Future<Output = bool> {
+        future::ready(false)
+    }
     fn refresh(&mut self) -> impl Future<Output = anyhow::Result<()>> {
         future::ready(Ok(()))
     }
@@ -79,6 +84,9 @@ impl StaticBlacklistProvider {
 impl BlacklistProvider for StaticBlacklistProvider {
     fn is_domain_blacklisted(&self, domain: &str) -> impl Future<Output = bool> {
         future::ready(self.domains.contains(domain))
+    }
+    fn is_url_blocked(&self, _url: &str) -> impl Future<Output = bool> {
+        future::ready(false)
     }
     fn refresh(&mut self) -> impl Future<Output = anyhow::Result<()>> {
         future::ready(Ok(()))
@@ -102,6 +110,9 @@ impl<T: BlacklistProvider, T2: BlacklistProvider> BlacklistProvider
 {
     async fn is_domain_blacklisted(&self, domain: &str) -> bool {
         self.a.is_domain_blacklisted(domain).await || self.b.is_domain_blacklisted(domain).await
+    }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.a.is_url_blocked(url).await || self.b.is_url_blocked(url).await
     }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.a.refresh().await?;
@@ -167,6 +178,9 @@ fn parse_list(text: &str) -> HashSet<String> {
 }
 
 impl BlacklistProvider for RemoteBlacklistProvider {
+    fn is_url_blocked(&self, _url: &str) -> impl Future<Output = bool> {
+        future::ready(false)
+    }
     fn is_domain_blacklisted(&self, domain: &str) -> impl Future<Output = bool> {
         if let Some(domains) = &self.domains {
             return future::ready(domains.contains(domain));
@@ -230,6 +244,9 @@ impl<T: BlacklistProvider> BlacklistProvider for SharedSelfRefreshingBlacklistPr
             .is_domain_blacklisted(domain)
             .await
     }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.blacklist.read().await.is_url_blocked(url).await
+    }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.blacklist.write().await.refresh().await
     }
@@ -254,6 +271,9 @@ impl<T: BlacklistProvider> BlacklistProvider for NormalizedBlacklistProvider<T> 
             }
         }
         false
+    }
+    async fn is_url_blocked(&self, url: &str) -> bool {
+        self.blacklist.is_url_blocked(url).await
     }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.blacklist.refresh().await

@@ -18,7 +18,7 @@ use crate::{
     robots::{RobotCache, robot_allowed},
     url_queue::ClaimedUrl,
 };
-use anyhow::{Error, bail};
+use anyhow::{Error, anyhow, bail};
 use futures_util::StreamExt;
 use mwmbl_core::blacklist_providers::BlacklistProvider;
 use readabilityrs::Readability;
@@ -167,6 +167,9 @@ pub async fn fetch(
         if blacklist.is_domain_blacklisted(domain).await {
             bail!("refusing redirect to {next}, which is blacklisted");
         }
+        if blacklist.is_url_blocked(next.as_str()).await {
+            bail!("refusing redirect to {next}, which is blocked");
+        }
         url = next;
         redirects += 1;
     };
@@ -236,6 +239,7 @@ async fn fetch_servo(
     // Servo follows redirects itself, so a blacklisted destination is only caught afterwards.
     if let Some(domain) = resolved_url.domain()
         && !blacklist.is_domain_blacklisted(domain).await
+        && !blacklist.is_url_blocked(resolved_url.as_str()).await
         && robot_allowed(&resolved_url, domain, client, blacklist, robots_cache).await?
     {
         // Assume 200 code for servo as the value is not exposed: https://github.com/konippi/servo-fetch/issues/586
@@ -256,6 +260,16 @@ pub async fn crawl(
     let Some(domain) = url.domain() else {
         return (claimed_url, CrawlResult::NoDomainError { timestamp, url });
     };
+    if blacklist.is_url_blocked(url.as_str()).await {
+        return (
+            claimed_url,
+            CrawlResult::AbortError {
+                timestamp,
+                url,
+                _err: anyhow!("refusing to fetch a blocked URL"),
+            },
+        );
+    }
 
     match robot_allowed(&url, domain, &client, blacklist, &mut robots_cache).await {
         Ok(true) => {}
@@ -492,7 +506,7 @@ mod tests {
     use crate::{
         constants::{MAX_REDIRECTS, NUM_EXTRACT_CHARS, NUM_URLS_TAKENS},
         robots::RobotCache,
-        test_support::{TestServer, client, html, no_blacklist, redirect, text},
+        test_support::{BlockedUrlsOnly, TestServer, client, html, no_blacklist, redirect, text},
         url_queue::ClaimedUrl,
     };
 
@@ -742,6 +756,48 @@ mod tests {
         assert!(fetch(&client(), &blacklist, &origin_url).await.is_err());
         assert_eq!(origin.requests(), vec!["/"]);
         assert!(target.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_url_is_never_fetched() {
+        let server = TestServer::start(vec![
+            ("/robots.txt", text(200, "")),
+            ("/article", html(200, ARTICLE)),
+        ])
+        .await;
+        let url = server.url("/article");
+        let blocked = BlockedUrlsOnly(HashSet::from([url.to_string()]));
+
+        let (_, result) = crawl(
+            ClaimedUrl::unqueued(url),
+            RobotCache::new(),
+            client(),
+            &blocked,
+        )
+        .await;
+
+        assert!(
+            matches!(result, CrawlResult::AbortError { .. }),
+            "{result:?}"
+        );
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_blocked_url_is_not_followed() {
+        let server = TestServer::start(vec![
+            ("/old", redirect("/new")),
+            ("/new", html(200, ARTICLE)),
+        ])
+        .await;
+        let blocked = BlockedUrlsOnly(HashSet::from([server.url("/new").to_string()]));
+
+        assert!(
+            fetch(&client(), &blocked, &server.url("/old"))
+                .await
+                .is_err()
+        );
+        assert_eq!(server.requests(), vec!["/old"]);
     }
 
     #[tokio::test]
