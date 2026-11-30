@@ -42,13 +42,14 @@ else's page out of search. Pages a moderator has decided about are not fetched.
 - A blocked page is gone from the index after the next run, and from every other copy's
   results after the snapshot rebuild.
 
-## PR 3: Publish the blocked URLs to crawlers
+## PR 3: Publish the blocked URLs to crawlers (Done)
 **Estimated added lines:** ~150
 **Files:** mwmbl/crawler/app.py, test/test_crawler_blocked_urls.py
 
-An endpoint beside `/api/v1/crawler/curated-domains` that lists the keys of the blocks in
-force, as `mwmbl.blocked_urls.url_block_key` makes them, so a crawler matches a URL the
-same way the server does.
+An endpoint beside `/api/v1/crawler/curated-domains` that lists the blocks in force as the
+snapshot's 64-bit hashes of their keys (`mwmbl.blocked_urls.url_block_key`), so a crawler
+matches a URL the same way the server does. Hashes, because the list is public and a list
+of the URLs would be a directory of the pages blocked for child abuse or bomb-making.
 
 ## PR 4: Make the crawler skip blocked URLs
 **Estimated added lines:** ~300
@@ -57,7 +58,8 @@ same way the server does.
 The crawler downloads the list with the curated domains, refreshes it on the same schedule,
 and neither fetches nor indexes a blocked URL. Raises the crawler version.
 
-- The key is computed exactly as `url_block_key` does, checked against shared examples.
+- The hash is computed exactly as the server does, checked against the test vector in
+  `test/test_crawler_blocked_urls.py`.
 
 ## PR 5: Classify pages already in the index
 **Estimated added lines:** ~150
