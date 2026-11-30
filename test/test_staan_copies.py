@@ -132,6 +132,10 @@ def test_the_upload_is_shuffled(index_path, redis_cache, uploads, monkeypatch):
     assert shuffled and [d["url"] for d in shuffled[0]] == [d["url"] for d in uploaded["documents"]]
 
 
+def stored_copies(index_path) -> set[tuple]:
+    return {(url, title, source) for _, url, title, source in all_documents(index_path)}
+
+
 def test_replaying_the_upload_through_index_documents_restores_the_copies(index_path, redis_cache, uploads, tmp_path):
     search("zebra crossing", count=staan_copies.MIN_WRITES)
     staan_copies.upload_staan_copies(NOW)
@@ -140,7 +144,9 @@ def test_replaying_the_upload_through_index_documents_restores_the_copies(index_
     ((_, uploaded),) = uploads
     index_documents([Document(**document) for document in uploaded["documents"]], restored_path)
 
-    assert all_documents(restored_path) == all_documents(index_path)
+    # The upload is shuffled, so two copies of a URL tied for a page that holds one can be kept
+    # under the other term; every copy is still stored.
+    assert stored_copies(restored_path) == stored_copies(index_path)
 
 
 def test_too_few_writes_wait_for_the_next_hour(index_path, redis_cache, uploads):

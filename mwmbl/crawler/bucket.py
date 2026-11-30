@@ -13,10 +13,13 @@ from uuid import uuid4
 
 from ninja import Schema
 
-from mwmbl.settings import VERSION
+from mwmbl.crawler.batch import Results
+from mwmbl.settings import NUM_EXTRACT_CHARS, NUM_TITLE_CHARS, VERSION
 from mwmbl.storage_drivers import upload
 from mwmbl.tinysearchengine.indexer import Document
 
+# POST /crawler/results submissions, each a SubmittedResults filed under its crawler's username.
+CRAWLER_RESULTS = "results"
 # The object types of the server's own index writes. Each object is an IndexedDocuments.
 SEED_RESULTS = "seed-results"
 IMAGE_RESULTS = "image-results"
@@ -38,6 +41,47 @@ class IndexedDocument(Schema):
 
 class IndexedDocuments(Schema):
     documents: list[IndexedDocument]
+
+
+class SubmittedResults(Results):
+    """A POST /crawler/results submission as uploaded: without its api_key, which the bucket
+    would publish, and with its submitter's id. The folder is the username at the time, and
+    a username can change or pass to another user, so a replay needs the id. It is no secret:
+    the index stores it in the documents' user_ids."""
+
+    user_id: Optional[int] = None
+
+
+class FutureLastCrawled(ValueError):
+    def __init__(self, url: str):
+        super().__init__(f"last_crawled timestamp is in the future for URL: {url}")
+
+
+def _truncated(text: str, limit: int) -> str:
+    """The text cut to the limit the crawler cuts it to, so a client that does not cannot
+    store more: a result is shown at that length, and its text is copied to every page of
+    its terms and kept for comparison with other crawlers' copies."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def submitted_documents(results: Results, user_id: Optional[int], submitted: int) -> list[Document]:
+    """The documents POST /crawler/results indexes for a submission made at `submitted`, a Unix
+    timestamp. Raises FutureLastCrawled for a result crawled after it was submitted."""
+    documents = []
+    for result in results.results:
+        if result.last_crawled is not None and result.last_crawled > submitted:
+            raise FutureLastCrawled(result.url)
+        last_crawled = result.last_crawled if result.last_crawled is not None else submitted
+        documents.append(
+            Document(
+                url=result.url,
+                title=_truncated(result.title, NUM_TITLE_CHARS),
+                extract=_truncated(result.extract, NUM_EXTRACT_CHARS),
+                user_ids=None if user_id is None else [user_id],
+                last_crawled=last_crawled,
+            )
+        )
+    return documents
 
 
 def upload_object(model_object: Schema, now: datetime, folder: str, object_type: str) -> str:
