@@ -61,4 +61,10 @@ pub static NUM_URLS_TAKENS: usize = 50;
 pub static SUBMIT_BATCH_SIZE: usize = 500;
 pub static SUBMIT_TOP_N: usize = 50;
 pub static MAX_SUBMIT_QUEUE_SIZE: usize = 2000;
+// Pages dropped from a full submission queue are reported once there are this many, so a
+// queue that only just fills says nothing, and at most this often.
+pub static MIN_DROPPED_TO_REPORT: usize = 20;
+pub static QUEUE_OVERFLOW_REPORT_INTERVAL: Duration = Duration::from_mins(10);
+// The most the server accepts in one report.
+pub static MAX_DROPPED_PER_REPORT: usize = 1_000_000;
 pub static DEVICE_NAME_FILE: &str = "device-name";
