@@ -23,10 +23,11 @@ use tokio::{
 
 use crate::{
     CrawlerParams,
-    batch::{PostResultsResponse, SendResult, SendResults},
+    batch::{PostResultsResponse, QueueOverflowReport, SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
-        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
+        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_DROPPED_PER_REPORT, MAX_SUBMIT_QUEUE_SIZE,
+        MIN_DROPPED_TO_REPORT, PROJECT_URL, QUEUE_OVERFLOW_REPORT_INTERVAL, READ_TIMEOUT,
         SEND_TIMEOUT, SUBMIT_BATCH_SIZE, SUBMIT_TOP_N, UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
@@ -50,6 +51,7 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     to_submit: Arc<RwLock<VecDeque<Document>>>,
     submit_paused_until: Arc<RwLock<Option<Instant>>>,
     count: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
     index: TinyIndex,
     device_name: String,
 }
@@ -88,6 +90,31 @@ async fn post_results(
     Ok(Submission::Accepted(response))
 }
 
+async fn post_queue_overflow(
+    client: &reqwest::Client,
+    remote_server: &str,
+    report: &QueueOverflowReport<'_>,
+) -> anyhow::Result<()> {
+    client
+        .post(format!("{remote_server}/api/v1/crawler/queue-overflow"))
+        .json(report)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+/// Takes as many dropped pages as one report can carry, once there are enough to report.
+fn take_dropped_to_report(dropped: &AtomicUsize) -> Option<usize> {
+    if dropped.load(Ordering::SeqCst) < MIN_DROPPED_TO_REPORT {
+        return None;
+    }
+    let count = dropped.swap(0, Ordering::SeqCst);
+    let taken = min(count, MAX_DROPPED_PER_REPORT);
+    dropped.fetch_add(count - taken, Ordering::SeqCst);
+    Some(taken)
+}
+
 impl Crawler {
     pub async fn new(params: CrawlerParams) -> anyhow::Result<Crawler> {
         let username = Arc::new(RwLock::new(None));
@@ -109,6 +136,7 @@ impl Crawler {
             params: Arc::new(params),
             domainlinkdb,
             count: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicUsize::new(0)),
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
             index,
@@ -135,6 +163,7 @@ impl Crawler {
         let start = Instant::now();
 
         self.index().await?;
+        self.report_queue_overflow().await?;
 
         loop {
             let permit = self.crawl_semaphore.clone().acquire_owned().await?;
@@ -147,6 +176,7 @@ impl Crawler {
             let db = self.domainlinkdb.clone();
             let to_submit = self.to_submit.clone();
             let count = self.count.clone();
+            let dropped = self.dropped.clone();
 
             spawn(async move {
                 let url = url_queue.get_url().await;
@@ -194,6 +224,7 @@ impl Crawler {
                     lock.push_back(result.to_document());
                     if lock.len() > MAX_SUBMIT_QUEUE_SIZE {
                         lock.pop_front();
+                        dropped.fetch_add(1, Ordering::SeqCst);
                     }
                     drop(lock);
                 }
@@ -263,6 +294,32 @@ impl Crawler {
                 } else {
                     drop(lock);
                     sleep(Duration::from_secs(1)).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn report_queue_overflow(&self) -> anyhow::Result<()> {
+        let client = self.get_send_client().await?;
+        let dropped = self.dropped.clone();
+        let remote_server = self.params.remote_server.clone();
+        let device_name = self.device_name.clone();
+        spawn(async move {
+            loop {
+                sleep(QUEUE_OVERFLOW_REPORT_INTERVAL).await;
+                let Some(count) = take_dropped_to_report(&dropped) else {
+                    continue;
+                };
+                let report =
+                    QueueOverflowReport::new(&device_name, env!("CARGO_PKG_VERSION"), count);
+                if let Err(err) = post_queue_overflow(&client, &remote_server, &report).await {
+                    eprintln!(
+                        "Error reporting {count} pages dropped from the full submission queue: {err}"
+                    );
+                    // Kept for the next report: a server too slow to take submissions may well
+                    // be too slow to take this.
+                    dropped.fetch_add(count, Ordering::SeqCst);
                 }
             }
         });
@@ -398,9 +455,12 @@ impl Crawler {
 
 #[cfg(test)]
 mod tests {
-    use super::{Crawler, Submission, post_results};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Crawler, Submission, post_queue_overflow, post_results, take_dropped_to_report};
     use crate::{
-        batch::SendResults,
+        batch::{QueueOverflowReport, SendResults},
+        constants::{MAX_DROPPED_PER_REPORT, MIN_DROPPED_TO_REPORT},
         test_support::{TestServer, client, text},
     };
 
@@ -434,6 +494,53 @@ mod tests {
         assert_eq!(
             Crawler::api_user_agent(Some(&"jo bloggs".to_owned())),
             format!("mwmbl-crawler/{version} (+https://github.com/mwmbl/mwmbl; user jo%20bloggs)")
+        );
+    }
+
+    #[test]
+    fn dropped_pages_are_taken_once_there_are_enough_and_at_most_a_reports_worth() {
+        let dropped = AtomicUsize::new(MIN_DROPPED_TO_REPORT - 1);
+        assert_eq!(take_dropped_to_report(&dropped), None);
+        assert_eq!(dropped.load(Ordering::SeqCst), MIN_DROPPED_TO_REPORT - 1);
+
+        dropped.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            take_dropped_to_report(&dropped),
+            Some(MIN_DROPPED_TO_REPORT)
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        dropped.store(MAX_DROPPED_PER_REPORT + 5, Ordering::SeqCst);
+        assert_eq!(
+            take_dropped_to_report(&dropped),
+            Some(MAX_DROPPED_PER_REPORT)
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_queue_overflow_report_fails_unless_the_server_accepts_it() {
+        let server = TestServer::start(vec![(
+            "/api/v1/crawler/queue-overflow",
+            text(200, r#"{"status": "ok"}"#),
+        )])
+        .await;
+        let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
+        let report = QueueOverflowReport::new("crawler-1", "2.0.13", 50);
+
+        post_queue_overflow(&client(), &remote_server, &report)
+            .await
+            .unwrap();
+        let missing =
+            post_queue_overflow(&client(), &format!("{remote_server}/missing"), &report).await;
+
+        assert!(missing.is_err());
+        assert_eq!(
+            server.requests(),
+            vec![
+                "/api/v1/crawler/queue-overflow",
+                "/missing/api/v1/crawler/queue-overflow"
+            ]
         );
     }
 }

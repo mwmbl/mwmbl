@@ -63,6 +63,23 @@ impl PostResultsResponse {
     }
 }
 
+#[derive(Serialize, Debug)]
+pub struct QueueOverflowReport<'a> {
+    device_name: &'a str,
+    crawler_version: &'a str,
+    dropped: usize,
+}
+
+impl<'a> QueueOverflowReport<'a> {
+    pub fn new(device_name: &'a str, crawler_version: &'a str, dropped: usize) -> Self {
+        Self {
+            device_name,
+            crawler_version,
+            dropped,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mwmbl_core::indexer::{Document, DocumentState};
