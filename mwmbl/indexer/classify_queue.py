@@ -7,7 +7,8 @@ it writes are queued here and classified by a background task
 Queueing works like the purge queue's, and for the same reasons: a Redis SET, so a page indexed
 twice before the task runs is one entry; a cap, so a stalled task can't grow it without bound;
 and no exception escapes, so a Redis failure can't fail a submission. An entry lost that way is
-classified the next time its page is indexed.
+classified the next time its page is indexed. A full queue drops what is indexed until it drains,
+so it is not a guarantee that every page is classified; a moderator's block still is.
 """
 
 from logging import getLogger

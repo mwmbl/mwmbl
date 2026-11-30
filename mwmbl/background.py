@@ -30,7 +30,7 @@ from mwmbl.count_urls import count_urls_step, get_redis
 from mwmbl.crawler.agreement import prune_agreements
 from mwmbl.crawler.stats import StatsManager
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist, refresh_snapshot
-from mwmbl.indexer.classify_queue import drain_classification_queue
+from mwmbl.indexer.classify_queue import drain_classification_queue, enqueue_for_classification
 from mwmbl.indexer.purge_blacklisted import purge_documents
 from mwmbl.indexer.purge_queue import drain_purge_queue, queue_size
 from mwmbl.models import DomainEvidence, DomainSubmission, OldIndex, UsageBucket
@@ -203,7 +203,10 @@ def classify_pages_from_queue():
     redis = Redis.from_url(settings.REDIS_URL)
     index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
     with TinyIndex(Document, str(index_path), "w") as index:
-        classify_and_block(documents, index, lambda url: fetch_page(url, redis))
+        deferred = classify_and_block(
+            documents, index, lambda url: fetch_page(url, redis), settings.PAGE_CLASSIFICATION_MAX_FETCHES
+        )
+    enqueue_for_classification(deferred)
 
 
 @background(schedule=0)

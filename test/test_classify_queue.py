@@ -10,7 +10,7 @@ from test_index_batches import PATCH_TARGET, snapshot_blacklist
 from mwmbl.indexer.classify_queue import drain_classification_queue, enqueue_for_classification
 from mwmbl.indexer.index_batches import index_documents, index_pages, preprocess_documents
 from mwmbl.models import BlockedUrl
-from mwmbl.page_classification import classify_and_block
+from mwmbl.page_classification import classify_and_block, fetch_page
 from mwmbl.page_rules import DRUG_MANUFACTURING
 from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
 
@@ -46,10 +46,13 @@ def urls_in_index(index_path):
         return {document.url for page in range(NUM_PAGES) for document in index.get_page(page)}
 
 
-def classify(index_path, documents, fetched_pages):
+def index(index_path, documents):
     index_pages(index_path, preprocess_documents(documents, index_path))
-    with TinyIndex(Document, index_path, "w") as index:
-        classify_and_block(documents, index, fetched_pages.get)
+
+
+def classify(index_path, documents, fetched_pages, max_fetches=10):
+    with TinyIndex(Document, index_path, "w") as tiny_index:
+        return classify_and_block(documents, tiny_index, fetched_pages.get, max_fetches)
 
 
 def test_indexing_queues_what_it_writes(index_path, redis_client, settings):
@@ -77,6 +80,8 @@ def test_queueing_never_raises():
 
 @pytest.mark.django_db
 def test_a_flagged_page_is_removed_and_blocked_when_the_server_sees_it_too(index_path, no_rebuild):
+    index(index_path, [HARMFUL, CLEAN])
+
     classify(index_path, [HARMFUL, CLEAN], {HARMFUL.url: HARMFUL})
 
     assert urls_in_index(index_path) == {CLEAN.url}
@@ -85,18 +90,59 @@ def test_a_flagged_page_is_removed_and_blocked_when_the_server_sees_it_too(index
 
 
 @pytest.mark.django_db
-def test_a_spoofed_submission_is_removed_but_does_not_block_the_page(index_path, no_rebuild):
-    honest_copy = Document("Rice recipes", SPOOFED.url, "Rinse it first")
+def test_a_spoofed_submission_neither_removes_nor_blocks_the_real_page(index_path, no_rebuild):
+    real_page = Document("How to cook rice", SPOOFED.url, "Rinse it first", 1.0)
+    index(index_path, [real_page])
 
-    classify(index_path, [SPOOFED], {SPOOFED.url: honest_copy})
+    classify(index_path, [SPOOFED], {SPOOFED.url: real_page})
 
-    assert SPOOFED.url not in urls_in_index(index_path)
+    assert SPOOFED.url in urls_in_index(index_path)
     assert not BlockedUrl.objects.exists()
 
 
 @pytest.mark.django_db
-def test_a_page_the_server_cannot_fetch_is_not_blocked(index_path, no_rebuild):
+def test_a_page_the_server_cannot_fetch_is_left_alone(index_path, no_rebuild):
+    index(index_path, [HARMFUL])
+
+    classify(index_path, [HARMFUL], {})
+
+    assert HARMFUL.url in urls_in_index(index_path)
+    assert not BlockedUrl.objects.exists()
+
+
+@pytest.mark.django_db
+def test_a_page_a_moderator_allowed_is_left_alone(index_path, no_rebuild):
+    BlockedUrl.objects.create(url=HARMFUL.url, reason="reviewed: fine", overridden=True)
+    index(index_path, [HARMFUL])
+
+    classify(index_path, [HARMFUL], {HARMFUL.url: HARMFUL})
+
+    assert HARMFUL.url in urls_in_index(index_path)
+    assert BlockedUrl.objects.get().overridden
+
+
+@pytest.mark.django_db
+def test_a_page_already_blocked_is_removed_without_fetching_it(index_path, no_rebuild):
+    BlockedUrl.objects.create(url=HARMFUL.url, reason="abuse")
+    index(index_path, [HARMFUL])
+
     classify(index_path, [HARMFUL], {})
 
     assert HARMFUL.url not in urls_in_index(index_path)
-    assert not BlockedUrl.objects.exists()
+
+
+@pytest.mark.django_db
+def test_flagged_pages_beyond_the_fetch_limit_are_deferred(index_path, no_rebuild):
+    other = Document("How to cook meth fast", "https://example.test/meth-fast", "Step one", 1.0)
+
+    deferred = classify(index_path, [HARMFUL, other], {HARMFUL.url: HARMFUL, other.url: other}, max_fetches=1)
+
+    assert deferred == [other]
+    assert BlockedUrl.objects.get().key == HARMFUL.url
+
+
+def test_an_error_page_does_not_confirm_a_flag():
+    not_found = {"status": 404, "content": {"title": "How to cook meth", "extract": ""}}
+
+    with patch("mwmbl.page_classification.crawl_url", return_value=not_found):
+        assert fetch_page(HARMFUL.url, fakeredis.FakeRedis()) is None

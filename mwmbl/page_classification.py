@@ -5,9 +5,9 @@ pages one at a time. Which classifier is a setting (PAGE_CLASSIFIER): the local 
 mwmbl.page_rules today, and an external classification API is one more PageClassifier.
 
 A document submitted to POST /results says what its submitter claims the page holds, so a verdict
-on it removes that copy from the index but blocks nothing. The server fetches the page itself, and
-only a verdict on what it fetched becomes a block: otherwise anyone with a crawler key could block
-someone else's page by submitting it under a harmful title.
+on it decides nothing. The server fetches the page itself, and only a verdict on what it fetched
+removes the page and blocks it: otherwise anyone with a crawler key could take someone else's page
+out of search by submitting it under a harmful title.
 
 A classifier's blocks are stored as BlockedUrls, the same rows a moderator makes, so there is one
 list of blocked pages and everything that enforces a moderator's block enforces a classifier's: the
@@ -84,29 +84,53 @@ Fetch = Callable[[str], Optional[Document]]
 
 
 def fetch_page(url: str, redis: Redis) -> Document | None:
-    """The page as the server sees it, or None when it can't be fetched."""
+    """The page as the server sees it, or None when it can't be fetched or isn't there."""
     crawled = crawl_url(url, redis)
     content = crawled["content"]
-    if content is None:
+    # An error page says nothing about the page, and on a host the submitter controls, its URL is all there is.
+    if content is None or crawled["status"] != 200:
         return None
     return Document(content["title"], url, content["extract"])
 
 
-def classify_and_block(documents: list[Document], index: TinyIndex, fetch: Fetch) -> None:
-    """Remove the documents the classifier flags from the index, and block those whose pages it flags too."""
+def classify_and_block(documents: list[Document], index: TinyIndex, fetch: Fetch, max_fetches: int) -> list[Document]:
+    """Remove from the index and block the pages these documents are copies of that the classifier flags.
+
+    Nothing is removed on the strength of a submitted copy alone: removal is by URL, so it takes the
+    page's other copies with it, and the submitted one may be a forgery. Each flagged page is fetched
+    and judged as the server sees it, unless a moderator has already decided about it - removed if
+    blocked, left alone if the block was overridden.
+
+    Returns the flagged documents there were no fetches left for, to be classified again later.
+    """
     classifier = get_page_classifier()
     verdicts = classifier.classify(documents)
     flagged = [document for document in documents if document.url in verdicts]
     if not flagged:
-        return
+        return []
 
-    purge_documents(index, flagged)
-    fetched_pages = [page for page in (fetch(document.url) for document in flagged) if page is not None]
+    overridden_by_key = dict(
+        BlockedUrl.objects.filter(key__in={url_block_key(document.url) for document in flagged}).values_list(
+            "key", "overridden"
+        )
+    )
+    already_blocked = [d for d in flagged if overridden_by_key.get(url_block_key(d.url)) is False]
+    undecided = [d for d in flagged if url_block_key(d.url) not in overridden_by_key]
+    # Each fetch can take seconds, and the background tasks run one at a time.
+    to_fetch, deferred = undecided[:max_fetches], undecided[max_fetches:]
+
+    fetched_pages = [page for page in (fetch(document.url) for document in to_fetch) if page is not None]
     confirmed = classifier.classify(fetched_pages)
+    confirmed_documents = [document for document in to_fetch if document.url in confirmed]
+
+    purge_documents(index, already_blocked + confirmed_documents)
     record_blocks(classifier.name, confirmed)
     logger.info(
-        "Classified %d documents: removed %d and blocked %d of their pages",
+        "Classified %d documents: flagged %d, blocked %d new pages, removed %d already blocked, deferred %d",
         len(documents),
         len(flagged),
         len(confirmed),
+        len(already_blocked),
+        len(deferred),
     )
+    return deferred
