@@ -214,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_merge_exceeds_the_cap() {
+    fn no_merge_exceeds_the_cap() -> anyhow::Result<()> {
         let index = Index::create_in_ram(build_schema());
         let segments: Vec<SegmentMeta> = (0..12)
             .map(|_| index.new_segment_meta(SegmentId::generate_random(), 4_000_000))
@@ -230,14 +230,16 @@ mod tests {
             .map(|candidate| candidate.0.len())
             .collect();
         assert_eq!(sizes, [5, 5, 2]);
+        Ok(())
     }
 
     #[test]
-    fn host_and_parents_stops_short_of_the_top_level_domain() {
+    fn host_and_parents_stops_short_of_the_top_level_domain() -> anyhow::Result<()> {
         assert_eq!(
             host_and_parents("a.b.example.com"),
             ["a.b.example.com", "b.example.com", "example.com"]
         );
         assert_eq!(host_and_parents("localhost"), ["localhost"]);
+        Ok(())
     }
 }

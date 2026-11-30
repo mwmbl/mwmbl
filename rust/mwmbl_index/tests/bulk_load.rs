@@ -1,5 +1,7 @@
 use std::io::Cursor;
 
+use anyhow::Context;
+
 use mwmbl_core::constants::METADATA_CONSTANT;
 use mwmbl_core::index::pack_page;
 use mwmbl_core::tokenizer::tokenize;
@@ -17,20 +19,20 @@ use tantivy::{TantivyDocument, Term};
 
 const PAGE_SIZE: usize = 4096;
 
-fn index_bytes(pages: &[Vec<u8>]) -> Vec<u8> {
+fn index_bytes(pages: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
     let metadata = json!({"version": 1, "page_size": PAGE_SIZE, "num_pages": pages.len(),
         "item_factory": "Document"});
     let mut bytes = METADATA_CONSTANT.to_vec();
-    bytes.extend(serde_json::to_vec(&metadata).unwrap());
+    bytes.extend(serde_json::to_vec(&metadata)?);
     bytes.resize(4096, 0);
     for page in pages {
         bytes.extend(page);
     }
-    bytes
+    Ok(bytes)
 }
 
-fn page(documents: &[Value]) -> Vec<u8> {
-    pack_page(PAGE_SIZE, documents).unwrap().0
+fn page(documents: &[Value]) -> anyhow::Result<Vec<u8>> {
+    Ok(pack_page(PAGE_SIZE, documents)?.0)
 }
 
 fn copy(title: &str, user_ids: &[i32], last_crawled: Option<i64>) -> StoredCopy {
@@ -44,7 +46,7 @@ fn copy(title: &str, user_ids: &[i32], last_crawled: Option<i64>) -> StoredCopy 
 }
 
 #[test]
-fn cat_prints_each_copy_and_skips_what_wont_read() {
+fn cat_prints_each_copy_and_skips_what_wont_read() -> anyhow::Result<()> {
     let bytes = index_bytes(&[
         page(&[
             // An old tuple whose state isn't a number, as Python's fix-up allows.
@@ -59,20 +61,20 @@ fn cat_prints_each_copy_and_skips_what_wont_read() {
                 100
             ]),
             json!({"title": "Bee", "url": "https://bee.org/", "extract": "", "source": 1}),
-        ]),
+        ])?,
         vec![0xff; PAGE_SIZE],
         page(&[
             json!(["Tab", "https://tab.org/\tx", ""]),
             json!([7, "https://number-title.org/", ""]),
             json!({"title": "W", "url": "https://w.org/", "extract": "", "term": "widget:w",
                 "source": 4}),
-        ]),
-    ]);
+        ])?,
+    ])?;
     let mut output = Vec::new();
 
-    let summary = cat_index(Cursor::new(&bytes), &mut output, None).unwrap();
+    let summary = cat_index(Cursor::new(&bytes), &mut output, None)?;
 
-    let mut lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
+    let mut lines: Vec<&str> = std::str::from_utf8(&output)?.lines().collect();
     lines.sort_unstable();
     assert_eq!(
         lines,
@@ -91,50 +93,54 @@ fn cat_prints_each_copy_and_skips_what_wont_read() {
         sha256: format!("{:x}", Sha256::digest(&bytes)),
     };
     assert_eq!(summary.checksum, Some(expected));
+    Ok(())
 }
 
 #[test]
-fn cat_replaces_lone_surrogates() {
+fn cat_replaces_lone_surrogates() -> anyhow::Result<()> {
     // A pair, an escaped backslash, a lone low, a lone high after an escaped backslash, a high
     // before a pair, and a high at the very end.
     let extract = r"\ud83d\ude00 \\ud800 \udc00 \\\ud800 \ud83d\ud83d\ude00 \ud83d";
     let json = format!(r#"[["Smile", "https://smile.org/", "{extract}"]]"#);
-    let mut raw_page = zstd::bulk::compress(json.as_bytes(), 3).unwrap();
+    let mut raw_page = zstd::bulk::compress(json.as_bytes(), 3)?;
     raw_page.resize(PAGE_SIZE, 0);
     let mut output = Vec::new();
 
-    let summary = cat_index(Cursor::new(index_bytes(&[raw_page])), &mut output, None).unwrap();
+    let summary = cat_index(Cursor::new(index_bytes(&[raw_page])?), &mut output, None)?;
 
-    let line = String::from_utf8(output).unwrap();
-    let (_, copy) = line.trim_end().split_once('\t').unwrap();
-    let copy: StoredCopy = serde_json::from_str(copy).unwrap();
+    let line = String::from_utf8(output)?;
+    let (_, copy) = line.trim_end().split_once('\t').context("No tab")?;
+    let copy: StoredCopy = serde_json::from_str(copy)?;
     assert_eq!(summary.unreadable_pages, 0);
     let expected = "\u{1f600} \\ud800 \u{fffd} \\\u{fffd} \u{fffd}\u{1f600} \u{fffd}";
     assert_eq!(copy.extract, expected);
+    Ok(())
 }
 
 #[test]
-fn cat_gives_no_checksum_for_a_slice() {
-    let empty = page(&[]);
-    let bytes = index_bytes(&[empty.clone(), empty]);
+fn cat_gives_no_checksum_for_a_slice() -> anyhow::Result<()> {
+    let empty = page(&[])?;
+    let bytes = index_bytes(&[empty.clone(), empty])?;
 
-    let summary = cat_index(Cursor::new(&bytes), Vec::new(), Some(1)).unwrap();
+    let summary = cat_index(Cursor::new(&bytes), Vec::new(), Some(1))?;
 
     assert_eq!((summary.pages, summary.checksum), (1, None));
+    Ok(())
 }
 
 #[test]
-fn cat_fails_on_a_truncated_index() {
-    let empty = page(&[]);
-    let bytes = index_bytes(&[empty.clone(), empty]);
-    let truncated = bytes.get(..bytes.len() - 1).unwrap();
+fn cat_fails_on_a_truncated_index() -> anyhow::Result<()> {
+    let empty = page(&[])?;
+    let bytes = index_bytes(&[empty.clone(), empty])?;
+    let truncated = bytes.get(..bytes.len() - 1).context("Empty")?;
 
     assert!(cat_index(Cursor::new(truncated), Vec::new(), None).is_err());
+    Ok(())
 }
 
 #[test]
-fn verify_dump_checks_the_manifest_and_the_copies_loaded() {
-    let directory = tempfile::tempdir().unwrap();
+fn verify_dump_checks_the_manifest_and_the_copies_loaded() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
     let summary_path = directory.path().join("summary.json");
     let manifest_path = directory.path().join("manifest.json");
     let summary = CatSummary {
@@ -145,19 +151,20 @@ fn verify_dump_checks_the_manifest_and_the_copies_loaded() {
         }),
         ..CatSummary::default()
     };
-    std::fs::write(&summary_path, serde_json::to_vec(&summary).unwrap()).unwrap();
+    std::fs::write(&summary_path, serde_json::to_vec(&summary)?)?;
     let manifest = json!({"size": 10, "sha256": "ab", "num_pages": 1});
-    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    std::fs::write(&manifest_path, manifest.to_string())?;
 
-    verify_dump(&manifest_path, &summary_path, 2).unwrap();
+    verify_dump(&manifest_path, &summary_path, 2)?;
     assert!(verify_dump(&manifest_path, &summary_path, 1).is_err());
     let other = json!({"size": 10, "sha256": "cd"});
-    std::fs::write(&manifest_path, other.to_string()).unwrap();
+    std::fs::write(&manifest_path, other.to_string())?;
     assert!(verify_dump(&manifest_path, &summary_path, 2).is_err());
+    Ok(())
 }
 
 #[test]
-fn merge_keeps_the_latest_copy_with_its_author_last() {
+fn merge_keeps_the_latest_copy_with_its_author_last() -> anyhow::Result<()> {
     let mut sourced = copy("Old", &[1, 2], Some(10));
     sourced.source = Some(4);
     let copies = vec![
@@ -166,17 +173,18 @@ fn merge_keeps_the_latest_copy_with_its_author_last() {
         copy("None", &[2], None),
     ];
 
-    let merged = merge_copies(copies).unwrap();
+    let merged = merge_copies(copies).context("No copies")?;
 
     assert_eq!(merged.title, "New");
     assert_eq!(merged.user_ids, [2, 5]);
     // The source is the kept copy's own: an older Staan or widget copy doesn't label it.
     assert_eq!((merged.last_crawled, merged.source), (Some(30), None));
     assert!(merge_copies(Vec::new()).is_none());
+    Ok(())
 }
 
 #[test]
-fn tokenizer_matches_the_core_tokenizer() {
+fn tokenizer_matches_the_core_tokenizer() -> anyhow::Result<()> {
     let text = "Rust (programming language), C++ and https://example.com/a_b";
     let long_token = "x".repeat(65);
     let mut analyzer = mwmbl_analyzer();
@@ -189,10 +197,11 @@ fn tokenizer_matches_the_core_tokenizer() {
 
     let expected: Vec<(usize, String)> = tokenize(text).into_iter().enumerate().collect();
     assert_eq!(tokens, expected);
+    Ok(())
 }
 
-fn line(url: &str, copy: &StoredCopy) -> String {
-    format!("{url}\t{}\n", serde_json::to_string(copy).unwrap())
+fn line(url: &str, copy: &StoredCopy) -> anyhow::Result<String> {
+    Ok(format!("{url}\t{}\n", serde_json::to_string(copy)?))
 }
 
 fn options() -> LoadOptions {
@@ -203,47 +212,44 @@ fn options() -> LoadOptions {
 }
 
 #[test]
-fn load_adds_one_document_per_url() {
+fn load_adds_one_document_per_url() -> anyhow::Result<()> {
     let input = [
-        line("https://a.org/rust", &copy("Rust old", &[1], Some(1))),
-        line("https://a.org/rust", &copy("Rust new", &[2], Some(2))),
+        line("https://a.org/rust", &copy("Rust old", &[1], Some(1)))?,
+        line("https://a.org/rust", &copy("Rust new", &[2], Some(2)))?,
         line(
             "https://a.org/rust",
             &copy("Rust future", &[3], Some(i64::MAX)),
-        ),
-        line("https://a.org/rust2", &copy("Other", &[], None)),
-        line("https://x.b.org/", &copy("Python", &[], None)),
-        line("not a url", &copy("Rust", &[], None)),
+        )?,
+        line("https://a.org/rust2", &copy("Other", &[], None))?,
+        line("https://x.b.org/", &copy("Python", &[], None))?,
+        line("not a url", &copy("Rust", &[], None))?,
     ]
     .concat();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir()?;
     let mut verified = false;
 
     let summary = load(Cursor::new(input), directory.path(), &options(), |_| {
         verified = true;
         Ok(())
-    })
-    .unwrap();
+    })?;
 
     assert!(verified);
     assert_eq!(
         (summary.copies, summary.urls, summary.skipped_urls),
         (6, 3, 1)
     );
-    let index = open_index(directory.path()).unwrap();
-    let fields = IndexFields::from_schema(&index.schema()).unwrap();
-    let searcher = index.reader().unwrap().searcher();
+    let index = open_index(directory.path())?;
+    let fields = IndexFields::from_schema(&index.schema())?;
+    let searcher = index.reader()?.searcher();
     let query = TermQuery::new(
         Term::from_field_text(fields.title, "rust"),
         IndexRecordOption::Basic,
     );
-    let hits = searcher
-        .search(&query, &TopDocs::with_limit(10).order_by_score())
-        .unwrap();
+    let hits = searcher.search(&query, &TopDocs::with_limit(10).order_by_score())?;
     let [(_, address)] = hits.as_slice() else {
-        panic!("Expected one hit, got {hits:?}");
+        anyhow::bail!("Expected one hit, got {hits:?}");
     };
-    let document: TantivyDocument = searcher.doc(*address).unwrap();
+    let document: TantivyDocument = searcher.doc(*address)?;
     let title = document.get_first(fields.title).and_then(|v| v.as_str());
     // The future copy's crawl time is dropped, so it can't win.
     assert_eq!(title, Some("Rust new"));
@@ -256,28 +262,30 @@ fn load_adds_one_document_per_url() {
         Term::from_field_text(fields.domains, "b.org"),
         IndexRecordOption::Basic,
     );
-    assert_eq!(searcher.search(&domain, &Count).unwrap(), 1);
+    assert_eq!(searcher.search(&domain, &Count)?, 1);
+    Ok(())
 }
 
 #[test]
-fn load_fails_on_unsorted_input_or_a_failed_check() {
+fn load_fails_on_unsorted_input_or_a_failed_check() -> anyhow::Result<()> {
     let unsorted = [
-        line("https://b.org/", &copy("B", &[], None)),
-        line("https://a.org/", &copy("A", &[], None)),
+        line("https://b.org/", &copy("B", &[], None))?,
+        line("https://a.org/", &copy("A", &[], None))?,
     ]
     .concat();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir()?;
     let result = load(Cursor::new(unsorted), directory.path(), &options(), |_| {
         Ok(())
     });
     assert!(result.is_err());
 
-    let sorted = line("https://a.org/", &copy("A", &[], None));
-    let directory = tempfile::tempdir().unwrap();
+    let sorted = line("https://a.org/", &copy("A", &[], None))?;
+    let directory = tempfile::tempdir()?;
     let result = load(Cursor::new(sorted), directory.path(), &options(), |_| {
         anyhow::bail!("mismatch")
     });
     assert!(result.is_err());
-    let index = open_index(directory.path()).unwrap();
-    assert_eq!(index.reader().unwrap().searcher().num_docs(), 0);
+    let index = open_index(directory.path())?;
+    assert_eq!(index.reader()?.searcher().num_docs(), 0);
+    Ok(())
 }
