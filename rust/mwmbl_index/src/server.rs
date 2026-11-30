@@ -113,8 +113,7 @@ impl IndexServer {
     /// # Errors
     ///
     /// Fails if there are more than [`MAX_INDEXED`] copies, if a stored document can't be
-    /// read, if tantivy can't write, if the clock is before 1970, or if a write panicked while
-    /// holding the writer.
+    /// read, if tantivy can't write, or if the clock is before 1970.
     pub fn index(
         &self,
         incoming: Vec<IncomingCopy>,
@@ -160,7 +159,7 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if a write panicked while holding the writer.
+    /// Fails only if tantivy panicked during an earlier write, poisoning the writer's lock.
     pub fn purge(&self, urls: &[String], domains: &[String]) -> anyhow::Result<()> {
         let mut state = self.lock()?;
         for url in urls {
@@ -247,8 +246,7 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if tantivy can't commit or reload, or if a write panicked while holding the
-    /// writer.
+    /// Fails if tantivy can't commit or reload.
     pub fn commit(&self) -> anyhow::Result<()> {
         let mut guard = self.lock()?;
         let state = &mut *guard;
@@ -281,7 +279,7 @@ impl IndexServer {
     fn lock(&self) -> anyhow::Result<MutexGuard<'_, WriteState>> {
         self.state
             .lock()
-            .map_err(|_| anyhow!("A write panicked while holding the writer"))
+            .map_err(|_| anyhow!("Tantivy panicked while holding the writer"))
     }
 
     fn url_term(&self, url: &str) -> Term {

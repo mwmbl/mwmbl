@@ -26,8 +26,8 @@
 //!   starts a margin before it, since results can arrive out of order.
 //!
 //! Writes become searchable at the next commit, every `--commit-seconds`, and on shutdown.
-//! If a commit fails, or a write panics, the server stops, so that it restarts from the last
-//! commit rather than accepting writes it can't commit.
+//! If a commit fails, the server stops, so that it restarts from the last commit rather than
+//! accepting writes it can't commit.
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
