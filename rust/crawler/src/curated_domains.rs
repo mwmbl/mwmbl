@@ -114,7 +114,11 @@ impl<T: BlacklistProvider> BlacklistProvider for CuratedBlacklistProvider<T> {
     }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.curated_domains.refresh().await?;
-        self.blocked_urls.refresh().await?;
+        // A list of single pages shouldn't stop a crawler starting, or its domain lists refreshing,
+        // when the server is older than it or briefly fails. The last list loaded stays in use.
+        if let Err(err) = self.blocked_urls.refresh().await {
+            eprintln!("Could not refresh the blocked URLs: {err:#}");
+        }
         self.parent.refresh().await
     }
 }
@@ -144,4 +148,40 @@ pub async fn get_default_blacklist_provider(
     let curated = CuratedBlacklistProvider::new(normalized, curated_domains, blocked_urls);
     let refreshing = SharedSelfRefreshingBlacklistProvider::new(curated);
     refreshing.await
+}
+
+#[cfg(test)]
+mod tests {
+    use mwmbl_core::blacklist_providers::BlacklistProvider;
+
+    use super::{CuratedBlacklistProvider, CuratedDomains};
+    use crate::{
+        blocked_urls::BlockedUrls,
+        test_support::{TestServer, no_blacklist, text},
+    };
+
+    #[tokio::test]
+    async fn a_server_without_the_blocked_url_list_still_refreshes() {
+        let server = TestServer::start(vec![(
+            "/api/v1/crawler/curated-domains",
+            text(200, r#"{"domains": [{"name": "curated.example"}]}"#),
+        )])
+        .await;
+        let remote = server.url("/");
+        let remote = remote.as_str().trim_end_matches('/');
+        let mut provider = CuratedBlacklistProvider::new(
+            no_blacklist(),
+            CuratedDomains::new(remote),
+            BlockedUrls::new(remote),
+        );
+
+        provider.refresh().await.unwrap();
+
+        assert!(
+            provider
+                .curated_domains
+                .is_domain_curated("curated.example")
+                .await
+        );
+    }
 }
