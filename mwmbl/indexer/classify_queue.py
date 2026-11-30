@@ -21,6 +21,7 @@ import redis
 
 from mwmbl.indexer.purge_queue import document_payload, documents_from_payloads, get_redis
 from mwmbl.tinysearchengine.indexer import Document
+from mwmbl.traffic import get_redis as get_search_redis
 
 logger = getLogger(__name__)
 
@@ -65,7 +66,8 @@ def enqueue_shown_for_classification(documents: list[Document], redis_client: Op
     """Queue search results to be classified, unless this process has queued them today.
 
     This is how pages indexed before the classifier existed are reached: the ones people see
-    first. Never raises.
+    first. Never raises, and uses the search path's Redis client, whose timeouts are short
+    enough that a stalled Redis can't hold up a search.
     """
     now = time.monotonic()
     with _recently_queued_lock:
@@ -76,4 +78,12 @@ def enqueue_shown_for_classification(documents: list[Document], redis_client: Op
             _recently_queued[document.url] = now
         while len(_recently_queued) > _MAX_RECENTLY_QUEUED:
             _recently_queued.popitem(last=False)
-    return enqueue_for_classification(unqueued, redis_client)
+
+    client = redis_client if redis_client is not None else get_search_redis()
+    added = enqueue_for_classification(unqueued, client)
+    if not added:
+        # Failed, full, or already waiting: either way, try again on the next search rather than tomorrow.
+        with _recently_queued_lock:
+            for document in unqueued:
+                _recently_queued.pop(document.url, None)
+    return added

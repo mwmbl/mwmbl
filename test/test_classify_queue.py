@@ -26,7 +26,10 @@ CLEAN = Document("How to cook rice", "https://example.test/rice", "Rinse it firs
 @pytest.fixture
 def redis_client():
     client = fakeredis.FakeRedis(decode_responses=True)
-    with patch("mwmbl.indexer.classify_queue.get_redis", return_value=client):
+    with (
+        patch("mwmbl.indexer.classify_queue.get_redis", return_value=client),
+        patch("mwmbl.indexer.classify_queue.get_search_redis", return_value=client),
+    ):
         yield client
 
 
@@ -173,3 +176,18 @@ def test_a_result_shown_again_is_not_queued_again_the_same_day(searching):
     searching.search("cook", [])
 
     assert drain_classification_queue(10) == []
+
+
+def test_autocomplete_queues_nothing(searching):
+    searching.complete("cook")
+
+    assert drain_classification_queue(10) == []
+
+
+def test_a_result_that_could_not_be_queued_is_tried_again_on_the_next_search(searching, redis_client):
+    with patch.object(redis_client, "sadd", side_effect=ConnectionError("down")):
+        searching.search("cook", [])
+
+    searching.search("cook", [])
+
+    assert {document.url for document in drain_classification_queue(10)} == {HARMFUL.url, CLEAN.url}
