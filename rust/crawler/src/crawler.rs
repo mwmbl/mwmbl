@@ -177,6 +177,7 @@ impl Crawler {
             let to_submit = self.to_submit.clone();
             let count = self.count.clone();
             let dropped = self.dropped.clone();
+            let submit_paused_until = self.submit_paused_until.clone();
 
             spawn(async move {
                 let url = url_queue.get_url().await;
@@ -213,6 +214,12 @@ impl Crawler {
                 url_queue.record_url_in_database(db, &result).await;
 
                 if let CrawlResult::CrawlContent(result) = result {
+                    // Pages dropped while the server has asked for a newer crawler say nothing
+                    // about whether it is keeping up, so they are not reported.
+                    let submission_paused = submit_paused_until
+                        .read()
+                        .await
+                        .is_some_and(|paused_until| paused_until > Instant::now());
                     let mut lock = to_submit.write().await;
                     let count = count.fetch_add(1, Ordering::SeqCst);
                     println!(
@@ -224,7 +231,9 @@ impl Crawler {
                     lock.push_back(result.to_document());
                     if lock.len() > MAX_SUBMIT_QUEUE_SIZE {
                         lock.pop_front();
-                        dropped.fetch_add(1, Ordering::SeqCst);
+                        if !submission_paused {
+                            dropped.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     drop(lock);
                 }
