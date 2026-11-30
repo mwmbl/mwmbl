@@ -25,10 +25,12 @@
 //!
 //! Writes become searchable at the next commit, every `--commit-seconds`, and on shutdown.
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -51,11 +53,11 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:7700")]
     listen: SocketAddr,
     #[arg(long, default_value = "30")]
-    commit_seconds: u64,
-    #[arg(long, default_value = "2")]
-    num_threads: usize,
-    #[arg(long, default_value = "1000000000")]
-    heap_bytes: usize,
+    commit_seconds: NonZeroU64,
+    #[arg(long, default_value_t = 2)]
+    threads: usize,
+    #[arg(long, default_value_t = 1024)]
+    heap_mb: usize,
 }
 
 #[derive(Deserialize)]
@@ -66,9 +68,7 @@ struct IndexRequest {
 
 #[derive(Deserialize)]
 struct PurgeRequest {
-    #[serde(default)]
     urls: Vec<String>,
-    #[serde(default)]
     domains: Vec<String>,
 }
 
@@ -166,10 +166,14 @@ async fn commit_periodically(server: Shared, period: Duration) {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let opened = open_index(&cli.directory)?;
-    let server = Arc::new(IndexServer::new(&opened, cli.num_threads, cli.heap_bytes)?);
+    let heap_bytes = cli
+        .heap_mb
+        .checked_mul(1024 * 1024)
+        .context("--heap-mb is too big")?;
+    let server = Arc::new(IndexServer::new(&opened, cli.threads, heap_bytes)?);
     tokio::spawn(commit_periodically(
         Arc::clone(&server),
-        Duration::from_secs(cli.commit_seconds),
+        Duration::from_secs(cli.commit_seconds.get()),
     ));
 
     let app = Router::new()
@@ -179,13 +183,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/status", get(status))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::clone(&server));
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     eprintln!("Serving {} on {}", cli.directory.display(), cli.listen);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
         })

@@ -13,15 +13,17 @@ use anyhow::{Context, anyhow, bail};
 use mwmbl_core::blacklist::domain_and_parents;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
+use tantivy::query::{BooleanQuery, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
+
+use url::Url;
 
 use crate::copies::{StoredCopy, merge_copies};
 use crate::schema::{IndexFields, set_merge_policy, to_document};
 
 /// A crawled copy of a URL to be indexed.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug)]
 pub struct IncomingCopy {
     pub url: String,
     #[serde(flatten)]
@@ -70,7 +72,8 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if another writer holds the index, or if it can't be read.
+    /// Fails if another writer holds the index, if it can't be read, or if its schema lacks a
+    /// field.
     pub fn new(index: &Index, num_threads: usize, heap_bytes: usize) -> anyhow::Result<Self> {
         let fields = IndexFields::from_schema(&index.schema())?;
         let writer = index
@@ -103,22 +106,14 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if a stored document can't be read or tantivy can't write.
+    /// Fails if a stored document can't be read, if tantivy can't write, if the clock is
+    /// before 1970, or if a write panicked while holding the writer.
     pub fn index(
         &self,
         incoming: Vec<IncomingCopy>,
         cursor: Option<String>,
     ) -> anyhow::Result<Vec<IndexedUrl>> {
-        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
-        let mut copies_by_url: HashMap<String, Vec<StoredCopy>> = HashMap::new();
-        for IncomingCopy { url, mut copy } in incoming {
-            // The latest crawl's text wins, so a copy dated in the future would always win.
-            if copy.last_crawled.is_some_and(|crawled| crawled > now) {
-                copy.last_crawled = None;
-            }
-            copies_by_url.entry(url).or_default().push(copy);
-        }
-
+        let copies_by_url = group_by_url(incoming)?;
         let mut state = self.lock()?;
         let searcher = self.reader.searcher();
         let mut indexed = Vec::new();
@@ -156,7 +151,7 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if the lock is poisoned.
+    /// Fails if a write panicked while holding the writer.
     pub fn purge(&self, urls: &[String], domains: &[String]) -> anyhow::Result<()> {
         let mut state = self.lock()?;
         for url in urls {
@@ -189,31 +184,22 @@ impl IndexServer {
         terms: &[String],
         limit: usize,
     ) -> anyhow::Result<Vec<RetrievedDocument>> {
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
         let text_fields = [
             self.fields.title,
             self.fields.url_tokens,
             self.fields.extract,
         ];
-        let clauses: Vec<(Occur, Box<dyn Query>)> = text_fields
+        let field_terms = text_fields
             .iter()
             .flat_map(|&field| {
-                terms.iter().map(move |term| {
-                    let query = TermQuery::new(
-                        Term::from_field_text(field, term),
-                        IndexRecordOption::WithFreqs,
-                    );
-                    (Occur::Should, Box::new(query) as Box<dyn Query>)
-                })
+                terms
+                    .iter()
+                    .map(move |term| Term::from_field_text(field, term))
             })
             .collect();
+        let query = BooleanQuery::new_multiterms_query(field_terms);
         let searcher = self.reader.searcher();
-        let top = searcher.search(
-            &BooleanQuery::new(clauses),
-            &TopDocs::with_limit(limit).order_by_score(),
-        )?;
+        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
         top.into_iter()
             .map(|(score, address)| {
                 let document: TantivyDocument = searcher.doc(address)?;
@@ -234,16 +220,17 @@ impl IndexServer {
     ///
     /// # Errors
     ///
-    /// Fails if tantivy can't commit or reload.
+    /// Fails if tantivy can't commit or reload, or if a write panicked while holding the
+    /// writer.
     pub fn commit(&self) -> anyhow::Result<()> {
-        let mut state = self.lock()?;
+        let mut guard = self.lock()?;
+        let state = &mut *guard;
         if !state.dirty {
             return Ok(());
         }
-        let cursor = state.cursor.clone();
         let mut prepared = state.writer.prepare_commit()?;
-        if let Some(cursor) = cursor {
-            prepared.set_payload(&cursor);
+        if let Some(cursor) = &state.cursor {
+            prepared.set_payload(cursor);
         }
         prepared.commit()?;
         self.reader.reload()?;
@@ -284,9 +271,13 @@ impl IndexServer {
         let document: TantivyDocument = searcher.doc(address)?;
         let user_ids = document
             .get_all(self.fields.user_ids)
-            .filter_map(|value| value.as_i64())
-            .map(i32::try_from)
-            .collect::<Result<_, _>>()?;
+            .map(|value| {
+                let user_id = value
+                    .as_i64()
+                    .context("A stored user id isn't an integer")?;
+                Ok(i32::try_from(user_id)?)
+            })
+            .collect::<anyhow::Result<_>>()?;
         Ok(Some(StoredCopy {
             title: text(&document, self.fields.title)?,
             extract: text(&document, self.fields.extract)?,
@@ -297,9 +288,28 @@ impl IndexServer {
     }
 }
 
+/// The incoming copies of each URL. The latest crawl's text wins, so a copy dated in the
+/// future, which would always win, loses its crawl time.
+fn group_by_url(incoming: Vec<IncomingCopy>) -> anyhow::Result<HashMap<String, Vec<StoredCopy>>> {
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let mut copies_by_url: HashMap<String, Vec<StoredCopy>> = HashMap::new();
+    let mut future_crawls = 0;
+    for IncomingCopy { url, mut copy } in incoming {
+        if copy.last_crawled.is_some_and(|crawled| crawled > now) {
+            copy.last_crawled = None;
+            future_crawls += 1;
+        }
+        copies_by_url.entry(url).or_default().push(copy);
+    }
+    if future_crawls > 0 {
+        eprintln!("Dropped the crawl time of {future_crawls} copies dated in the future");
+    }
+    Ok(copies_by_url)
+}
+
 /// Whether `url` is on one of `domains` or a subdomain of one.
 fn is_on_any(url: &str, domains: &[String]) -> bool {
-    url::Url::parse(url).is_ok_and(|parsed| {
+    Url::parse(url).is_ok_and(|parsed| {
         parsed.host_str().is_some_and(|host| {
             domain_and_parents(host)
                 .iter()
