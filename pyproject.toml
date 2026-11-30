@@ -170,7 +170,7 @@ known-first-party = ["mwmbl", "mwmbl_rank"]
 python-version = "3.11"
 
 [tool.ty.src]
-exclude = ["devdata", "front-end", "test_env", "scripts/train", "**/migrations"]
+exclude = ["devdata", "front-end", "test_env", "scripts/train", "scripts/index_benchmark", "**/migrations"]
 
 # ty is gated on CI and on commit, so every rule that has pre-existing violations is
 # downgraded to "warn" here: the baseline is green and a NEW category of error fails the
