@@ -24,8 +24,11 @@
   <div id="content-main" class="queue-overflow">
     <p class="note">
       A crawler queues the pages it crawls until it can submit them, and drops the oldest once
-      2,000 are waiting. One crawler dropping pages may just have a slow connection; many on the
-      same day means the server is not taking submissions as fast as they are crawled.
+      2,000 are waiting. It reports sustained overflow: at least 20 pages dropped, at most every
+      ten minutes, and nothing while the server is asking it to upgrade. One crawler dropping
+      pages may just have a slow connection; many on the same day suggests the server is not
+      taking submissions as fast as they are crawled. The counts are what crawlers report, not
+      verified, so check them against the server's own load before acting on them.
     </p>
 
     {% if redis_error %}
