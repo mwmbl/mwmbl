@@ -1,0 +1,196 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::exit,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::string_slice,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::pedantic
+    )
+)]
+//! Serves the tantivy index over a local web API and holds its only writer. See issue #717.
+//!
+//! - `POST /index` `{"documents": [{"url", "title", "extract", "user_ids", "last_crawled",
+//!   "source"}], "cursor"}` merges each copy into the URL's stored one, and returns each
+//!   URL's previous copy.
+//! - `POST /purge` `{"urls": [...], "domains": [...]}` deletes URLs, and domains with their
+//!   subdomains.
+//! - `POST /retrieve` `{"terms": [...], "limit"}` returns the top documents by BM25.
+//! - `GET /status` returns the cursor of the last commit.
+//!
+//! Writes become searchable at the next commit, every `--commit-seconds`, and on shutdown.
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use mwmbl_index::schema::open_index;
+use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl, RetrievedDocument};
+use serde::{Deserialize, Serialize};
+use tokio::signal::unix::{SignalKind, signal};
+
+/// A batch from a crawler is ~100 pages of at most a few kB each; replays send larger ones.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(about = "Serve the tantivy search index and hold its writer")]
+struct Cli {
+    directory: PathBuf,
+    /// Local only: the API has no authentication.
+    #[arg(long, default_value = "127.0.0.1:7700")]
+    listen: SocketAddr,
+    #[arg(long, default_value = "30")]
+    commit_seconds: u64,
+    #[arg(long, default_value = "2")]
+    num_threads: usize,
+    #[arg(long, default_value = "1000000000")]
+    heap_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct IndexRequest {
+    documents: Vec<IncomingCopy>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PurgeRequest {
+    #[serde(default)]
+    urls: Vec<String>,
+    #[serde(default)]
+    domains: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RetrieveRequest {
+    terms: Vec<String>,
+    limit: usize,
+}
+
+#[derive(Serialize)]
+struct Status {
+    cursor: Option<String>,
+}
+
+/// An error, returned to the client as a 500.
+struct ServerError(anyhow::Error);
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        eprintln!("Request failed: {:#}", self.0);
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", self.0)).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ServerError {
+    fn from(error: E) -> Self {
+        ServerError(error.into())
+    }
+}
+
+type Shared = Arc<IndexServer>;
+
+/// Runs `operation` off the async threads, since it reads and writes the disk.
+async fn blocking<T: Send + 'static>(
+    server: Shared,
+    operation: impl FnOnce(&IndexServer) -> anyhow::Result<T> + Send + 'static,
+) -> Result<Json<T>, ServerError> {
+    let result = tokio::task::spawn_blocking(move || operation(&server)).await??;
+    Ok(Json(result))
+}
+
+async fn index(
+    State(server): State<Shared>,
+    Json(request): Json<IndexRequest>,
+) -> Result<Json<Vec<IndexedUrl>>, ServerError> {
+    blocking(server, move |server| {
+        server.index(request.documents, request.cursor)
+    })
+    .await
+}
+
+async fn purge(
+    State(server): State<Shared>,
+    Json(request): Json<PurgeRequest>,
+) -> Result<Json<()>, ServerError> {
+    blocking(server, move |server| {
+        server.purge(&request.urls, &request.domains)
+    })
+    .await
+}
+
+async fn retrieve(
+    State(server): State<Shared>,
+    Json(request): Json<RetrieveRequest>,
+) -> Result<Json<Vec<RetrievedDocument>>, ServerError> {
+    blocking(server, move |server| {
+        server.retrieve(&request.terms, request.limit)
+    })
+    .await
+}
+
+async fn status(State(server): State<Shared>) -> Result<Json<Status>, ServerError> {
+    blocking(server, |server| {
+        Ok(Status {
+            cursor: server.committed_cursor()?,
+        })
+    })
+    .await
+}
+
+async fn commit_periodically(server: Shared, period: Duration) {
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        let committing = Arc::clone(&server);
+        match tokio::task::spawn_blocking(move || committing.commit()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("Commit failed: {error:#}"),
+            Err(error) => eprintln!("Commit panicked: {error}"),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let opened = open_index(&cli.directory)?;
+    let server = Arc::new(IndexServer::new(&opened, cli.num_threads, cli.heap_bytes)?);
+    tokio::spawn(commit_periodically(
+        Arc::clone(&server),
+        Duration::from_secs(cli.commit_seconds),
+    ));
+
+    let app = Router::new()
+        .route("/index", post(index))
+        .route("/purge", post(purge))
+        .route("/retrieve", post(retrieve))
+        .route("/status", get(status))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(Arc::clone(&server));
+    let mut terminate = signal(SignalKind::terminate())?;
+    let listener = tokio::net::TcpListener::bind(cli.listen).await?;
+    eprintln!("Serving {} on {}", cli.directory.display(), cli.listen);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+        .await?;
+    tokio::task::spawn_blocking(move || server.commit()).await??;
+    eprintln!("Committed and stopped");
+    Ok(())
+}

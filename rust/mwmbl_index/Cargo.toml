@@ -7,8 +7,13 @@ edition = "2024"
 name = "index-tool"
 path = "src/bin/index_tool.rs"
 
+[[bin]]
+name = "index-server"
+path = "src/bin/index_server.rs"
+
 [dependencies]
 anyhow = "1.0.104"
+axum = "0.8"
 clap = { version = "4.6.7", features = ["derive"] }
 mwmbl_core = { path = "../mwmbl_core" }
 rayon = "1.12.0"
@@ -17,6 +22,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tantivy = "0.27"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 url = "2"
 
 [dev-dependencies]
