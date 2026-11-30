@@ -1,14 +1,16 @@
 //! Downloading a dump a range at a time, so that a dropped connection hours into a 250 GB
 //! download costs one range's retries rather than the whole run. The same as
 //! `_RangedObjectReader` in `mwmbl/indexer/dump.py`, but with several ranges in flight.
+//! Rayon rather than threads, because a panic in rayon propagates as one, while a joined
+//! thread hands it back as an error that would need handling.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::thread::{self, ScopedJoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_LENGTH, RANGE};
@@ -18,45 +20,48 @@ const RANGE_ATTEMPTS: u32 = 5;
 const RANGE_RETRY: Duration = Duration::from_secs(2);
 const RANGE_TIMEOUT: Duration = Duration::from_mins(10);
 
-/// Writes the object at `url` to `output`, downloading `concurrency` ranges at once.
+/// Writes the object at `url` to `output`, downloading `concurrency` ranges at once while
+/// the ranges before them are written.
 ///
 /// # Errors
 ///
 /// Fails if the size can't be found, a range fails every attempt, or writing fails.
-pub fn fetch(url: &str, mut output: impl Write, concurrency: NonZeroUsize) -> anyhow::Result<()> {
+pub fn fetch(
+    url: &str,
+    mut output: impl Write + Send,
+    concurrency: NonZeroUsize,
+) -> anyhow::Result<()> {
     let client = Client::builder().timeout(RANGE_TIMEOUT).build()?;
     let size = object_size(&client, url)?;
-    let ranges = (0..size)
+    let ranges: Vec<(u64, u64)> = (0..size)
         .step_by(usize::try_from(RANGE_SIZE)?)
-        .map(|start| (start, (start + RANGE_SIZE).min(size)));
-    thread::scope(|scope| {
-        let mut in_flight = VecDeque::new();
-        for (start, end) in ranges {
-            if in_flight.len() == concurrency.get()
-                && let Some(oldest) = in_flight.pop_front()
-            {
-                write_range(&mut output, oldest)?;
-            }
-            let client = &client;
-            in_flight.push_back(scope.spawn(move || fetch_range(client, url, start, end)));
-        }
-        while let Some(oldest) = in_flight.pop_front() {
-            write_range(&mut output, oldest)?;
-        }
-        output.flush().context("Could not flush output")
-    })
+        .map(|start| (start, (start + RANGE_SIZE).min(size)))
+        .collect();
+    let mut downloaded = Vec::new();
+    for batch in ranges.chunks(concurrency.get()) {
+        let (written, next) = rayon::join(
+            || write_ranges(&mut output, &downloaded),
+            || {
+                batch
+                    .par_iter()
+                    .map(|&(start, end)| fetch_range(&client, url, start, end))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            },
+        );
+        written?;
+        downloaded = next?;
+    }
+    write_ranges(&mut output, &downloaded)?;
+    output.flush().context("Could not flush output")
 }
 
-fn write_range(
-    output: &mut impl Write,
-    download: ScopedJoinHandle<'_, anyhow::Result<impl AsRef<[u8]>>>,
-) -> anyhow::Result<()> {
-    let bytes = download
-        .join()
-        .map_err(|_| anyhow::anyhow!("A download thread panicked"))??;
-    output
-        .write_all(bytes.as_ref())
-        .context("Could not write output")
+fn write_ranges(output: &mut impl Write, ranges: &[impl AsRef<[u8]>]) -> anyhow::Result<()> {
+    for range in ranges {
+        output
+            .write_all(range.as_ref())
+            .context("Could not write output")?;
+    }
+    Ok(())
 }
 
 fn object_size(client: &Client, url: &str) -> anyhow::Result<u64> {

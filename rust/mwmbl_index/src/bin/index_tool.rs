@@ -88,7 +88,7 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Fetch { url, concurrency } => {
-            fetch(&url, BufWriter::new(io::stdout().lock()), concurrency)
+            fetch(&url, BufWriter::new(io::stdout()), concurrency)
         }
         Command::Cat {
             input,
@@ -138,7 +138,7 @@ fn cat(
             _ => Err(error),
         })?;
     }
-    let output = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, io::stdout());
+    let output = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, io::stdout().lock());
     let summary = cat_index(BufReader::new(input), output, max_pages)?;
     eprintln!("{summary:?}");
     if let Some(path) = summary_out {

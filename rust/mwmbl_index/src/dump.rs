@@ -3,8 +3,9 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 use anyhow::{Context, bail};
 use mwmbl_core::constants::METADATA_CONSTANT;
@@ -70,7 +71,7 @@ struct Counters {
 /// writing fails. A page that won't decode is reported and skipped.
 pub fn cat_index(
     mut input: impl Read + Send,
-    output: impl Write + Send,
+    mut output: impl Write,
     max_pages: Option<u64>,
 ) -> anyhow::Result<CatSummary> {
     let mut metadata_bytes = vec![0u8; METADATA_SIZE];
@@ -102,20 +103,29 @@ pub fn cat_index(
         )
     });
     let counters = Counters::default();
-    let output = Mutex::new(output);
-    chunks.par_bridge().try_for_each(|chunk| {
-        let (first_page, chunk) = chunk?;
-        let lines = chunk_lines(first_page, &chunk, page_size, &counters)?;
-        let mut output = output
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Another writer panicked"))?;
-        output.write_all(&lines).context("Could not write output")
+    // The workers decode chunks in parallel and send their lines here, to be written by this
+    // thread alone.
+    let (sender, receiver) = mpsc::sync_channel(rayon::current_num_threads());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // A send fails only once this thread has stopped writing, with its own error, so
+            // the workers just stop.
+            chunks
+                .par_bridge()
+                .try_for_each_with(sender, |sender, chunk| {
+                    let lines = chunk.and_then(|(first_page, chunk)| {
+                        chunk_lines(first_page, &chunk, page_size, &counters)
+                    });
+                    sender.send(lines)
+                })
+        });
+        for lines in receiver {
+            output
+                .write_all(&lines?)
+                .context("Could not write output")?;
+        }
+        output.flush().context("Could not flush output")
     })?;
-    output
-        .into_inner()
-        .map_err(|_| anyhow::anyhow!("A writer panicked"))?
-        .flush()
-        .context("Could not flush output")?;
 
     let read_all = pages_to_read == metadata.num_pages;
     Ok(CatSummary {
