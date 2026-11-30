@@ -56,6 +56,13 @@ def all_documents(index_path) -> set[tuple]:
         return {(d.term, d.url, d.title, d.source) for page in range(NUM_PAGES) for d in index.get_page(page)}
 
 
+def documents_by_page(index_path) -> set[tuple]:
+    """Each page's documents, without the term: when two of a document's terms share a page, the page keeps one copy
+    of its URL, and which term that copy has depends on the order the documents were indexed in."""
+    with TinyIndex(Document, index_path, "r") as index:
+        return {(page, d.url, d.title, d.source) for page in range(NUM_PAGES) for d in index.get_page(page)}
+
+
 def test_each_stored_document_is_buffered_once_without_term_or_rank(index_path, redis_cache):
     combined_search.index_staan_results([staan("Rust async runtime", "https://a.example/")])
 
@@ -132,10 +139,6 @@ def test_the_upload_is_shuffled(index_path, redis_cache, uploads, monkeypatch):
     assert shuffled and [d["url"] for d in shuffled[0]] == [d["url"] for d in uploaded["documents"]]
 
 
-def stored_copies(index_path) -> set[tuple]:
-    return {(url, title, source) for _, url, title, source in all_documents(index_path)}
-
-
 def test_replaying_the_upload_through_index_documents_restores_the_copies(index_path, redis_cache, uploads, tmp_path):
     search("zebra crossing", count=staan_copies.MIN_WRITES)
     staan_copies.upload_staan_copies(NOW)
@@ -144,9 +147,7 @@ def test_replaying_the_upload_through_index_documents_restores_the_copies(index_
     ((_, uploaded),) = uploads
     index_documents([Document(**document) for document in uploaded["documents"]], restored_path)
 
-    # The upload is shuffled, so two copies of a URL tied for a page that holds one can be kept
-    # under the other term; every copy is still stored.
-    assert stored_copies(restored_path) == stored_copies(index_path)
+    assert documents_by_page(restored_path) == documents_by_page(index_path)
 
 
 def test_too_few_writes_wait_for_the_next_hour(index_path, redis_cache, uploads):
