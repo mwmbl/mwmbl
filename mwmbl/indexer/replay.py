@@ -1,8 +1,8 @@
 """Replay the index writes the crawl bucket holds since a full dump (see mwmbl.indexer.dump).
 
-Every index write is uploaded to the crawl bucket after it is made: crawler submissions
-(`results/<username>`), seed crawl rounds, Commons images and Combined Search's Staan copies.
-Indexing them again in time order brings a restored dump up to date. They go back through
+Crawler submissions (`results/<username>`), seed crawl rounds, Commons images and Combined
+Search's Staan copies are uploaded to the crawl bucket after they are indexed. Indexing them
+again in time order brings a restored dump up to date; curation and widgets are not uploaded. They go back through
 index_documents, so the blacklist as it is now drops what has since been blacklisted.
 
 Only for a freshly restored index that nothing else writes to: a live index would take
@@ -55,14 +55,12 @@ SERVER_FOLDERS = {
 # index_documents writes each page once per call, so indexing several objects together
 # saves reading and writing the pages they share once per object. Batches keep the time
 # order between them. Within one, copies of a URL compete by rank, as they would have on
-# their page anyway; only the order in which their user_ids are merged can differ, and the
-# kept copy's author still goes last.
+# their page; a batch goes in newest first, so a tie keeps the newer copy, as it did live.
 BATCH_DOCUMENTS = 1000
 
-# Only the current VERSION is listed: a dump is at most a month old, and VERSION has not
-# changed since the crawl bucket began.
+# Only the current VERSION is listed: dumps are monthly, and VERSION has never changed.
 KEY_PATTERN = re.compile(
-    rf"1/{VERSION}/(?P<date>\d{{4}}-\d{{2}}-\d{{2}})/(?P<object_type>[^/]+)/(?P<folder>[^/]+)/"
+    rf"1/{re.escape(VERSION)}/(?P<date>\d{{4}}-\d{{2}}-\d{{2}})/(?P<object_type>[^/]+)/(?P<folder>[^/]+)/"
     r"(?P<seconds>\d{5})__[0-9a-f]{8}\.json\.gz"
 )
 
@@ -78,10 +76,10 @@ class BucketObject(NamedTuple):
     key: str
 
 
-def parse_key(key: str) -> Optional[BucketObject]:
+def parse_key(key: str) -> BucketObject:
     match = KEY_PATTERN.fullmatch(key)
     if match is None:
-        return None
+        raise ValueError(f"{key} is not named as the server names uploads")
     day = datetime.fromisoformat(match["date"]).replace(tzinfo=timezone.utc)
     time = day + timedelta(seconds=int(match["seconds"]))
     return BucketObject(time, match["object_type"], match["folder"], key)
@@ -97,9 +95,7 @@ def list_objects(since: datetime) -> list[BucketObject]:
         for prefix in prefixes:
             for key in get_batches_for_prefix(prefix):
                 bucket_object = parse_key(key)
-                if bucket_object is None:
-                    logger.warning(f"Skipping {key}, which is not named as the server names uploads")
-                elif bucket_object.time >= since:
+                if bucket_object.time >= since:
                     objects.append(bucket_object)
         day += timedelta(days=1)
     return sorted(objects, key=lambda bucket_object: (bucket_object.time, bucket_object.key))
@@ -107,28 +103,28 @@ def list_objects(since: datetime) -> list[BucketObject]:
 
 class _UserIds:
     """Each crawler's user id. An object uploaded before ids were stored in it has only its
-    folder, the username at the time; a user since renamed or deleted is not found, and their
-    documents are indexed unattributed."""
+    folder, the username at the time. A user since renamed or deleted is not found, and one
+    who joined after the upload took the name over, so their documents go unattributed."""
 
     def __init__(self):
-        self._by_username: dict[str, Optional[int]] = {}
+        self._by_username: dict[str, Optional[MwmblUser]] = {}
 
-    def get(self, submitted: SubmittedResults, username: str) -> Optional[int]:
+    def get(self, submitted: SubmittedResults, bucket_object: BucketObject) -> Optional[int]:
         if submitted.user_id is not None:
             return submitted.user_id
-        if username not in self._by_username:
-            user = MwmblUser.objects.filter(username=username).first()
-            if user is None:
-                logger.warning(f"No user is named {username}; indexing their results unattributed")
-            self._by_username[username] = None if user is None else user.id
-        return self._by_username[username]
+        if bucket_object.folder not in self._by_username:
+            user = MwmblUser.objects.filter(username=bucket_object.folder).first()
+            logger.warning(f"Attributing {bucket_object.folder}'s results without user ids to {user}")
+            self._by_username[bucket_object.folder] = user
+        user = self._by_username[bucket_object.folder]
+        return None if user is None or user.date_joined > bucket_object.time else user.id
 
 
 def object_documents(bucket_object: BucketObject, data: bytes, user_ids: _UserIds) -> list[Document]:
     body = gzip.decompress(data)
     if bucket_object.object_type == CRAWLER_RESULTS:
         submitted = SubmittedResults.model_validate_json(body)
-        user_id = user_ids.get(submitted, bucket_object.folder)
+        user_id = user_ids.get(submitted, bucket_object)
         return submitted_documents(submitted, user_id, int(bucket_object.time.timestamp()))
     indexed = IndexedDocuments.model_validate_json(body)
     return [Document(**document.model_dump()) for document in indexed.documents]
@@ -146,13 +142,14 @@ def replay_index_changes(index_path: str, since: datetime) -> int:
         try:
             batch += object_documents(bucket_object, download(bucket_object.key), user_ids)
             if len(batch) >= BATCH_DOCUMENTS or number == len(objects):
-                index_documents(batch, index_path)
+                index_documents(batch[::-1], index_path)
                 logger.info(f"Replayed {number} of {len(objects)} objects, up to {bucket_object.time.isoformat()}")
                 batch = []
                 resume_from = bucket_object.time
         except Exception as error:
             raise ReplayFailed(
-                f"Replaying {bucket_object.key} failed. Resume with --since {resume_from.isoformat()}"
+                f"Replaying {bucket_object.key}, uploaded {bucket_object.time.isoformat()}, failed. "
+                f"Resume with --since {resume_from.isoformat()}, or skip it with a --since after it"
             ) from error
     return len(objects)
 

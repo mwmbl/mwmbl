@@ -70,9 +70,7 @@ def upload_server_write(url: str, at: datetime, object_type: str, folder: str) -
 
 
 def upload_crawler_results(url: str, at: datetime, username: str, user_id: int | None):
-    results = bucket.SubmittedResults(
-        results=[{"url": url, "title": f"Crawled {url}", "extract": "!"}], user_id=user_id
-    )
+    results = bucket.SubmittedResults(results=[{"url": url, "title": url, "extract": "!"}], user_id=user_id)
     bucket.upload_object(results, at, username, bucket.CRAWLER_RESULTS)
 
 
@@ -111,9 +109,11 @@ def test_objects_before_the_margin_are_skipped(crawl_bucket, tmp_path, monkeypat
 def test_server_writes_are_taken_only_from_their_own_folders(crawl_bucket, tmp_path, monkeypatch):
     for object_type in [bucket.SEED_RESULTS, bucket.IMAGE_RESULTS, STAAN_RESULTS]:
         upload_server_write(f"https://{object_type}/", DUMP_STARTED, object_type, "someone")
-    crawl_bucket[f"1/v1/{DUMP_STARTED.date()}/results/someone/deeper/43200__0000abcd.json.gz"] = b""
 
     assert replayed_urls(create_index(tmp_path / "index"), DUMP_STARTED, monkeypatch) == []
+    crawl_bucket[f"1/v1/{DUMP_STARTED.date()}/results/someone/deeper/43200__0000abcd.json.gz"] = b""
+    with pytest.raises(ValueError, match="not named as the server names uploads"):
+        replay.list_objects(DUMP_STARTED)
 
 
 def test_replay_indexes_what_the_endpoint_indexed(crawl_bucket, crawler, tmp_path, monkeypatch):
@@ -146,15 +146,18 @@ def test_replay_indexes_what_the_endpoint_indexed(crawl_bucket, crawler, tmp_pat
 
 def test_an_object_without_a_user_id_is_attributed_by_its_username(crawl_bucket, crawler, tmp_path):
     user, _ = crawler
+    MwmblUser.objects.filter(pk=user.pk).update(date_joined=DUMP_STARTED - timedelta(days=1))
     upload_crawler_results("https://known/", DUMP_STARTED, user.username, None)
     upload_crawler_results("https://renamed/", DUMP_STARTED, "old-name", None)
+    upload_crawler_results("https://name-taken-over/", DUMP_STARTED - timedelta(days=2), user.username, None)
     index_path = create_index(tmp_path / "index")
 
-    replay.replay_index_changes(index_path, DUMP_STARTED)
+    replay.replay_index_changes(index_path, DUMP_STARTED - timedelta(days=2))
 
     assert {(d[0], d[3]) for d in all_documents(index_path)} == {
         ("https://known/", (user.id,)),
         ("https://renamed/", ()),
+        ("https://name-taken-over/", ()),
     }
 
 
