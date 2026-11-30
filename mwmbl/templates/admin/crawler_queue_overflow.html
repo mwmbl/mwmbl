@@ -1,0 +1,101 @@
+{% extends "admin/base_site.html" %}
+{% load humanize %}
+
+{% block title %}Crawler queue overflow | {{ site_title|default:"Django site admin" }}{% endblock %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Home</a>
+    &rsaquo; Crawler queue overflow
+  </div>
+{% endblock %}
+
+{% block content %}
+  <style>
+    .queue-overflow table { width: 100%; margin-bottom: 10px; }
+    .queue-overflow .note { color: #666; font-size: 0.9em; }
+    .queue-overflow .bad { color: #ba2121; font-weight: bold; }
+    .queue-overflow .num { text-align: right; }
+    .queue-overflow .controls { margin-bottom: 12px; }
+    .queue-overflow .chart { display: flex; align-items: flex-end; gap: 3px; border-bottom: 1px solid #999; padding: 0 4px; }
+    .queue-overflow .bar { flex: 1; min-width: 4px; background: #417690; }
+  </style>
+
+  <div id="content-main" class="queue-overflow">
+    <p class="note">
+      A crawler queues the pages it crawls until it can submit them, and drops the oldest once
+      2,000 are waiting. One crawler dropping pages may just have a slow connection; many on the
+      same day means the server is not taking submissions as fast as they are crawled.
+    </p>
+
+    {% if redis_error %}
+      <div class="module">
+        <h2>Redis unreachable</h2>
+        <p class="bad">{{ redis_error }}</p>
+        <p class="note">The counts are kept in Redis.</p>
+      </div>
+    {% else %}
+
+      <p class="controls">
+        Window:
+        {% for choice in window_choices %}
+          {% if choice == days|length %}<strong>{{ choice }} days</strong>{% else %}<a href="?days={{ choice }}">{{ choice }} days</a>{% endif %}{% if not forloop.last %} &middot; {% endif %}
+        {% endfor %}
+      </p>
+
+      <div class="module">
+        <h2>Users whose crawlers dropped pages, per day &mdash; at most {{ chart.most_users|intcomma }}</h2>
+        <div class="chart" style="height: {{ chart_height_px }}px">
+          {% for bar in chart.bars %}
+            <div class="bar" style="height: {{ bar.height_px }}px"
+                 title="{{ bar.day|date:'Y-m-d' }} | {{ bar.users }} users, about {{ bar.devices }} devices, {{ bar.dropped }} pages dropped"></div>
+          {% endfor %}
+        </div>
+        <p class="note">{{ days.0|date:"Y-m-d" }} to {{ days|last|date:"Y-m-d" }} (UTC). Hover a bar for its day.</p>
+      </div>
+
+      <div class="module">
+        <table>
+          <caption>By day</caption>
+          <thead>
+            <tr><th>Day</th><th class="num">Users</th><th class="num">Devices (estimated)</th><th class="num">Pages dropped</th></tr>
+          </thead>
+          <tbody>
+            {% for row in by_day %}
+              <tr>
+                <td>{{ row.day|date:"Y-m-d" }}</td>
+                <td class="num">{{ row.users|intcomma }}</td>
+                <td class="num">{{ row.devices|intcomma }}</td>
+                <td class="num">{{ row.dropped|intcomma }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        <p class="note">
+          Devices are named by the crawler and counted approximately, so one user can inflate
+          them; the user count is exact.
+        </p>
+      </div>
+
+      <div class="module">
+        <table>
+          <caption>Most pages dropped over {{ days|length }} days</caption>
+          <thead>
+            <tr><th>User</th><th class="num">Pages dropped</th></tr>
+          </thead>
+          <tbody>
+            {% for user in top_users %}
+              <tr>
+                <td>{% if user.username %}{{ user.username }}{% else %}(deleted user {{ user.user_id }}){% endif %}</td>
+                <td class="num">{{ user.dropped|intcomma }}</td>
+              </tr>
+            {% empty %}
+              <tr><td colspan="2">No crawler reported dropping pages.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+    {% endif %}
+  </div>
+{% endblock %}
