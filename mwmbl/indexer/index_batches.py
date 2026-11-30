@@ -12,7 +12,6 @@ from mwmbl.crawler.batch import HashedBatch
 from mwmbl.indexer.agreement import Agreement, StoredCopy, compare, find_stored_copies
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
 from mwmbl.indexer.index import prepare_url_for_tokenizing, tokenize_document
-from mwmbl.indexer.staan_copies import buffer_staan_copies
 from mwmbl.tinysearchengine.indexer import (
     CURATED_STATES,
     Document,
@@ -308,8 +307,6 @@ def index_new_results_against_query(documents: list[Document], query: str, index
 
     if page_documents:
         index_pages(index_path, page_documents)  # reuse the existing write path
-        # Each copy on its own, for the crawl bucket, so that the hourly upload can mix it with other searches'.
-        buffer_staan_copies(document for documents in page_documents.values() for document in documents)
     return new_urls
 
 
