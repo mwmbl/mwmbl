@@ -10,7 +10,7 @@ use tantivy::schema::{
     TextFieldIndexing, TextOptions,
 };
 use tantivy::{Index, IndexWriter, SegmentMeta, TantivyDocument};
-use url::{Host, Url};
+use url::Url;
 
 use crate::copies::StoredCopy;
 use crate::tokenizer::{TOKENIZER_NAME, URL_TOKENIZER_NAME, mwmbl_analyzer, mwmbl_url_analyzer};
@@ -175,8 +175,7 @@ pub fn to_document(
     copy: &StoredCopy,
 ) -> anyhow::Result<TantivyDocument> {
     let parsed = Url::parse(url)?;
-    let mut document = TantivyDocument::new();
-    let Some(Host::Domain(host)) = parsed.host() else {
+    let Some(host) = parsed.domain() else {
         bail!("The URL's host is not a domain");
     };
     // Leaves out the top-level domain, whose term would match most of the index.
@@ -184,6 +183,7 @@ pub fn to_document(
     if domains.is_empty() {
         bail!("The URL's host is a single label");
     }
+    let mut document = TantivyDocument::new();
     document.add_text(fields.url, url);
     for domain in domains {
         document.add_text(fields.domains, domain);
