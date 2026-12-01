@@ -31,6 +31,8 @@
 //! `cat` read the whole dump and every copy it wrote arrived, whatever the pipe's exit
 //! status. A page or copy that won't read is skipped and counted rather than failing hours
 //! of work.
+//!
+//! `retrieve` searches an index for a file of queries, for evaluating retrieval.
 use std::io::{self, BufReader, BufWriter, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -40,6 +42,8 @@ use clap::{Parser, Subcommand};
 use mwmbl_index::dump::{cat_index, verify_dump};
 use mwmbl_index::fetch::fetch;
 use mwmbl_index::load::{LoadOptions, LoadSummary, load};
+use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
+use mwmbl_index::schema::open_index;
 
 const OUTPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -83,6 +87,21 @@ enum Command {
         #[arg(long, default_value_t = 2048)]
         heap_mb: usize,
     },
+    /// Retrieve for each `{"query", "terms"}` line of a file, and print a `{"query",
+    /// "results"}` line for each.
+    Retrieve {
+        directory: PathBuf,
+        queries: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[command(flatten)]
+        params: RetrievalParams,
+        /// What to print of each result.
+        #[arg(long, value_enum, default_value_t = Output::Documents)]
+        output: Output,
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -122,6 +141,31 @@ fn main() -> anyhow::Result<()> {
             let summary = load(io::stdin().lock(), &directory, &options, verify)?;
             eprintln!("{summary:?}");
             Ok(())
+        }
+        Command::Retrieve {
+            directory,
+            queries,
+            limit,
+            params,
+            output: output_mode,
+            threads,
+        } => {
+            let retriever = Retriever::new(&open_index(&directory)?)?;
+            let input = std::fs::File::open(&queries)
+                .with_context(|| format!("Could not open {}", queries.display()))?;
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()?
+                .install(|| {
+                    retrieve_queries(
+                        &retriever,
+                        BufReader::new(input),
+                        BufWriter::new(io::stdout().lock()),
+                        limit,
+                        &params,
+                        output_mode,
+                    )
+                })
         }
     }
 }

@@ -1,6 +1,7 @@
 use mwmbl_index::copies::StoredCopy;
+use mwmbl_index::retrieve::{MAX_RETRIEVED, RetrievalParams};
 use mwmbl_index::schema::{create_index, open_index};
-use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl, MAX_RETRIEVED};
+use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl};
 use tempfile::TempDir;
 
 const HEAP_BYTES: usize = 20_000_000;
@@ -31,7 +32,7 @@ fn incoming(url: &str, copy: StoredCopy) -> IncomingCopy {
 
 fn urls(server: &IndexServer, terms: &[&str]) -> anyhow::Result<Vec<String>> {
     let terms: Vec<String> = terms.iter().map(|&term| term.to_owned()).collect();
-    let documents = server.retrieve(&terms, 10)?;
+    let documents = server.retrieve(&terms, 10, &RetrievalParams::default())?;
     Ok(documents.into_iter().map(|document| document.url).collect())
 }
 
@@ -81,7 +82,7 @@ fn copies_merge_with_the_stored_one_before_and_after_a_commit() -> anyhow::Resul
             Some(("Apple new".to_owned(), vec![1, 2])),
         ]
     );
-    let documents = server.retrieve(&["apple".to_owned()], 10)?;
+    let documents = server.retrieve(&["apple".to_owned()], 10, &RetrievalParams::default())?;
     let titles: Vec<&str> = documents.iter().map(|doc| doc.title.as_str()).collect();
     assert_eq!(titles, ["Apple new"], "one document, the latest crawl's");
     Ok(())
@@ -100,7 +101,7 @@ fn a_copy_from_the_future_does_not_win() -> anyhow::Result<()> {
     )?;
     server.commit()?;
 
-    let documents = server.retrieve(&["apple".to_owned()], 10)?;
+    let documents = server.retrieve(&["apple".to_owned()], 10, &RetrievalParams::default())?;
     let titles: Vec<&str> = documents.iter().map(|doc| doc.title.as_str()).collect();
     assert_eq!(titles, ["Apple real"]);
     Ok(())
@@ -203,10 +204,18 @@ fn retrieve_tokenizes_terms_and_bounds_the_limit() -> anyhow::Result<()> {
     server.commit()?;
 
     assert_eq!(urls(&server, &["APPLE,"])?, ["https://apple.com/"]);
-    assert!(server.retrieve(&["apple".to_owned()], 0).is_err());
     assert!(
         server
-            .retrieve(&["apple".to_owned()], MAX_RETRIEVED + 1)
+            .retrieve(&["apple".to_owned()], 0, &RetrievalParams::default())
+            .is_err()
+    );
+    assert!(
+        server
+            .retrieve(
+                &["apple".to_owned()],
+                MAX_RETRIEVED + 1,
+                &RetrievalParams::default(),
+            )
             .is_err()
     );
     Ok(())

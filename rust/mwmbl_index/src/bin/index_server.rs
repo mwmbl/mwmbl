@@ -21,7 +21,8 @@
 //!   copies came from.
 //! - `POST /purge` `{"urls": [...], "domains": [...]}` deletes URLs, and domains with their
 //!   subdomains.
-//! - `POST /retrieve` `{"terms": [...], "limit"}` returns the top documents by BM25.
+//! - `POST /retrieve` `{"terms": [...], "limit"}` returns the top documents by BM25. It also
+//!   takes the weights of `RetrievalParams`, each optional, for tuning retrieval.
 //! - `GET /status` returns the latest results time of the last commit. Replay after a crash
 //!   starts a margin before it, since results can arrive out of order.
 //!
@@ -41,8 +42,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
+use mwmbl_index::retrieve::{RetrievalParams, RetrievedDocument};
 use mwmbl_index::schema::open_index;
-use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl, RetrievedDocument};
+use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -80,6 +82,8 @@ struct PurgeRequest {
 struct RetrieveRequest {
     terms: Vec<String>,
     limit: usize,
+    #[serde(flatten)]
+    params: RetrievalParams,
 }
 
 #[derive(Serialize)]
@@ -139,7 +143,7 @@ async fn retrieve(
     Json(request): Json<RetrieveRequest>,
 ) -> Result<Json<Vec<RetrievedDocument>>, ServerError> {
     blocking(server, move |server| {
-        server.retrieve(&request.terms, request.limit)
+        server.retrieve(&request.terms, request.limit, &request.params)
     })
     .await
 }

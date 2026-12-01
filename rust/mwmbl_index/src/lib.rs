@@ -19,6 +19,7 @@ pub mod copies;
 pub mod dump;
 pub mod fetch;
 pub mod load;
+pub mod retrieve;
 pub mod schema;
 pub mod server;
 pub mod tokenizer;

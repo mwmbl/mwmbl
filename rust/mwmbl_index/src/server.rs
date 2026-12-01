@@ -12,18 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, TermQuery};
-use tantivy::schema::{Field, IndexRecordOption, Value};
-use tantivy::tokenizer::TokenStream;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::query::TermQuery;
+use tantivy::schema::{IndexRecordOption, Value};
+use tantivy::{Index, IndexWriter, Searcher, TantivyDocument, Term};
 
 use crate::copies::{StoredCopy, merge_copies};
+use crate::retrieve::{RetrievalParams, RetrievedDocument, Retriever, int, text};
 use crate::schema::{IndexFields, set_merge_policy, to_document, url_domains};
-use crate::tokenizer::mwmbl_analyzer;
 
-/// The most documents `retrieve` returns, and `index` takes in one call. Each URL `index`
-/// takes may need a disk read while it holds the writer.
-pub const MAX_RETRIEVED: usize = 1000;
+/// The most copies `index` takes in one call. Each URL may need a disk read while it holds
+/// the writer.
 pub const MAX_INDEXED: usize = 10_000;
 
 /// A crawled copy of a URL to be indexed.
@@ -42,21 +40,10 @@ pub struct IndexedUrl {
     pub previous: Option<StoredCopy>,
 }
 
-/// One document `retrieve` found.
-#[derive(Serialize, Debug)]
-pub struct RetrievedDocument {
-    pub url: String,
-    pub title: String,
-    pub extract: String,
-    pub score: f32,
-    pub last_crawled: Option<i64>,
-    pub source: Option<i64>,
-}
-
 /// The index, its writer and what has been written since the last commit.
 pub struct IndexServer {
     fields: IndexFields,
-    reader: IndexReader,
+    retriever: Retriever,
     state: Mutex<WriteState>,
 }
 
@@ -85,10 +72,7 @@ impl IndexServer {
             .writer_with_num_threads(num_threads, heap_bytes)
             .context("Could not take the index's writer")?;
         set_merge_policy(&writer);
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
+        let retriever = Retriever::new(index)?;
         let results_time = committed_results_time(index)?;
         let state = WriteState {
             writer,
@@ -99,7 +83,7 @@ impl IndexServer {
         };
         Ok(IndexServer {
             fields,
-            reader,
+            retriever,
             state: Mutex::new(state),
         })
     }
@@ -126,7 +110,7 @@ impl IndexServer {
         let mut state = self.lock()?;
         // Before writing, so that a write that fails partway is still committed.
         state.dirty = true;
-        let searcher = self.reader.searcher();
+        let searcher = self.retriever.searcher();
         let mut indexed = Vec::new();
         for (url, copies) in copies_by_url {
             let previous = match state.pending.get(&url) {
@@ -186,58 +170,19 @@ impl IndexServer {
         Ok(())
     }
 
-    /// The `limit` committed documents with the highest BM25 score for any of the tokens of
-    /// `terms` in the title, URL or extract.
+    /// The `limit` committed documents with the highest score for any of the tokens of
+    /// `terms` in the title, URL or extract. See [`Retriever::retrieve`].
     ///
     /// # Errors
     ///
-    /// Fails if `limit` is 0 or over [`MAX_RETRIEVED`], if tantivy can't search, or if a
-    /// document can't be read.
+    /// Fails as [`Retriever::retrieve`] does.
     pub fn retrieve(
         &self,
         terms: &[String],
         limit: usize,
+        params: &RetrievalParams,
     ) -> anyhow::Result<Vec<RetrievedDocument>> {
-        if !(1..=MAX_RETRIEVED).contains(&limit) {
-            bail!("The limit must be from 1 to {MAX_RETRIEVED}, not {limit}");
-        }
-        let mut analyzer = mwmbl_analyzer();
-        let mut tokens = Vec::new();
-        for term in terms {
-            let mut stream = analyzer.token_stream(term);
-            while stream.advance() {
-                tokens.push(stream.token().text.clone());
-            }
-        }
-        let text_fields = [
-            self.fields.title,
-            self.fields.url_tokens,
-            self.fields.extract,
-        ];
-        let field_terms = text_fields
-            .iter()
-            .flat_map(|&field| {
-                tokens
-                    .iter()
-                    .map(move |token| Term::from_field_text(field, token))
-            })
-            .collect();
-        let query = BooleanQuery::new_multiterms_query(field_terms);
-        let searcher = self.reader.searcher();
-        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
-        top.into_iter()
-            .map(|(score, address)| {
-                let document: TantivyDocument = searcher.doc(address)?;
-                Ok(RetrievedDocument {
-                    url: text(&document, self.fields.url)?,
-                    title: text(&document, self.fields.title)?,
-                    extract: text(&document, self.fields.extract)?,
-                    score,
-                    last_crawled: int(&document, self.fields.last_crawled),
-                    source: int(&document, self.fields.source),
-                })
-            })
-            .collect()
+        self.retriever.retrieve(terms, limit, params)
     }
 
     /// Commits what has been written, with the latest results time as the commit's payload,
@@ -251,7 +196,7 @@ impl IndexServer {
         let mut guard = self.lock()?;
         let state = &mut *guard;
         if !state.dirty {
-            self.reader.reload()?;
+            self.retriever.reload()?;
             return Ok(());
         }
         let mut prepared = state.writer.prepare_commit()?;
@@ -259,7 +204,7 @@ impl IndexServer {
             prepared.set_payload(&results_time.to_string());
         }
         prepared.commit()?;
-        self.reader.reload()?;
+        self.retriever.reload()?;
         state.pending.clear();
         state.purged_domains.clear();
         state.dirty = false;
@@ -273,7 +218,7 @@ impl IndexServer {
     ///
     /// Fails if the index's metadata can't be read or its payload isn't a time.
     pub fn committed_results_time(&self) -> anyhow::Result<Option<i64>> {
-        committed_results_time(self.reader.searcher().index())
+        committed_results_time(self.retriever.searcher().index())
     }
 
     fn lock(&self) -> anyhow::Result<MutexGuard<'_, WriteState>> {
@@ -349,15 +294,4 @@ fn committed_results_time(index: &Index) -> anyhow::Result<Option<i64>> {
 fn is_on_any(url: &str, domains: &HashSet<String>) -> bool {
     url_domains(url)
         .is_ok_and(|url_domains| url_domains.iter().any(|domain| domains.contains(domain)))
-}
-
-fn text(document: &TantivyDocument, field: Field) -> anyhow::Result<String> {
-    let Some(text) = document.get_first(field).and_then(|value| value.as_str()) else {
-        bail!("A stored document has no text in a field every document has");
-    };
-    Ok(text.to_owned())
-}
-
-fn int(document: &TantivyDocument, field: Field) -> Option<i64> {
-    document.get_first(field).and_then(|value| value.as_i64())
 }
