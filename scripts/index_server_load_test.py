@@ -6,8 +6,19 @@ rather than slowing the client down. They are spread over several client process
 one Python process can't send 1,500 requests a second. A writer posts synthetic crawl
 results to /index throughout, so the server's 30 s commits and its merges happen under load.
 
-Each phase runs at a multiple of --peak-rate. With --cold, the server is restarted before
-each phase with the index evicted from the page cache: the files are fadvised out before
+Each phase runs at one of --rates, and the queries run on through the stream from phase to
+phase rather than starting over, so the page cache sees the stream's long tail. A warm-up
+of --warmup-queries comes first. The server has no load shedding, so the ramp stops after
+the first phase whose p95 is over --stop-p95-ms or that has errors, rather than letting it
+collapse; between phases, the test waits for the server to answer promptly again, which it
+does only once the requests it has queued are done.
+
+The queries are either `tantivy_eval queries`' JSON lines (--queries), or a stream drawn
+from Google autocomplete suggestions (--stream), as a proxy for real traffic, which mwmbl
+doesn't log: seeds are drawn with Zipf weights by their order in the file, and each seed's
+suggestions by Google's order, 1/rank.
+
+With --cold, the server is restarted before each phase with the index evicted from the page cache: the files are fadvised out before
 the server maps them, which works without root, unlike drop_caches, which leaves mapped
 pages resident anyway. --memory-max and --read-iops-max run the server in a systemd scope
 whose cgroup caps its memory, page cache included, and its disk reads. Reads are capped
@@ -18,13 +29,12 @@ the copy fails rather than duplicating the index on other filesystems). Disk rea
 server's cgroup's own, which the rest of the machine doesn't disturb; they include the
 writer's merges.
 
-    uv run python scripts/index_server_load_test.py INDEX queries.jsonl --work-dir /big/scratch \\
-        --peak-rate 300 --multiples 1 3 5 --duration 120 --cold --memory-max 8G --read-iops-max 3000
-
-queries.jsonl is what `tantivy_eval queries` writes.
+    uv run python scripts/index_server_load_test.py INDEX --stream devdata/rankeval/queries.csv \\
+        --work-dir /big/scratch --rates 50 100 200 300 400 --duration 60 --memory-max 10G
 """
 
 import asyncio
+import csv
 import json
 import os
 import shutil
@@ -243,6 +253,35 @@ def stop_server(server: subprocess.Popen) -> None:
     server.wait(timeout=300)
 
 
+def autocomplete_stream(path: Path, size: int, zipf_exponent: float, seed: int = 0) -> list[str]:
+    """Queries drawn from Google autocomplete suggestions: a seed by Zipf weight of its order in
+    the file, then one of its suggestions by 1/rank in Google's order."""
+    suggestions: dict[str, list[str]] = {}
+    with open(path) as file:
+        for row in csv.DictReader(file):
+            suggestions.setdefault(row["query"], []).append(row["suggestion"])
+    seeds = list(suggestions)
+    seed_weights = 1 / np.arange(1, len(seeds) + 1) ** zipf_exponent
+    rng = np.random.default_rng(seed)
+    drawn = rng.choice(len(seeds), size=size, p=seed_weights / seed_weights.sum())
+    stream = []
+    for seed_number in drawn:
+        options = suggestions[seeds[seed_number]]
+        weights = 1 / np.arange(1, len(options) + 1)
+        stream.append(options[rng.choice(len(options), p=weights / weights.sum())])
+    return stream
+
+
+def wait_until_drained(args) -> None:
+    """Wait for the server to answer promptly: it queues requests it can't keep up with, and
+    /status waits behind them."""
+    while True:
+        start = time.time()
+        httpx.get(f"http://127.0.0.1:{args.port}/status", timeout=600).raise_for_status()
+        if time.time() - start < 1.0:
+            return
+
+
 def percentiles(latencies_ms: list[float]) -> str:
     if not latencies_ms:
         return "- / - / -"
@@ -250,7 +289,9 @@ def percentiles(latencies_ms: list[float]) -> str:
     return f"{p50:.1f} / {p95:.1f} / {p99:.1f}"
 
 
-def run_phase(args, server: subprocess.Popen, bodies: list[dict], words: list[str], rate: float) -> dict:
+def run_phase(
+    args, server: subprocess.Popen, bodies: list[dict], words: list[str], rate: float, duration: float
+) -> dict:
     base_url = f"http://127.0.0.1:{args.port}"
     cgroup = cgroup_directory(server.pid)
     stop = threading.Event()
@@ -274,7 +315,7 @@ def run_phase(args, server: subprocess.Popen, bodies: list[dict], words: list[st
                 f"{base_url}/retrieve",
                 bodies[client :: args.clients],
                 client_rate,
-                args.duration,
+                duration,
                 start_at + client / rate,
             )
             for client in range(args.clients)
@@ -290,6 +331,7 @@ def run_phase(args, server: subprocess.Popen, bodies: list[dict], words: list[st
     latencies = [latency for client in clients for latency in client.latencies_ms]
     write = writes[0] if writes else WriteResults()
     return {
+        "p95_ms": float(np.percentile(latencies, 95)) if latencies else float("inf"),
         "target_rate": rate,
         "achieved_rate": len(latencies) / elapsed,
         "sent": sent,
@@ -318,7 +360,7 @@ def print_report(phases: list[dict]) -> None:
     print("|---" * 13 + "|")
     for phase in phases:
         print(
-            f"| {phase['target_rate']:.0f} | {phase['achieved_rate']:.0f} | {phase['sent']} | {format_errors(phase['errors'])} "
+            f"| {phase['target_rate']:.0f}{' (warm-up)' if phase['warm_up'] else ''} | {phase['achieved_rate']:.0f} | {phase['sent']} | {format_errors(phase['errors'])} "
             f"| {phase['read_ms']} | {phase['write_ms']} | {phase['write_errors']} | {phase['documents_written']} "
             f"| {phase['commits_seen']} | {phase['peak_rss_mb']:.0f} | {phase['peak_cgroup_mb']:.0f} "
             f"| {phase['disk_reads']} | {phase['reads_per_query']:.1f} |"
@@ -328,12 +370,18 @@ def print_report(phases: list[dict]) -> None:
 def parse_args():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("index", type=Path)
-    parser.add_argument("queries", type=Path)
+    queries = parser.add_mutually_exclusive_group(required=True)
+    queries.add_argument("--queries", type=Path, help="tantivy_eval's queries.jsonl")
+    queries.add_argument("--stream", type=Path, help="Google autocomplete suggestions: a CSV of query,suggestion")
+    parser.add_argument("--stream-size", type=int, default=120_000)
+    parser.add_argument("--zipf-exponent", type=float, default=1.0)
     parser.add_argument("--work-dir", type=Path, required=True, help="where to reflink the index to")
     parser.add_argument("--server", type=Path, default=INDEX_SERVER)
     parser.add_argument("--port", type=int, default=7711)
-    parser.add_argument("--peak-rate", type=float, default=300.0, help="production's peak, in requests a second")
-    parser.add_argument("--multiples", type=float, nargs="+", default=[1.0, 3.0, 5.0])
+    parser.add_argument("--rates", type=float, nargs="+", default=[300.0, 900.0, 1500.0], help="requests a second")
+    parser.add_argument("--warmup-queries", type=int, default=0)
+    parser.add_argument("--warmup-rate", type=float, default=100.0)
+    parser.add_argument("--stop-p95-ms", type=float, default=1000.0, help="stop the ramp after a slower phase")
     parser.add_argument("--duration", type=float, default=120.0, help="seconds per phase; commits are every 30")
     parser.add_argument("--clients", type=int, default=4, help="client processes")
     parser.add_argument("--limit", type=int, default=100)
@@ -355,29 +403,47 @@ def parse_args():
     return parser.parse_args()
 
 
+def load_queries(args) -> list[list[str]]:
+    """Each query's terms."""
+    if args.stream:
+        return [[query] for query in autocomplete_stream(args.stream, args.stream_size, args.zipf_exponent)]
+    return [json.loads(line)["terms"] for line in args.queries.read_text().splitlines()]
+
+
 def main():
     args = parse_args()
-    queries = [json.loads(line) for line in args.queries.read_text().splitlines()]
-    bodies = [{"terms": query["terms"], "limit": args.limit, **args.params} for query in queries]
-    words = sorted({term for query in queries for term in query["terms"]})
+    queries = load_queries(args)
+    bodies = [{"terms": terms, "limit": args.limit, **args.params} for terms in queries]
+    words = sorted({word for terms in queries for term in terms for word in term.split()})
     index = args.work_dir / "index"
     if index.exists():
         shutil.rmtree(index)
     args.work_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["cp", "-r", "--reflink=always", str(args.index), str(index)], check=True)
 
+    steps = [(args.warmup_rate, args.warmup_queries / args.warmup_rate)] if args.warmup_queries else []
+    steps += [(rate, args.duration) for rate in args.rates]
     phases = []
     server = None
-    for multiple in args.multiples:
+    offset = 0
+    for number, (rate, duration) in enumerate(steps):
         if server is None or args.cold:
             if server is not None:
                 stop_server(server)
             if args.cold:
                 evict_from_page_cache(index)
             server = start_server(args, index)
-        phase = run_phase(args, server, bodies, words, args.peak_rate * multiple)
+        num_requests = int(rate * duration)
+        phase_bodies = [bodies[(offset + step) % len(bodies)] for step in range(num_requests)]
+        offset += num_requests
+        phase = run_phase(args, server, phase_bodies, words, rate, duration)
+        phase["warm_up"] = bool(args.warmup_queries) and number == 0
         print(json.dumps(phase), file=sys.stderr)
         phases.append(phase)
+        wait_until_drained(args)
+        past_the_knee = phase["p95_ms"] > args.stop_p95_ms or sum(phase["errors"].values()) > 0
+        if past_the_knee and not phase["warm_up"]:
+            break
     stop_server(server)
     shutil.rmtree(index)
     print_report(phases)
