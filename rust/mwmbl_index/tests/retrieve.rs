@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use mwmbl_index::copies::StoredCopy;
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
-use mwmbl_index::schema::{IndexFields, create_index, open_index};
+use mwmbl_index::schema::{IndexFields, create_index, open_index, open_index_for_random_reads};
 use mwmbl_index::server::{IncomingCopy, IndexServer};
 use serde_json::{Value, json};
 use tantivy::Term;
@@ -219,5 +219,21 @@ fn a_line_that_is_not_a_query_fails() -> anyhow::Result<()> {
     );
 
     assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn an_index_mapped_for_random_reads_retrieves_the_same() -> anyhow::Result<()> {
+    let (directory, retriever) = index_of(&[
+        ("https://a.com/", "Apple", "Fruit"),
+        ("https://b.com/", "Banana", "Apple bread"),
+    ])?;
+    let random = Retriever::new(&open_index_for_random_reads(directory.path())?)?;
+
+    let expected = urls(&retriever, "apple", RetrievalParams::default())?;
+    let actual = urls(&random, "apple", RetrievalParams::default())?;
+
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 2);
     Ok(())
 }

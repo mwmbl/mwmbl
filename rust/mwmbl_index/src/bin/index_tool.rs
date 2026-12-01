@@ -43,7 +43,7 @@ use mwmbl_index::dump::{cat_index, verify_dump};
 use mwmbl_index::fetch::fetch;
 use mwmbl_index::load::{LoadOptions, LoadSummary, load};
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
-use mwmbl_index::schema::open_index;
+use mwmbl_index::schema::{open_index, open_index_for_random_reads};
 
 const OUTPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -101,6 +101,9 @@ enum Command {
         output: Output,
         #[arg(long, default_value_t = 2)]
         threads: usize,
+        /// Map the index for random access, without readahead.
+        #[arg(long)]
+        random_reads: bool,
     },
 }
 
@@ -149,8 +152,14 @@ fn main() -> anyhow::Result<()> {
             params,
             output: output_mode,
             threads,
+            random_reads,
         } => {
-            let retriever = Retriever::new(&open_index(&directory)?)?;
+            let index = if random_reads {
+                open_index_for_random_reads(&directory)?
+            } else {
+                open_index(&directory)?
+            };
+            let retriever = Retriever::new(&index)?;
             let input = std::fs::File::open(&queries)
                 .with_context(|| format!("Could not open {}", queries.display()))?;
             rayon::ThreadPoolBuilder::new()

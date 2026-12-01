@@ -43,7 +43,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use mwmbl_index::retrieve::{RetrievalParams, RetrievedDocument};
-use mwmbl_index::schema::open_index;
+use mwmbl_index::schema::{open_index, open_index_for_random_reads};
 use mwmbl_index::server::{IncomingCopy, IndexServer, IndexedUrl};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -64,6 +64,9 @@ struct Cli {
     threads: usize,
     #[arg(long, default_value_t = 1024)]
     heap_mb: usize,
+    /// Map the index for random access, without readahead.
+    #[arg(long)]
+    random_reads: bool,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +177,11 @@ async fn commit_periodically(server: Shared, period: Duration) -> anyhow::Error 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let opened = open_index(&cli.directory)?;
+    let opened = if cli.random_reads {
+        open_index_for_random_reads(&cli.directory)?
+    } else {
+        open_index(&cli.directory)?
+    };
     let heap_bytes = cli
         .heap_mb
         .checked_mul(1024 * 1024)

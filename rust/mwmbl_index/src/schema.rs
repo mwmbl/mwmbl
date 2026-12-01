@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use mwmbl_core::blacklist::domain_and_parents;
+use tantivy::directory::{Advice, MmapDirectory};
 use tantivy::merge_policy::{LogMergePolicy, MergeCandidate, MergePolicy};
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, JsonObjectOptions, STORED, STRING, Schema,
@@ -113,6 +114,21 @@ pub fn create_index(directory: &Path) -> anyhow::Result<Index> {
 /// Fails if there is no index there.
 pub fn open_index(directory: &Path) -> anyhow::Result<Index> {
     let index = Index::open_in_dir(directory)
+        .with_context(|| format!("Could not open the index in {}", directory.display()))?;
+    register_tokenizer(&index);
+    Ok(index)
+}
+
+/// The index in `directory`, its files mapped for random access: a page fault reads that
+/// page alone, rather than the readahead around it that suits sequential reads.
+///
+/// # Errors
+///
+/// Fails if there is no index there.
+pub fn open_index_for_random_reads(directory: &Path) -> anyhow::Result<Index> {
+    let mapped = MmapDirectory::open_with_madvice(directory, Advice::Random)
+        .with_context(|| format!("Could not open {}", directory.display()))?;
+    let index = Index::open(mapped)
         .with_context(|| format!("Could not open the index in {}", directory.display()))?;
     register_tokenizer(&index);
     Ok(index)
