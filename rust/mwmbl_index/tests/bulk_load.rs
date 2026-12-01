@@ -7,6 +7,7 @@ use mwmbl_core::index::{pack_page, prepare_url_for_tokenizing};
 use mwmbl_core::tokenizer::tokenize;
 use mwmbl_index::copies::{StoredCopy, merge_copies};
 use mwmbl_index::dump::{CatSummary, Checksum, cat_index, verify_dump};
+use mwmbl_index::layout::Layout;
 use mwmbl_index::load::{LoadOptions, load};
 use mwmbl_index::schema::{IndexFields, open_index};
 use mwmbl_index::tokenizer::{mwmbl_analyzer, mwmbl_url_analyzer};
@@ -222,6 +223,7 @@ fn options() -> LoadOptions {
     LoadOptions {
         num_threads: 1,
         heap_bytes: 50_000_000,
+        layout: Layout::Fields,
     }
 }
 

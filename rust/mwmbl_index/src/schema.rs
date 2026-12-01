@@ -136,7 +136,7 @@ pub fn open_index_for_random_reads(directory: &Path) -> anyhow::Result<Index> {
 
 /// Tantivy stores only a tokenizer's name, so the tokenizers have to be registered each time
 /// the index is opened.
-fn register_tokenizer(index: &Index) {
+pub(crate) fn register_tokenizer(index: &Index) {
     index
         .tokenizers()
         .register(TOKENIZER_NAME, mwmbl_analyzer());

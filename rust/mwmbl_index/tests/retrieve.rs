@@ -1,6 +1,8 @@
 use std::io::Cursor;
 
 use mwmbl_index::copies::StoredCopy;
+use mwmbl_index::layout::Layout;
+use mwmbl_index::load::{LoadOptions, load, merge_segments};
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
 use mwmbl_index::schema::{IndexFields, create_index, open_index, open_index_for_random_reads};
 use mwmbl_index::server::{IncomingCopy, IndexServer};
@@ -235,5 +237,102 @@ fn an_index_mapped_for_random_reads_retrieves_the_same() -> anyhow::Result<()> {
 
     assert_eq!(actual, expected);
     assert_eq!(actual.len(), 2);
+    Ok(())
+}
+
+fn load_lines(layout: Layout, lines: &[(&str, &str, &str)]) -> anyhow::Result<TempDir> {
+    let directory = TempDir::new()?;
+    let input = lines
+        .iter()
+        .map(|&(url, title, extract)| {
+            format!("{url}\t{}", json!({"title": title, "extract": extract}))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let options = LoadOptions {
+        num_threads: 1,
+        heap_bytes: 20_000_000,
+        layout,
+    };
+    load(Cursor::new(input), directory.path(), &options, |_| Ok(()))?;
+    Ok(directory)
+}
+
+#[test]
+fn a_combined_layout_searches_the_title_url_and_extract_as_one_field() -> anyhow::Result<()> {
+    let directory = load_lines(
+        Layout::Combined,
+        &[
+            ("https://apple.com/", "Phones", "Computers"),
+            ("https://b.com/banana", "Fruit", "Yellow"),
+            ("https://c.com/", "Cherry", "Red fruit"),
+        ],
+    )?;
+    let retriever = Retriever::new(&open_index(directory.path())?)?;
+    let params = RetrievalParams::default();
+
+    assert_eq!(urls(&retriever, "apple", params)?, ["https://apple.com/"]);
+    assert_eq!(
+        urls(&retriever, "banana", params)?,
+        ["https://b.com/banana"]
+    );
+    assert_eq!(
+        urls(&retriever, "computers", params)?,
+        ["https://apple.com/"]
+    );
+    let fruit = retriever.retrieve(&["fruit".to_owned()], 10, &params)?;
+    let mut titles: Vec<&str> = fruit
+        .iter()
+        .map(|document| document.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles,
+        ["Cherry", "Fruit"],
+        "titles are stored, though not searched apart"
+    );
+    Ok(())
+}
+
+#[test]
+fn merging_leaves_one_segment_that_retrieves_the_same() -> anyhow::Result<()> {
+    let directory = TempDir::new()?;
+    let index = create_index(directory.path())?;
+    let server = IndexServer::new(&index, 1, 20_000_000)?;
+    for url in ["https://a.com/", "https://b.com/", "https://c.com/"] {
+        let copy = StoredCopy {
+            title: "Apple".to_owned(),
+            extract: String::new(),
+            user_ids: vec![1],
+            last_crawled: Some(100),
+            source: None,
+        };
+        let incoming = IncomingCopy {
+            url: url.to_owned(),
+            copy,
+        };
+        server.index(vec![incoming], None)?;
+        server.commit()?;
+    }
+    drop(server);
+    let mut before = urls(
+        &Retriever::new(&index)?,
+        "apple",
+        RetrievalParams::default(),
+    )?;
+    assert_eq!(index.searchable_segment_ids()?.len(), 3);
+
+    merge_segments(&index, 1)?;
+
+    let reopened = open_index(directory.path())?;
+    assert_eq!(reopened.searchable_segment_ids()?.len(), 1);
+    let mut after = urls(
+        &Retriever::new(&reopened)?,
+        "apple",
+        RetrievalParams::default(),
+    )?;
+    before.sort();
+    after.sort();
+    assert_eq!(after, before);
     Ok(())
 }

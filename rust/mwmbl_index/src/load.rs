@@ -8,15 +8,18 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use tantivy::IndexWriter;
+use tantivy::{Index, IndexWriter};
 
 use crate::copies::{StoredCopy, merge_copies};
-use crate::schema::{IndexFields, create_index, set_merge_policy, to_document};
+use crate::layout::{DocumentBuilder, Layout};
+use crate::schema::set_merge_policy;
 
-/// How many threads tantivy indexes with, and the memory they share.
+/// How many threads tantivy indexes with, the memory they share, and the index's layout.
 pub struct LoadOptions {
     pub num_threads: usize,
     pub heap_bytes: usize,
+    /// Production's unless measuring another.
+    pub layout: Layout,
 }
 
 /// What `load` read and added.
@@ -43,8 +46,8 @@ pub fn load(
     options: &LoadOptions,
     verify: impl FnOnce(&LoadSummary) -> anyhow::Result<()>,
 ) -> anyhow::Result<LoadSummary> {
-    let index = create_index(directory)?;
-    let fields = IndexFields::from_schema(&index.schema())?;
+    let index = options.layout.create_index(directory)?;
+    let builder = options.layout.document_builder(&index.schema())?;
     let mut writer: IndexWriter =
         index.writer_with_num_threads(options.num_threads, options.heap_bytes)?;
     set_merge_policy(&writer);
@@ -70,13 +73,13 @@ pub fn load(
             _ => {
                 if let Some((previous_url, copies)) = current.replace((url.to_owned(), vec![copy]))
                 {
-                    add_url(&writer, fields, &previous_url, copies, &mut summary)?;
+                    add_url(&writer, &builder, &previous_url, copies, &mut summary)?;
                 }
             }
         }
     }
     if let Some((url, copies)) = current {
-        add_url(&writer, fields, &url, copies, &mut summary)?;
+        add_url(&writer, &builder, &url, copies, &mut summary)?;
     }
     verify(&summary)?;
     writer.commit()?;
@@ -94,7 +97,7 @@ fn parse_line(line: &str) -> anyhow::Result<(&str, StoredCopy)> {
 
 fn add_url(
     writer: &IndexWriter,
-    fields: IndexFields,
+    builder: &DocumentBuilder,
     url: &str,
     copies: Vec<StoredCopy>,
     summary: &mut LoadSummary,
@@ -102,7 +105,7 @@ fn add_url(
     let Some(copy) = merge_copies(copies) else {
         return Ok(());
     };
-    let document = match to_document(fields, url, &copy) {
+    let document = match builder.document(url, &copy) {
         Ok(document) => document,
         Err(error) => {
             eprintln!("Skipping {url:?}: {error}");
@@ -112,5 +115,23 @@ fn add_url(
     };
     writer.add_document(document)?;
     summary.urls += 1;
+    Ok(())
+}
+
+/// Merges all of `index`'s segments into one, and deletes the files they leave behind.
+///
+/// # Errors
+///
+/// Fails if another writer holds the index, or if tantivy can't merge.
+pub fn merge_segments(index: &Index, num_threads: usize) -> anyhow::Result<()> {
+    // The merge's memory is its own; the writer's heap only buffers new documents.
+    let mut writer: IndexWriter = index.writer_with_num_threads(num_threads, 50_000_000)?;
+    let segments = index.searchable_segment_ids()?;
+    if segments.len() > 1 {
+        writer.merge(&segments).wait()?;
+    }
+    writer.wait_merging_threads()?;
+    let writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    writer.garbage_collect_files().wait()?;
     Ok(())
 }

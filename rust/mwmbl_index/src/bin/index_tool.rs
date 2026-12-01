@@ -36,12 +36,14 @@
 use std::io::{self, BufReader, BufWriter, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use mwmbl_index::dump::{cat_index, verify_dump};
 use mwmbl_index::fetch::fetch;
-use mwmbl_index::load::{LoadOptions, LoadSummary, load};
+use mwmbl_index::layout::Layout;
+use mwmbl_index::load::{LoadOptions, LoadSummary, load, merge_segments};
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
 use mwmbl_index::schema::{open_index, open_index_for_random_reads};
 
@@ -74,18 +76,12 @@ enum Command {
         max_pages: Option<u64>,
     },
     /// Build a new index from `cat`'s lines, sorted by URL, on stdin.
-    Load {
+    Load(LoadArgs),
+    /// Merge all of an index's segments into one.
+    Merge {
         directory: PathBuf,
-        /// The dump's manifest.
-        #[arg(long)]
-        manifest: PathBuf,
-        /// The file `cat --summary-out` wrote.
-        #[arg(long)]
-        cat_summary: PathBuf,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 2)]
         threads: usize,
-        #[arg(long, default_value_t = 2048)]
-        heap_mb: usize,
     },
     /// Retrieve for each `{"query", "terms"}` line of a file, and print a `{"query",
     /// "results"}` line for each.
@@ -107,6 +103,28 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct LoadArgs {
+    directory: PathBuf,
+    /// The dump's manifest.
+    #[arg(long, required_unless_present = "unverified_experiment")]
+    manifest: Option<PathBuf>,
+    /// The file `cat --summary-out` wrote.
+    #[arg(long, required_unless_present = "unverified_experiment")]
+    cat_summary: Option<PathBuf>,
+    /// Commit without checking the input against a dump, to build an index of part of one
+    /// for an experiment. Never for an index that will be served.
+    #[arg(long, conflicts_with_all = ["manifest", "cat_summary"])]
+    unverified_experiment: bool,
+    /// The layout of the index: anything but production's is an experiment.
+    #[arg(long, value_enum, default_value_t = Layout::Fields)]
+    layout: Layout,
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    #[arg(long, default_value_t = 2048)]
+    heap_mb: usize,
+}
+
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Fetch { url, concurrency } => {
@@ -124,25 +142,11 @@ fn main() -> anyhow::Result<()> {
             }
             None => cat(io::stdin(), summary_out.as_deref(), max_pages),
         },
-        Command::Load {
-            directory,
-            manifest,
-            cat_summary,
-            threads,
-            heap_mb,
-        } => {
-            std::fs::create_dir_all(&directory)
-                .with_context(|| format!("Could not create {}", directory.display()))?;
-            let options = LoadOptions {
-                num_threads: threads,
-                heap_bytes: heap_mb
-                    .checked_mul(1024 * 1024)
-                    .context("--heap-mb is too big")?,
-            };
-            let verify =
-                |summary: &LoadSummary| verify_dump(&manifest, &cat_summary, summary.copies);
-            let summary = load(io::stdin().lock(), &directory, &options, verify)?;
-            eprintln!("{summary:?}");
+        Command::Load(args) => load_command(&args),
+        Command::Merge { directory, threads } => {
+            let started = Instant::now();
+            merge_segments(&open_index(&directory)?, threads)?;
+            eprintln!("Merged in {:.0} s", started.elapsed().as_secs_f64());
             Ok(())
         }
         Command::Retrieve {
@@ -177,6 +181,34 @@ fn main() -> anyhow::Result<()> {
                 })
         }
     }
+}
+
+fn load_command(args: &LoadArgs) -> anyhow::Result<()> {
+    let directory = &args.directory;
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("Could not create {}", directory.display()))?;
+    let options = LoadOptions {
+        num_threads: args.threads,
+        heap_bytes: args
+            .heap_mb
+            .checked_mul(1024 * 1024)
+            .context("--heap-mb is too big")?,
+        layout: args.layout,
+    };
+    let verify = |summary: &LoadSummary| {
+        if args.unverified_experiment {
+            eprintln!("Not checked against a dump: this index is for experiments only");
+            return Ok(());
+        }
+        let (Some(manifest), Some(cat_summary)) = (&args.manifest, &args.cat_summary) else {
+            bail!("A load is checked against --manifest and --cat-summary");
+        };
+        verify_dump(manifest, cat_summary, summary.copies)
+    };
+    let started = Instant::now();
+    let summary = load(io::stdin().lock(), directory, &options, verify)?;
+    eprintln!("{summary:?} in {:.0} s", started.elapsed().as_secs_f64());
+    Ok(())
 }
 
 fn cat(

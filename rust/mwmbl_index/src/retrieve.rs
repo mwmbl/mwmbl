@@ -2,17 +2,17 @@
 //! OR, with optional per-field weights and phrase matches for tuning retrieval.
 
 use std::io::{BufRead, Write};
+use std::time::Instant;
 
 use anyhow::{Context, bail};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
-use tantivy::schema::{Field, IndexRecordOption, Value};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
 use tantivy::tokenizer::TokenStream;
 use tantivy::{DocAddress, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
 
-use crate::schema::IndexFields;
 use crate::tokenizer::mwmbl_analyzer;
 
 /// The most documents one retrieval returns.
@@ -61,8 +61,72 @@ pub struct RetrievedDocument {
 
 /// Searches the committed documents of an index.
 pub struct Retriever {
-    pub(crate) fields: IndexFields,
+    fields: RetrievalFields,
     pub(crate) reader: IndexReader,
+}
+
+/// The fields a retrieval reads. It searches whichever of the title, URL tokens, extract and
+/// the experimental combined `text` the schema indexes, so it also reads the layouts in
+/// [`crate::layout`].
+struct RetrievalFields {
+    url: Field,
+    title: Field,
+    extract: Field,
+    last_crawled: Field,
+    source: Field,
+    searched: Vec<(Field, SearchedField)>,
+}
+
+#[derive(Clone, Copy)]
+enum SearchedField {
+    Title,
+    UrlTokens,
+    Extract,
+    /// The title, URL tokens and extract in one field, which can't be weighed apart.
+    Combined,
+}
+
+impl RetrievalFields {
+    fn from_schema(schema: &Schema) -> anyhow::Result<Self> {
+        let candidates = [
+            ("title", SearchedField::Title),
+            ("url_tokens", SearchedField::UrlTokens),
+            ("extract", SearchedField::Extract),
+            ("text", SearchedField::Combined),
+        ];
+        let searched: Vec<(Field, SearchedField)> = candidates
+            .into_iter()
+            .filter_map(|(name, kind)| {
+                let field = schema.get_field(name).ok()?;
+                schema
+                    .get_field_entry(field)
+                    .is_indexed()
+                    .then_some((field, kind))
+            })
+            .collect();
+        if searched.is_empty() {
+            bail!("The schema has no searched text field");
+        }
+        Ok(RetrievalFields {
+            url: schema.get_field("url")?,
+            title: schema.get_field("title")?,
+            extract: schema.get_field("extract")?,
+            last_crawled: schema.get_field("last_crawled")?,
+            source: schema.get_field("source")?,
+            searched,
+        })
+    }
+}
+
+impl SearchedField {
+    fn boost(self, params: &RetrievalParams) -> f32 {
+        match self {
+            SearchedField::Title => params.title_boost,
+            SearchedField::UrlTokens => params.url_boost,
+            SearchedField::Extract => params.extract_boost,
+            SearchedField::Combined => 1.0,
+        }
+    }
 }
 
 impl Retriever {
@@ -70,9 +134,9 @@ impl Retriever {
     ///
     /// # Errors
     ///
-    /// Fails if the index can't be read, or its schema lacks a field.
+    /// Fails if the index can't be read, or its schema lacks a field or has nothing to search.
     pub fn new(index: &Index) -> anyhow::Result<Self> {
-        let fields = IndexFields::from_schema(&index.schema())?;
+        let fields = RetrievalFields::from_schema(&index.schema())?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -163,13 +227,9 @@ impl Retriever {
     /// Each token in each weighted field, and each adjacent pair of tokens as a phrase, all
     /// optional, so a document's score is the sum of the weighted BM25 of what it matches.
     fn query(&self, tokens: &[String], params: &RetrievalParams) -> BooleanQuery {
-        let weighted_fields = [
-            (self.fields.title, params.title_boost),
-            (self.fields.url_tokens, params.url_boost),
-            (self.fields.extract, params.extract_boost),
-        ];
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for (field, boost) in weighted_fields {
+        for &(field, kind) in &self.fields.searched {
+            let boost = kind.boost(params);
             if boost <= 0.0 {
                 continue;
             }
@@ -246,11 +306,13 @@ enum Results {
 #[derive(Serialize)]
 struct ResultsLine<'a> {
     query: &'a str,
+    /// How long the retrieval took, for measuring latency.
+    elapsed_ms: f64,
     results: Results,
 }
 
 /// Retrieves for each `{"query", "terms"}` line of `input`, and writes a `{"query",
-/// "results"}` line for each to `output`, in the same order, each result as `output_mode`
+/// "elapsed_ms", "results"}` line for each to `output`, in the same order, each result as `output_mode`
 /// says.
 ///
 /// # Errors
@@ -275,11 +337,16 @@ pub fn retrieve_queries(
         .collect::<anyhow::Result<Vec<QueryLine>>>()?;
     let query_results = queries
         .par_iter()
-        .map(|query| results(retriever, &query.terms, limit, params, output_mode))
+        .map(|query| {
+            let started = Instant::now();
+            let results = results(retriever, &query.terms, limit, params, output_mode)?;
+            Ok((started.elapsed().as_secs_f64() * 1000.0, results))
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for (query, results) in queries.iter().zip(query_results) {
+    for (query, (elapsed_ms, results)) in queries.iter().zip(query_results) {
         let line = ResultsLine {
             query: &query.query,
+            elapsed_ms,
             results,
         };
         serde_json::to_writer(&mut output, &line)?;
