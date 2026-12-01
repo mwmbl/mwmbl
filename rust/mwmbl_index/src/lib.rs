@@ -23,4 +23,5 @@ pub mod load;
 pub mod retrieve;
 pub mod schema;
 pub mod server;
+pub mod term_stats;
 pub mod tokenizer;

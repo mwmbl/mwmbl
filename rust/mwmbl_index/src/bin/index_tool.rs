@@ -46,6 +46,7 @@ use mwmbl_index::layout::Layout;
 use mwmbl_index::load::{LoadOptions, LoadSummary, load, merge_segments};
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
 use mwmbl_index::schema::{open_index, open_index_for_random_reads};
+use mwmbl_index::term_stats::term_stats;
 
 const OUTPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -77,6 +78,14 @@ enum Command {
     },
     /// Build a new index from `cat`'s lines, sorted by URL, on stdin.
     Load(LoadArgs),
+    /// Print, as JSON, each field's terms by band of document frequency, and the document
+    /// frequency of each token of a file of `{"query", "terms"}` lines.
+    TermStats {
+        directory: PathBuf,
+        queries: PathBuf,
+        #[arg(long, num_args = 1.., default_values_t = ["title".to_owned(), "url_tokens".to_owned(), "extract".to_owned()])]
+        fields: Vec<String>,
+    },
     /// Merge all of an index's segments into one.
     Merge {
         directory: PathBuf,
@@ -143,6 +152,18 @@ fn main() -> anyhow::Result<()> {
             None => cat(io::stdin(), summary_out.as_deref(), max_pages),
         },
         Command::Load(args) => load_command(&args),
+        Command::TermStats {
+            directory,
+            queries,
+            fields,
+        } => {
+            let input = std::fs::File::open(&queries)
+                .with_context(|| format!("Could not open {}", queries.display()))?;
+            let names: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let stats = term_stats(&open_index(&directory)?, &names, BufReader::new(input))?;
+            serde_json::to_writer(io::stdout().lock(), &stats)?;
+            Ok(())
+        }
         Command::Merge { directory, threads } => {
             let started = Instant::now();
             merge_segments(&open_index(&directory)?, threads)?;

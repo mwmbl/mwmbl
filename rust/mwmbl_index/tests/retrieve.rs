@@ -1,11 +1,14 @@
 use std::io::Cursor;
 
+use anyhow::Context;
+
 use mwmbl_index::copies::StoredCopy;
 use mwmbl_index::layout::Layout;
 use mwmbl_index::load::{LoadOptions, load, merge_segments};
 use mwmbl_index::retrieve::{Output, RetrievalParams, Retriever, retrieve_queries};
 use mwmbl_index::schema::{IndexFields, create_index, open_index, open_index_for_random_reads};
 use mwmbl_index::server::{IncomingCopy, IndexServer};
+use mwmbl_index::term_stats::{BAND_UPPER_BOUNDS, band_of, term_stats};
 use serde_json::{Value, json};
 use tantivy::Term;
 use tantivy::collector::TopDocs;
@@ -335,4 +338,63 @@ fn merging_leaves_one_segment_that_retrieves_the_same() -> anyhow::Result<()> {
     after.sort();
     assert_eq!(after, before);
     Ok(())
+}
+
+#[test]
+fn term_stats_count_terms_by_document_frequency_over_every_segment() -> anyhow::Result<()> {
+    let directory = TempDir::new()?;
+    let index = create_index(directory.path())?;
+    let server = IndexServer::new(&index, 1, 20_000_000)?;
+    // "apple" is in three documents in two segments, "banana" in one, "cherry" in two.
+    for pages in [
+        vec![
+            ("https://a.com/", "apple banana"),
+            ("https://b.com/", "apple cherry"),
+        ],
+        vec![("https://c.com/", "apple cherry")],
+    ] {
+        let incoming = pages
+            .into_iter()
+            .map(|(url, title)| IncomingCopy {
+                url: url.to_owned(),
+                copy: StoredCopy {
+                    title: title.to_owned(),
+                    extract: String::new(),
+                    user_ids: vec![1],
+                    last_crawled: Some(100),
+                    source: None,
+                },
+            })
+            .collect();
+        server.index(incoming, None)?;
+        server.commit()?;
+    }
+    drop(server);
+    let queries = "{\"query\": \"apple pie\", \"terms\": [\"Apple\", \"pie\"]}\n";
+
+    let stats = term_stats(&index, &["title"], Cursor::new(queries))?;
+
+    let title = stats.first().context("one field")?;
+    let terms: Vec<u64> = title.bands.iter().map(|band| band.terms).collect();
+    assert_eq!(terms, [1, 1, 1, 0, 0, 0, 0, 0]);
+    let entries: Vec<u64> = title
+        .bands
+        .iter()
+        .map(|band| band.segment_entries)
+        .collect();
+    assert_eq!(entries, [1, 2, 2, 0, 0, 0, 0, 0]);
+    assert_eq!(title.query_terms.get("apple"), Some(&3));
+    assert_eq!(title.query_terms.get("pie"), Some(&0));
+    assert!(title.dictionary_bytes > 0);
+    Ok(())
+}
+
+#[test]
+fn document_frequencies_fall_in_bands() {
+    assert_eq!(band_of(1), 0);
+    assert_eq!(band_of(2), 1);
+    assert_eq!(band_of(5), 2);
+    assert_eq!(band_of(6), 3);
+    assert_eq!(band_of(10_000), 6);
+    assert_eq!(band_of(10_001), BAND_UPPER_BOUNDS.len());
 }
