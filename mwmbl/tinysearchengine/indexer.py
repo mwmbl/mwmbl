@@ -60,6 +60,12 @@ UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.EINVAL, errno.ENOLCK, errno.ENOSYS, e
 _page_locking_supported = True
 
 
+def key_page_index(key: str, num_pages: int) -> int:
+    """The page of an index of num_pages pages that holds key's documents."""
+    key_hash = mmh3.hash(key, signed=False)
+    return key_hash % num_pages
+
+
 def _set_page_lock(fileno: int, lock_type: int, start: int, length: int):
     fcntl.fcntl(fileno, F_OFD_SETLKW, struct.pack(_FLOCK_STRUCT, lock_type, os.SEEK_SET, start, length, 0))
 
@@ -341,8 +347,7 @@ class TinyIndex(Generic[T]):
             return []
 
     def get_key_page_index(self, key) -> int:
-        key_hash = mmh3.hash(key, signed=False)
-        return key_hash % self.num_pages
+        return key_page_index(key, self.num_pages)
 
     @contextmanager
     def _locked_page(self, i: int):
