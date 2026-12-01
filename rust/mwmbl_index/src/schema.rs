@@ -85,9 +85,10 @@ pub fn build_schema() -> Schema {
     builder.add_text_field("extract", searched.set_stored());
     // FAST is a column per document, for scoring, sorting and range filters. INDEXED is a
     // term index, for finding the documents with one value cheaply. A crawl time is only
-    // ever scored or compared, but deleting or filtering by one source needs its term.
+    // ever scored or compared. Nearly every document has no source, so it is no use as a
+    // ranking feature, but deleting or searching within one source needs its term.
     builder.add_i64_field("last_crawled", FAST | STORED);
-    builder.add_i64_field("source", INDEXED | FAST | STORED);
+    builder.add_i64_field("source", INDEXED | STORED);
     builder.add_i64_field("user_ids", STORED);
     builder.add_json_field("attrs", attrs);
     builder.build()
