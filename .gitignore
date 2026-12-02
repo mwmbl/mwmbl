@@ -240,4 +240,4 @@ vendor/
 dump.rdb
 
 # Crawler benchmarks
-benchmark-*.csv
+benchmark-*.csvdevdata/tinyindex_capacity/
