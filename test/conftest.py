@@ -12,18 +12,15 @@ accidental sync calls leaking into async paths.
 """
 
 import os
-from typing import NamedTuple
+from typing import Iterator
 
 import pytest
 from django.conf import settings
 from django_redis import get_redis_connection
 
 from mwmbl.apps import create_index
-from mwmbl.main import IndexServerProcess
+from mwmbl.main import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, TinyIndex
-
-INDEX_SERVER_NUM_PAGES = 64
-INDEX_SERVER_PAGE_SIZE = 4096
 
 
 def pytest_sessionstart(session):
@@ -72,19 +69,14 @@ def redis_cache(settings):
     connection.flushdb()
 
 
-class IndexServer(NamedTuple):
-    socket_path: str
-    index_path: str
-    """Served as "main"."""
-
-
 @pytest.fixture
-def index_server(tmp_path):
-    """The Rust index server on a new index, started as mwmbl.main starts it."""
+def index_server(tmp_path) -> Iterator[tuple[str, str]]:
+    """The socket and index paths of the Rust index server on a new index, started as
+    mwmbl.main starts it."""
     index_path = str(tmp_path / "index.tinysearch")
     socket_path = str(tmp_path / "index.sock")
-    TinyIndex.create(Document, index_path, num_pages=INDEX_SERVER_NUM_PAGES, page_size=INDEX_SERVER_PAGE_SIZE)
-    process = IndexServerProcess(socket_path, [("main", index_path)], 2)
-    yield IndexServer(socket_path, index_path)
-    process.stop(10)
-    assert process.process.exitcode == 0
+    TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
+    server = IndexServer(socket_path, index_path, 2)
+    yield socket_path, index_path
+    server.stop(10)
+    assert server.process.returncode == 0

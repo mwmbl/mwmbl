@@ -3,12 +3,12 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mwmbl_core::blacklist_providers::{BuiltInRulesBlacklistProvider, StaticBlacklistProvider};
-use mwmbl_core::index::{pack_page, read_index_page, write_index_page};
+use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
+use mwmbl_core::index::pack_page;
 use mwmbl_core::indexer::{
-    Document, DocumentSource, DocumentState, IndexMode, PageItem, TinyIndex, create_index,
+    Document, DocumentSource, DocumentState, IndexMode, PageItem, Removal, TinyIndex, create_index,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 #[test]
 fn state_and_source_are_their_integer_values_as_the_server_has_them() {
@@ -148,7 +148,7 @@ impl Drop for ScratchIndex {
 }
 
 #[tokio::test]
-async fn copies_of_a_url_merge_their_history_and_a_later_title_is_dropped() {
+async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
     let scratch = ScratchIndex::new(8);
     let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
     let page = index.get_key_page_index("rust");
@@ -172,48 +172,23 @@ async fn copies_of_a_url_merge_their_history_and_a_later_title_is_dropped() {
     let combined = index.retrieve("rust").await.unwrap();
 
     let urls: Vec<&str> = combined.iter().map(Document::url).collect();
-    assert_eq!(
-        urls,
-        ["https://rust-lang.org/", "https://other.example/rust"]
-    );
-    // The incoming copy ranks first, so its author goes last. The copy with the same title
-    // and another URL is dropped, its history with it.
-    let rust = combined.first().unwrap();
-    assert_eq!(rust.last_crawled(), Some(20));
-    assert_eq!(rust.user_ids(), Some(&vec![1, 2]));
+    assert_eq!(urls.len(), 2, "{urls:?}");
+    assert!(urls.contains(&"https://other.example/rust"), "{urls:?}");
+    // Which URL keeps the title depends on hash order, but either way it carries the
+    // history of all three copies, oldest crawl first.
+    let rust = combined.iter().find(|doc| doc.title() == "Rust").unwrap();
+    assert_eq!(rust.last_crawled(), Some(30));
+    assert_eq!(rust.user_ids(), Some(&vec![1, 2, 3]));
     assert!(
         combined
             .iter()
             .all(|doc| matches!(doc.state(), Some(DocumentState::SyncedWithMainIndex)))
     );
-    let other = combined.get(1).unwrap();
+    let other = combined.iter().find(|doc| doc.title() == "Other").unwrap();
     assert_eq!(
         (other.last_crawled(), other.user_ids()),
         (Some(5), Some(&vec![4]))
     );
-}
-
-#[tokio::test]
-async fn a_url_is_blacklisted_by_the_domain_python_finds_in_it() {
-    let scratch = ScratchIndex::new(64);
-    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
-    let urls = [
-        "not a url",
-        "https://www.rust-lang.org/",
-        "http://192.168.1.1/admin",
-        "https://porn site.com/",
-        "http://pornhub.com:99999/",
-    ];
-    let documents = urls.map(|url| document("Rust", url, 1, 1));
-
-    let indexed = index
-        .index_documents(documents, &BuiltInRulesBlacklistProvider::new())
-        .await
-        .unwrap();
-
-    let mut stored: Vec<&str> = indexed.stored_urls().iter().map(String::as_str).collect();
-    stored.sort_unstable();
-    assert_eq!(stored, ["https://www.rust-lang.org/", "not a url"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -238,48 +213,6 @@ async fn concurrent_writes_to_one_page_lose_no_documents() {
 
     let stored = index.retrieve("rust").await.unwrap();
     assert_eq!(stored.len(), 20);
-}
-
-#[tokio::test]
-async fn a_newer_builds_page_items_survive_a_merge() {
-    let scratch = ScratchIndex::new(4);
-    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
-    let page = index.get_key_page_index("rust");
-    let offset = u64::try_from((page + 1) * 4096).unwrap();
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&scratch.path)
-        .unwrap();
-    // A state and a source this build doesn't know, and a field after them.
-    let newer = json!([[
-        "New",
-        "https://new.example/",
-        "ext",
-        null,
-        "rust",
-        99,
-        null,
-        null,
-        98,
-        "x"
-    ]]);
-    write_index_page(&file, offset, 4096, newer.as_array().unwrap()).unwrap();
-
-    let doc = document("Rust", "https://rust-lang.org/", 1, 1);
-    index
-        .index_pages(HashMap::from([(page, vec![doc])]), None)
-        .await
-        .unwrap();
-
-    let stored: Vec<Value> = read_index_page(&file, offset, 4096, None).unwrap();
-    assert_eq!(stored.len(), 2, "{stored:?}");
-    let kept = stored.iter().find(|item| item[0] == "New").unwrap();
-    assert_eq!(
-        (&kept[5], &kept[8], &kept[9]),
-        (&json!(99), &json!(98), &json!("x"))
-    );
-    assert_eq!(kept.as_array().unwrap().len(), 10);
 }
 
 #[tokio::test]
@@ -356,4 +289,86 @@ async fn a_page_outside_the_index_is_an_error() {
     let page_documents = HashMap::from([(page, vec![doc.clone()]), (4, vec![doc])]);
     assert!(index.index_pages(page_documents, None).await.is_err());
     assert!(index.retrieve("rust").await.unwrap().is_empty());
+}
+
+fn removal(term: &str, url: &str) -> Removal {
+    Removal {
+        term: term.to_owned(),
+        url: url.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_remove_takes_the_url_out_of_the_terms_documents_only() {
+    let scratch = ScratchIndex::new(1);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 1).unwrap();
+    // Written as Python writes it, since a merge would combine the two copies of the URL:
+    // one filed under another term on the same page, the only page there is.
+    let page = [
+        json!(["Rust", "https://rust-lang.org/", "ext", null, "rust"]),
+        json!(["Other", "https://other.example/", "ext", null, "rust"]),
+        json!(["Rust", "https://rust-lang.org/", "ext", null, "language"]),
+    ];
+    let (bytes, _) = pack_page(4096, &page).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&scratch.path)
+        .unwrap();
+    file.write_all_at(&bytes, 4096).unwrap();
+
+    let num_removed = index
+        .remove(vec![removal("rust", "https://rust-lang.org/")])
+        .await
+        .unwrap();
+
+    assert_eq!(num_removed, 1);
+    let rust = urls(index.retrieve("rust").await.unwrap());
+    assert_eq!(rust, ["https://other.example/"]);
+    let language = urls(index.retrieve("language").await.unwrap());
+    assert_eq!(language, ["https://rust-lang.org/"]);
+}
+
+fn urls(documents: Vec<Document>) -> Vec<String> {
+    documents.iter().map(|doc| doc.url().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_remove_queued_behind_a_merge_to_its_page_sees_the_merge() {
+    let scratch = ScratchIndex::new(4);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    let doc = document("Rust", "https://rust-lang.org/", 1, 1);
+
+    // join! polls in order, and each sends its request before its first await.
+    let (merged, removed) = tokio::join!(
+        index.index_pages(HashMap::from([(page, vec![doc])]), None),
+        index.remove(vec![removal("rust", "https://rust-lang.org/")]),
+    );
+
+    merged.unwrap();
+    assert_eq!(removed.unwrap(), 1);
+    assert!(index.retrieve("rust").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removing_what_is_not_there_changes_nothing() {
+    let scratch = ScratchIndex::new(4);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    let doc = document("Rust", "https://rust-lang.org/", 1, 1);
+    index
+        .index_pages(HashMap::from([(page, vec![doc])]), None)
+        .await
+        .unwrap();
+
+    let num_removed = index
+        .remove(vec![
+            removal("rust", "https://absent.example/"),
+            removal("absent", "https://rust-lang.org/"),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(num_removed, 0);
+    assert_eq!(index.retrieve("rust").await.unwrap().len(), 1);
 }
