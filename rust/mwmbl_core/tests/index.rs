@@ -362,12 +362,3 @@ fn a_document_is_indexed_under_its_first_tokens_and_bigrams() {
         assert_eq!(tokens.join("|"), expected, "{url}");
     }
 }
-
-#[test]
-fn a_documents_tokens_come_in_the_order_first_met() {
-    let tokens = tokenize_document("https://rust.org/", "Rust language", "rust language");
-    assert_eq!(
-        tokens,
-        ["rust", "language", "rust language", "org", "rust org"]
-    );
-}

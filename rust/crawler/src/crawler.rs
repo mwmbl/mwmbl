@@ -272,11 +272,9 @@ impl Crawler {
     async fn index_batch(&self, docs: Vec<Document>, client: Client) -> anyhow::Result<()> {
         let indexed_documents = self.index.index_documents(docs, &self.blacklist).await?;
 
-        // A stable sort, so terms with the same count stay in the order first stored, as
-        // Python's Counter.most_common keeps them.
-        let mut term_new_doc_count: Vec<&(String, usize)> =
+        let mut term_new_doc_count: Vec<(&String, &usize)> =
             indexed_documents.new_page_doc_counts().iter().collect();
-        term_new_doc_count.sort_by_key(|(_, count)| Reverse(*count));
+        term_new_doc_count.sort_by_key(|v| Reverse(v.1));
 
         let mut terms: Vec<String> = Vec::new();
         let mut result_items: Vec<SendResult> = Vec::new();

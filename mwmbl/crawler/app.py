@@ -6,7 +6,6 @@ import os
 from datetime import datetime, timezone
 from logging import getLogger
 from typing import Any
-from uuid import uuid4
 
 import requests
 import sentry_sdk
@@ -27,6 +26,13 @@ from mwmbl.crawler.batch import (
     Results,
     StatusResponse,
 )
+from mwmbl.crawler.bucket import (
+    CRAWLER_RESULTS,
+    FutureLastCrawled,
+    SubmittedResults,
+    submitted_documents,
+    upload_object,
+)
 from mwmbl.crawler.stats import MwmblStats, StatsManager
 from mwmbl.crawler.version import parse_release_version
 from mwmbl.crawler_errors import record_crawler_error
@@ -37,15 +43,12 @@ from mwmbl.models import ApiKey, Device
 from mwmbl.settings import (
     DATE_REGEX,
     FILE_NAME_SUFFIX,
-    NUM_EXTRACT_CHARS,
-    NUM_TITLE_CHARS,
     PUBLIC_URL_PREFIX,
     PUBLIC_USER_ID_LENGTH,
     USER_ID_LENGTH,
     VERSION,
 )
-from mwmbl.storage_drivers import get_batches_for_prefix, get_subfolders, upload
-from mwmbl.tinysearchengine.indexer import Document
+from mwmbl.storage_drivers import get_batches_for_prefix, get_subfolders
 from mwmbl.tinysearchengine.rank import HeuristicRanker
 from mwmbl.utils import utc_today
 
@@ -56,13 +59,6 @@ stats_manager = StatsManager(
 logger = getLogger(__name__)
 
 
-def _truncated(text: str, limit: int) -> str:
-    """The text cut to the limit the crawler cuts it to, so a client that does not cannot
-    store more: a result is shown at that length, and its text is copied to every page of
-    its terms and kept for comparison with other crawlers' copies."""
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
 INVALID_CRAWL_KEY_MESSAGE = "Invalid API key or insufficient scope (crawl scope required)."
 
 # Bounds for a `since` timestamp. Comparisons with NaN are false, so the range also rejects NaN,
@@ -71,22 +67,6 @@ MAX_SINCE_TIMESTAMP = 4_000_000_000
 
 # Module-level router used by the unified v1 API
 router = Router(tags=["Crawler"])
-
-
-def upload_object(model_object: Schema, now: datetime, user_id_hash: str, object_type: str):
-    seconds = (now - datetime(now.year, now.month, now.day, tzinfo=timezone.utc)).seconds
-
-    # How to pad a string with zeros: https://stackoverflow.com/a/39402910
-    # Maximum seconds in a day is 60*60*24 = 86400, so 5 digits is enough
-    padded_seconds = str(seconds).zfill(5)
-
-    # See discussion here: https://stackoverflow.com/a/13484764
-    uid = str(uuid4())[:8]
-
-    filename = f"1/{VERSION}/{now.date()}/{object_type}/{user_id_hash}/{padded_seconds}__{uid}.json.gz"
-    data = gzip.compress(model_object.json().encode("utf8"))
-    upload(data, filename)
-    return filename
 
 
 def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
@@ -265,23 +245,11 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         ApiKey.objects.filter(pk=api_key.pk).update(last_used=now)
         now_ts = int(now.timestamp())
 
-        documents = []
-        terms: set[str] = set()
-        for result in results.results:
-            if result.last_crawled is not None and result.last_crawled > now_ts:
-                return 400, {"message": f"last_crawled timestamp is in the future for URL: {result.url}"}
-            last_crawled = result.last_crawled if result.last_crawled is not None else now_ts
-            documents.append(
-                Document(
-                    url=result.url,
-                    title=_truncated(result.title, NUM_TITLE_CHARS),
-                    extract=_truncated(result.extract, NUM_EXTRACT_CHARS),
-                    user_ids=[api_key.user.id],
-                    last_crawled=last_crawled,
-                )
-            )
-            if result.term:
-                terms.add(result.term)
+        try:
+            documents = submitted_documents(results, api_key.user.id, now_ts)
+        except FutureLastCrawled as error:
+            return 400, {"message": str(error)}
+        terms = {result.term for result in results.results if result.term}
 
         if dry_run:
             response = {
@@ -307,7 +275,8 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         # Without api_key: the bucket is world-readable (get_batch_from_id fetches from it
         # with a plain unauthenticated GET), so uploading the object as submitted would
         # publish the plaintext key of any client still using the deprecated body field.
-        filename = upload_object(results.model_copy(update={"api_key": None}), now, api_key.user.username, "results")
+        submitted = SubmittedResults(**results.model_dump(exclude={"api_key"}), user_id=api_key.user.id)
+        filename = upload_object(submitted, now, api_key.user.username, CRAWLER_RESULTS)
 
         num_indexed = len(indexed.urls.new)
         stats_manager.record_results(results, api_key.user, num_indexed)

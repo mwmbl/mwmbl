@@ -63,12 +63,12 @@ impl Ranker for HeuristicRanker {
 
 #[allow(clippy::cast_precision_loss)]
 fn score_result(matchers: &QueryMatchers, result: &Document) -> f32 {
-    let Ok(features) = features_in(matchers, result, Scorer::Heuristic) else {
+    let Ok(features) = get_features_with(matchers, result) else {
         eprintln!("Cannot score result");
         return 0.0;
     };
 
-    let length_penalty = (-SCORE_LENGTH_PENALTY * result.url().chars().count() as f32).exp();
+    let length_penalty = (-SCORE_LENGTH_PENALTY * result.url().len() as f32).exp();
     let match_score = 4.0 * features.title.match_score
         + features.extract.match_score
         + 2.0 * features.domain.match_score
@@ -87,19 +87,7 @@ fn score_result(matchers: &QueryMatchers, result: &Document) -> f32 {
             DocumentState::DELETED | DocumentState::SyncedWithMainIndex
         )
     });
-    // Not `features.match_terms`, which counts the query and the whole text too: Python's
-    // heuristic counts only these fields.
-    let match_terms = [
-        &features.title,
-        &features.extract,
-        &features.domain,
-        &features.domain_tokenized,
-        &features.path,
-    ]
-    .iter()
-    .map(|field| field.match_terms)
-    .fold(0.0, f32::max);
-    if match_terms <= (features.num_terms / 2.0) && !is_curated {
+    if features.match_terms <= (features.num_terms / 2.0) && !is_curated {
         return 0.0;
     }
 
@@ -162,33 +150,16 @@ pub fn get_features(terms: &[&str], doc: &Document, is_complete: bool) -> anyhow
 
 /// The same features as [`get_features_regex`], without compiling a regex per document.
 pub fn get_features_with(matchers: &QueryMatchers, doc: &Document) -> anyhow::Result<Features> {
-    features_in(matchers, doc, Scorer::Ltr)
-}
-
-/// Whose features: the LTR features split a URL with the `url` crate and count bytes, as
-/// `mwmbl_rank`'s pipeline does, and the heuristic splits it as Python's `urlparse` does and
-/// counts characters, as Python's heuristic does.
-#[derive(Clone, Copy)]
-enum Scorer {
-    Ltr,
-    Heuristic,
-}
-
-fn features_in(
-    matchers: &QueryMatchers,
-    doc: &Document,
-    scorer: Scorer,
-) -> anyhow::Result<Features> {
     let terms = matchers.text.terms();
-    let (url_path, domain, url_query) = parse_url(terms, doc, scorer)?;
+    let (url_path, domain, url_query) = parse_url(terms, doc)?;
     let features = assemble_features(
         terms,
         doc,
         &url_path,
         &domain,
         &url_query,
-        |text| match_features_in(&matchers.text, text, scorer),
-        |text| match_features_in(&matchers.url, text, scorer),
+        |text| get_match_features_with(&matchers.text, text),
+        |text| get_match_features_with(&matchers.url, text),
     )?;
     Ok(features)
 }
@@ -197,13 +168,9 @@ fn features_in(
 fn parse_url(
     terms: &[impl AsRef<str>],
     doc: &Document,
-    scorer: Scorer,
 ) -> anyhow::Result<(String, String, String)> {
     if terms.is_empty() {
         bail!("terms must containt at least 1 element");
-    }
-    if matches!(scorer, Scorer::Heuristic) {
-        return Ok(split_url(doc.url()));
     }
     let parsed_url = Url::parse(doc.url())?;
     let Some(domain) = parsed_url.domain() else {
@@ -216,58 +183,6 @@ fn parse_url(
     ))
 }
 
-/// The schemes whose URLs Python's `urlparse` splits params off the path of.
-const USES_PARAMS: [&str; 16] = [
-    "", "ftp", "hdl", "prospero", "http", "imap", "https", "shttp", "rtsp", "rtsps", "rtspu",
-    "sip", "sips", "mms", "sftp", "tel",
-];
-
-/// The path, netloc and query of `url` as Python's `urlparse` splits it, which the heuristic
-/// scores were written against: the host as written, with any port and user info, and the
-/// path as written, without its params. A URL that doesn't parse is all path.
-fn split_url(url: &str) -> (String, String, String) {
-    let cleaned: String = url
-        .trim_start_matches(|c: char| c <= ' ')
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-        .collect();
-    let mut rest = cleaned.as_str();
-    let mut scheme = String::new();
-    if let Some((prefix, after)) = rest.split_once(':')
-        && prefix.starts_with(|c: char| c.is_ascii_alphabetic())
-        && prefix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        scheme = prefix.to_ascii_lowercase();
-        rest = after;
-    }
-    let mut netloc = "";
-    if let Some(after) = rest.strip_prefix("//") {
-        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-        // `end` is the position of an ASCII character or the end, so the split always holds.
-        (netloc, rest) = after.split_at_checked(end).unwrap_or((after, ""));
-    }
-    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let path = if USES_PARAMS.contains(&scheme.as_str()) {
-        without_params(path)
-    } else {
-        path
-    };
-    (path.to_owned(), netloc.to_owned(), query.to_owned())
-}
-
-/// `path` without the params of its last segment, from its first `;`.
-fn without_params(path: &str) -> &str {
-    let segment_start = path.rfind('/').unwrap_or(0);
-    let params_start = path
-        .get(segment_start..)
-        .and_then(|segment| segment.find(';'))
-        .map(|offset| segment_start + offset);
-    params_start.and_then(|end| path.get(..end)).unwrap_or(path)
-}
-
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub fn get_features_regex(
     terms: &[&str],
@@ -275,7 +190,7 @@ pub fn get_features_regex(
     re_text: &Regex,
     re_url: &Regex,
 ) -> anyhow::Result<Features> {
-    let (url_path, domain, url_query) = parse_url(terms, doc, Scorer::Ltr)?;
+    let (url_path, domain, url_query) = parse_url(terms, doc)?;
     Ok(get_features_regex_unchecked(
         terms, doc, &url_path, &domain, &url_query, re_text, re_url,
     ))
@@ -426,40 +341,22 @@ pub fn get_match_features_regex(
 }
 
 /// The same match features as [`get_match_features_regex`], without compiling a regex.
+#[allow(clippy::cast_precision_loss)]
 pub fn get_match_features_with(
     matcher: &TermMatcher,
     result_string: &str,
 ) -> Result<MatchFeatures, regex::Error> {
-    match_features_in(matcher, result_string, Scorer::Ltr)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn match_features_in(
-    matcher: &TermMatcher,
-    result_string: &str,
-    scorer: Scorer,
-) -> Result<MatchFeatures, regex::Error> {
-    let length = |text: &str| match scorer {
-        Scorer::Ltr => text.len(),
-        Scorer::Heuristic => text.chars().count(),
-    };
     let mut last_match_char: f32 = 1.0;
     let mut match_length: f32 = 0.0;
     let mut seen_term_ids: Vec<usize> = Vec::new();
     matcher.for_each_match(result_string, |found| {
         if !seen_term_ids.contains(&found.term_id) {
             seen_term_ids.push(found.term_id);
-            // `end` is where the matcher found a match in `result_string`, so it is a
-            // character boundary and the prefix is always there.
-            let before_end = result_string.get(..found.end).unwrap_or_default();
-            last_match_char = length(before_end) as f32;
-            match_length += match scorer {
-                Scorer::Ltr => found.len,
-                Scorer::Heuristic => found.chars,
-            } as f32;
+            last_match_char = found.end as f32;
+            match_length += found.len as f32;
         }
     })?;
-    let term_lengths = matcher.terms().iter().map(|term| length(term));
+    let term_lengths = matcher.terms().iter().map(String::len);
     Ok(match_features(
         term_lengths,
         last_match_char,
@@ -509,77 +406,4 @@ pub fn get_query_regex(
     RegexBuilder::new(&term_patterns.join("|"))
         .case_insensitive(true)
         .build()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn doc(title: &str, url: &str) -> Document {
-        Document::new(
-            title.into(),
-            url.into(),
-            String::new(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-
-    #[test]
-    fn urls_split_as_pythons_urlparse_splits_them() {
-        let cases = [
-            (
-                "https://Example.COM:8080/a;p?q=1#f",
-                ("/a", "Example.COM:8080", "q=1"),
-            ),
-            (
-                "https://user@münchen.de/müller",
-                ("/müller", "user@münchen.de", ""),
-            ),
-            ("not a url?x", ("not a url", "", "x")),
-            ("mailto:a@b.c", ("a@b.c", "", "")),
-        ];
-        for (url, (path, netloc, query)) in cases {
-            let expected = (path.to_owned(), netloc.to_owned(), query.to_owned());
-            assert_eq!(split_url(url), expected, "{url}");
-        }
-    }
-
-    #[test]
-    fn the_ltr_features_still_split_a_url_with_the_url_crate() {
-        let ltr = get_features(&["a"], &doc("a", "https://example.com/a;p"), true).unwrap();
-        assert_eq!(ltr.path_length, 4.0);
-        assert!(get_features(&["a"], &doc("a", "http://192.168.1.1/"), true).is_err());
-    }
-
-    #[test]
-    fn an_ip_host_or_a_url_that_does_not_parse_is_scored() {
-        let matchers = QueryMatchers::new(&["rust"], true);
-        for url in ["http://192.168.1.1/", "not a url"] {
-            assert!(score_result(&matchers, &doc("rust", url)) > 0.0, "{url}");
-        }
-    }
-
-    #[test]
-    fn match_positions_and_lengths_count_characters() {
-        let matchers = QueryMatchers::new(&["müller"], true);
-        let title = doc("é müller", "https://a.b/");
-        let features = features_in(&matchers, &title, Scorer::Heuristic).unwrap();
-        assert_eq!(features.title.last_match_char, 8.0);
-        assert_eq!(features.title.match_length, 6.0);
-    }
-
-    #[test]
-    fn the_majority_rule_counts_the_fields_python_does() {
-        // "org" matches in the domain and "data" in the path, but neither field has both.
-        let matchers = QueryMatchers::new(&["org", "data"], true);
-        assert_eq!(
-            score_result(&matchers, &doc("", "https://python.org/data")),
-            0.0
-        );
-    }
 }

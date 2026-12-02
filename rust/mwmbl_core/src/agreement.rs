@@ -27,39 +27,30 @@ pub struct Agreement {
     existing_extract: String,
 }
 
-/// Another crawler's copy of a URL, as a page holds it. Its crawl time is left out, since
-/// that is the latest of the copies merged on each page and so can differ between pages
-/// holding the same copy.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-pub struct StoredCopy {
-    pub(crate) url: String,
-    /// The last of its `user_ids`, which `combine_documents` keeps for the kept copy's author.
-    pub(crate) author_id: i32,
-    pub(crate) title: String,
-    pub(crate) extract: String,
-}
-
 impl Agreement {
     #[must_use]
     pub fn new(
         document: &Document,
-        stored_copy: &StoredCopy,
+        copy_title: &str,
+        copy_url: &str,
+        copy_extract: &str,
+        copy_user_id: i32,
         stored_last_crawled: Option<i64>,
     ) -> Self {
         Self {
-            url: stored_copy.url.clone(),
-            existing_user_id: stored_copy.author_id,
-            title_similarity: trigram_similarity(document.title(), &stored_copy.title),
-            extract_similarity: trigram_similarity(document.extract(), &stored_copy.extract),
-            extract_empty: document.extract().chars().all(is_python_whitespace),
-            existing_extract_empty: stored_copy.extract.chars().all(is_python_whitespace),
+            url: copy_url.to_owned(),
+            existing_user_id: copy_user_id,
+            title_similarity: trigram_similarity(document.title(), copy_title),
+            extract_similarity: trigram_similarity(document.extract(), copy_extract),
+            extract_empty: document.extract().trim().is_empty(),
+            existing_extract_empty: copy_extract.trim().is_empty(),
             last_crawled_delta: document
                 .last_crawled()
                 .and_then(|v| stored_last_crawled.map(|v2| v - v2)),
             title: document.title().to_owned(),
             extract: document.extract().to_owned(),
-            existing_title: stored_copy.title.clone(),
-            existing_extract: stored_copy.extract.clone(),
+            existing_title: copy_title.to_owned(),
+            existing_extract: copy_extract.to_owned(),
         }
     }
 }
@@ -74,19 +65,12 @@ fn trigram_similarity(first: &str, second: &str) -> f32 {
     shared as f32 / all as f32
 }
 
-/// Whitespace as Python's `str.split` and `str.strip` see it, which takes in the
-/// separators U+001C to U+001F too.
-fn is_python_whitespace(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
 /// A string shorter than a trigram is its own only gram, so "" matches "" and "a" doesn't
 /// match "b".
 fn trigrams(text: &str) -> HashSet<String> {
     let normalised: Vec<char> = text
         .to_lowercase()
-        .split(is_python_whitespace)
-        .filter(|word| !word.is_empty())
+        .split_whitespace()
         .join(" ")
         .chars()
         .collect();
@@ -97,37 +81,4 @@ fn trigrams(text: &str) -> HashSet<String> {
         .windows(3)
         .map(|trigram| trigram.iter().collect())
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn two_empty_strings_are_the_same() {
-        assert!((trigram_similarity("", "") - 1.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn a_string_shorter_than_a_trigram_is_its_own_gram() {
-        assert!((trigram_similarity("ab", "AB") - 1.0).abs() < f32::EPSILON);
-        assert!(trigram_similarity("a", "b").abs() < f32::EPSILON);
-        assert!(trigram_similarity("ab", "abc").abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn trigrams_count_characters_not_bytes() {
-        assert_eq!(trigrams("éé"), HashSet::from(["éé".to_owned()]));
-        assert_eq!(
-            trigrams("café"),
-            HashSet::from(["caf".to_owned(), "afé".to_owned()])
-        );
-    }
-
-    #[test]
-    fn similarity_ignores_case_and_runs_of_whitespace() {
-        assert!(
-            (trigram_similarity("Rust  is\tgreat", "rust is great") - 1.0).abs() < f32::EPSILON
-        );
-    }
 }

@@ -12,7 +12,9 @@ from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.test import Client
 from ninja_jwt.tokens import RefreshToken
+from test_bucket import record_uploads
 
+from mwmbl.crawler import bucket
 from mwmbl.indexer import index_batches, seed_crawl, seed_domains
 from mwmbl.indexer.index_batches import index_new_documents
 from mwmbl.models import SEED_CRAWLER_USERNAME, ApiKey, SeedDomain, SeedDomainCrawl, generate_api_key
@@ -66,6 +68,11 @@ def fake_web(monkeypatch, settings):
     monkeypatch.setattr(seed_crawl, "find_blacklisted_urls", lambda documents: set())
     monkeypatch.setattr(index_batches, "filter_blacklisted_documents", lambda documents: documents)
     return rounds
+
+
+@pytest.fixture(autouse=True)
+def uploads(monkeypatch):
+    return record_uploads(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -467,6 +474,43 @@ def test_the_crawled_pages_are_credited_to_the_seed_crawler(fake_web, redis_cach
     with TinyIndex(Document, index_path, "r") as index:
         (spawning,) = [d for d in index.retrieve("spawning") if d.url == "https://tokio.rs/tutorial/spawning"]
     assert spawning.user_ids == [seed_crawler.id]
+
+
+@pytest.mark.django_db
+def test_each_rounds_pages_are_uploaded_under_the_seed_crawler_not_the_user(
+    fake_web, redis_cache, user, index_path, uploads
+):
+    seed_crawler = User.objects.get(username=SEED_CRAWLER_USERNAME)
+
+    _run(user, index_path)
+
+    assert uploads
+    assert all(f"/seed-results/{SEED_CRAWLER_USERNAME}/" in name for name, _ in uploads)
+    assert all(user.username not in name for name, _ in uploads)
+    documents = [Document(**document) for _, uploaded in uploads for document in uploaded["documents"]]
+    spawning = Document(
+        "Spawning tasks",
+        "https://tokio.rs/tutorial/spawning",
+        "About Spawning tasks.",
+        user_ids=[seed_crawler.id],
+        last_crawled=1_700_000_000,
+    )
+    assert spawning in documents
+
+
+@pytest.mark.django_db
+def test_a_failed_upload_fails_the_crawl(fake_web, redis_cache, user, index_path, worker, monkeypatch):
+    """As a crawler's submission fails when its upload does: the bucket must hold every index write to replay."""
+
+    def failing_upload(data, name):
+        raise ConnectionError("The bucket went away")
+
+    monkeypatch.setattr(bucket, "upload", failing_upload)
+    seed_crawl.start_seed_crawl(user.id, "tokio", [], STAAN_RESULTS, set())
+
+    worker(index_path)
+
+    assert seed_crawl.get_seed_crawl(user.id, "tokio")["status"] == "failed"
 
 
 @pytest.mark.django_db
