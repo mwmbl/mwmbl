@@ -13,7 +13,7 @@ from mwmbl_rank import serve_index
 
 
 def _serve(socket_path: str, index_path: str):
-    serve_index(socket_path, [("main", index_path)], 2)
+    serve_index(socket_path, index_path, 2)
 
 
 @pytest.fixture
@@ -42,8 +42,8 @@ def test_python_reads_the_pages_the_server_writes(index_server):
         page = index.get_key_page_index("rust")
     curated = {**document, "title": "The Rust Book", "url": "https://doc.rust-lang.org/", "term": "rust", "state": 7}
 
-    indexed = client.post("/v1/main/documents", json={"documents": [document]})
-    pages = client.post("/v1/main/pages", json={"pages": {str(page): [curated]}})
+    indexed = client.post("/v1/documents", json={"documents": [document]})
+    pages = client.post("/v1/pages", json={"pages": {str(page): [curated]}})
 
     assert indexed.status_code == 200, indexed.text
     assert pages.status_code == 200, pages.text

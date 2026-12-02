@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -56,10 +55,9 @@ impl Drop for Scratch {
 
 fn router(path: &Path) -> Router {
     let index = TinyIndex::from_file(path, IndexMode::WRITE, 2).unwrap();
-    let indexes = Arc::new(HashMap::from([("main".to_owned(), index)]));
-    let (opened, open_indexes) = oneshot::channel();
-    assert!(opened.send(indexes).is_ok());
-    api::router(open_indexes.shared())
+    let (opened, open_index) = oneshot::channel();
+    assert!(opened.send(Arc::new(index)).is_ok());
+    api::router(open_index.shared())
 }
 
 fn document() -> Value {
@@ -85,23 +83,16 @@ async fn indexed_documents_are_retrieved() {
     let scratch = Scratch::new("round_trip");
     let router = router(&scratch.index());
 
-    let (status, body) = post(
-        &router,
-        "/v1/main/documents",
-        json!({"documents": [document()]}),
-    )
-    .await;
+    let (status, body) = post(&router, "/v1/documents", json!({"documents": [document()]})).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["stored_urls"], json!(["https://rust-lang.org/"]));
     assert_eq!(body["new_urls"], json!(["https://rust-lang.org/"]));
     assert_eq!(body["agreements"], json!([]));
-    let (status, body) = post(&router, "/v1/main/retrieve", json!({"terms": ["rust"]})).await;
+    let (status, body) = post(&router, "/v1/retrieve", json!({"terms": ["rust"]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"]["rust"].as_array().unwrap().len(), 1);
-    let (status, _) = post(&router, "/v1/other/retrieve", json!({"terms": ["rust"]})).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = post(&router, "/v1/main/pages", json!({"pages": {"16": []}})).await;
+    let (status, _) = post(&router, "/v1/pages", json!({"pages": {"16": []}})).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -117,7 +108,7 @@ async fn a_second_server_queues_writes_until_the_first_releases_the_lock() {
     let mut page_document = document();
     page_document["term"] = json!("rust");
     let pages = json!({"pages": {page.to_string(): [page_document]}}).to_string();
-    let mut stream = send(&scratch.socket(), "POST", "/v1/main/pages", &pages).await;
+    let mut stream = send(&scratch.socket(), "POST", "/v1/pages", &pages).await;
     let write = tokio::spawn(async move { response(&mut stream).await });
     sleep(Duration::from_millis(200)).await;
     assert!(
@@ -146,7 +137,7 @@ async fn shutting_down_with_the_lock_applies_the_writes_already_sent() {
         let url = format!("https://{n}.rust-lang.org/");
         let doc = json!({"title": format!("Rust {n}"), "url": url, "extract": "rust"});
         let body = json!({"documents": [doc]}).to_string();
-        streams.push(send(&scratch.socket(), "POST", "/v1/main/documents", &body).await);
+        streams.push(send(&scratch.socket(), "POST", "/v1/documents", &body).await);
     }
     // Long enough for the server to read the requests: one sent after shutdown begins is
     // never read, and its connection is closed.
@@ -164,15 +155,12 @@ async fn shutting_down_with_the_lock_applies_the_writes_already_sent() {
 
 async fn start(scratch: &Scratch) -> (oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>) {
     let (stop, stopped) = oneshot::channel::<()>();
-    let paths = [("main".to_owned(), scratch.index())];
+    let index_path = scratch.index();
     let socket_path = scratch.socket();
     let server = tokio::spawn(async move {
-        serve(
-            &socket_path,
-            &paths,
-            2,
-            async move { stopped.await.unwrap() },
-        )
+        serve(&socket_path, &index_path, 2, async move {
+            stopped.await.unwrap()
+        })
         .await
     });
     sleep(Duration::from_millis(100)).await;

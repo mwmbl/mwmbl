@@ -1,5 +1,4 @@
-//! The HTTP API, under `/v1/`. Each route names one of the indexes the server was started
-//! with, and takes operations rather than finished pages.
+//! The HTTP API, under `/v1/`. Its routes take operations rather than finished pages.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -9,7 +8,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,62 +22,44 @@ use mwmbl_core::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-pub type Indexes = Arc<HashMap<String, TinyIndex>>;
+/// The index, once the server holds its lock.
+pub type OpenIndex = Shared<oneshot::Receiver<Arc<TinyIndex>>>;
 
-/// The indexes, once the server holds their locks.
-pub type OpenIndexes = Shared<oneshot::Receiver<Indexes>>;
-
-pub fn router(indexes: OpenIndexes) -> Router {
+pub fn router(index: OpenIndex) -> Router {
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/{index}/documents", post(index_documents))
-        .route("/v1/{index}/pages", post(index_pages))
-        .route("/v1/{index}/retrieve", post(retrieve))
-        .with_state(indexes)
+        .route("/v1/documents", post(index_documents))
+        .route("/v1/pages", post(index_pages))
+        .route("/v1/retrieve", post(retrieve))
+        .with_state(index)
 }
 
-pub enum ApiError {
-    UnknownIndex(String),
-    Failed(anyhow::Error),
-}
+pub struct ApiError(anyhow::Error);
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        ApiError::Failed(error)
+        ApiError(error)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        match self {
-            ApiError::UnknownIndex(name) => {
-                (StatusCode::NOT_FOUND, format!("No index named {name}")).into_response()
-            }
-            ApiError::Failed(error) => {
-                eprintln!("Index request failed: {error:#}");
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response()
-            }
-        }
+        let ApiError(error) = self;
+        eprintln!("Index request failed: {error:#}");
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response()
     }
 }
 
-/// Answers whether or not the server holds its indexes' locks yet, so that a deploy's
+/// Answers whether or not the server holds the index's lock yet, so that a deploy's
 /// healthcheck never waits for the container it replaces.
 async fn health() -> &'static str {
     "ok"
 }
 
-async fn open(indexes: OpenIndexes) -> Result<Indexes, ApiError> {
-    let indexes = indexes
+async fn open(index: OpenIndex) -> anyhow::Result<Arc<TinyIndex>> {
+    index
         .await
-        .context("The index server stopped before its indexes were open")?;
-    Ok(indexes)
-}
-
-fn index<'a>(indexes: &'a Indexes, name: &str) -> Result<&'a TinyIndex, ApiError> {
-    indexes
-        .get(name)
-        .ok_or_else(|| ApiError::UnknownIndex(name.to_owned()))
+        .context("The index server stopped before its index was open")
 }
 
 #[derive(Deserialize)]
@@ -97,13 +78,11 @@ struct DocumentsResponse<'a> {
 /// Indexes the documents under each of their terms. Clients filter out blacklisted
 /// documents before sending them, so nothing is blocked here.
 async fn index_documents(
-    State(indexes): State<OpenIndexes>,
-    Path(name): Path<String>,
+    State(index): State<OpenIndex>,
     Json(request): Json<DocumentsRequest>,
 ) -> Result<Response, ApiError> {
     let no_blacklist = StaticBlacklistProvider::new(HashSet::new());
-    let indexes = open(indexes).await?;
-    let index = index(&indexes, &name)?;
+    let index = open(index).await?;
     let result = index
         .index_documents(request.documents, &no_blacklist)
         .await?;
@@ -131,12 +110,10 @@ struct PagesResponse {
 
 /// Merges documents into the pages given, with no tokenizing.
 async fn index_pages(
-    State(indexes): State<OpenIndexes>,
-    Path(name): Path<String>,
+    State(index): State<OpenIndex>,
     Json(request): Json<PagesRequest>,
 ) -> Result<Json<PagesResponse>, ApiError> {
-    let indexes = open(indexes).await?;
-    let index = index(&indexes, &name)?;
+    let index = open(index).await?;
     let new_page_doc_counts = index
         .index_pages(request.pages, request.mark_synced_term.as_ref())
         .await?;
@@ -157,12 +134,10 @@ struct RetrieveResponse {
 
 /// The documents for each term, read in parallel by the terms' owner threads.
 async fn retrieve(
-    State(indexes): State<OpenIndexes>,
-    Path(name): Path<String>,
+    State(index): State<OpenIndex>,
     Json(request): Json<RetrieveRequest>,
 ) -> Result<Json<RetrieveResponse>, ApiError> {
-    let indexes = open(indexes).await?;
-    let index = index(&indexes, &name)?;
+    let index = open(index).await?;
     let documents = join_all(request.terms.iter().map(|term| index.retrieve(term))).await;
     let results = request
         .terms
