@@ -14,7 +14,7 @@ from mwmbl.crawler.batch import HashedBatch
 from mwmbl.indexer.agreement import StoredCopy, compare, find_stored_copies
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
 from mwmbl.indexer.index import prepare_url_for_tokenizing, tokenize_document
-from mwmbl.indexer.index_client import IndexedDocuments, IndexedURLs, get_index_client, index_server_paths
+from mwmbl.indexer.index_client import IndexClient, IndexedDocuments, IndexedURLs, get_index_client
 from mwmbl.tinysearchengine.indexer import (
     CURATED_STATES,
     Document,
@@ -74,10 +74,13 @@ def index_batches(batch_data: Collection[HashedBatch], index_path: str) -> Count
     return indexed.new_page_doc_counts
 
 
-def _server_index_name(index_path: str) -> str:
-    """The name the index server serves the file at `index_path` under. Only those it
-    serves can be written while it runs."""
-    return {path: name for name, path in index_server_paths()}[index_path]
+def _server_client(index_path: str) -> IndexClient:
+    """The index server's client, for a write to `index_path`. The server serves only the
+    main index, so a write to any other file while it runs is a mistake."""
+    served_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
+    if index_path != served_path:
+        raise ValueError(f"The index server serves {served_path}, not {index_path}")
+    return get_index_client()
 
 
 def index_documents(documents, index_path) -> IndexedDocuments:
@@ -98,7 +101,7 @@ def index_documents(documents, index_path) -> IndexedDocuments:
     cleaning here: it indexes with no blacklist of its own."""
     documents = _cleaned_documents(documents)
     if settings.RUN_INDEX_SERVER:
-        return get_index_client().index_documents(_server_index_name(index_path), documents)
+        return _server_client(index_path).index_documents(documents)
     page_documents = preprocess_documents(documents, index_path)
     new_page_doc_counts = Counter()
     copy_pages = Counter()
@@ -188,7 +191,7 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
 
 def index_pages(index_path: str, page_documents: dict[int, list[Document]]) -> Counter:
     if settings.RUN_INDEX_SERVER:
-        return get_index_client().index_pages(_server_index_name(index_path), page_documents)
+        return _server_client(index_path).index_pages(page_documents)
     term_new_doc_counts = Counter()
     for page in _store_pages(index_path, page_documents):
         term_new_doc_counts.update(_new_terms(page.stored))
