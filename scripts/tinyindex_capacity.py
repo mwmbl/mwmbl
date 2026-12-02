@@ -33,6 +33,8 @@ import django  # noqa: E402
 
 django.setup()
 
+import csv  # noqa: E402
+
 import mmh3  # noqa: E402
 from django.conf import settings  # noqa: E402
 
@@ -48,6 +50,13 @@ from mwmbl_rank import pack_index_page  # noqa: E402
 
 RELABEL = Path("devdata/llm_relabel")
 DEV_INDEX = Path("devdata/index-v2.tinysearch")
+AUTOCOMPLETE_QUERIES = Path("devdata/rankeval/queries.csv")
+# A posting: an 8-byte URL hash, a byte of field bits and position, a byte of quantised
+# impact. A page holds this many after a small header.
+POSTING_BYTES = 10
+POSTINGS_PER_PAGE = (4096 - 16) // POSTING_BYTES
+# Query-likelihood smoothing: pseudo-counts given to the corpus distribution.
+QLM_MU = 10_000
 PAGE_SIZE = 4096
 CACHE = Path("devdata/tinyindex_capacity")
 FIELD_WEIGHTS = {"title": 3.0, "url": 2.0, "extract": 1.0}
@@ -132,7 +141,59 @@ def terms_tfidf20(doc: Document, stats) -> list[str]:
     return terms_tfidf(doc, stats, num_terms=20)
 
 
-TERM_SELECTORS = {"current": terms_current, "tfidf10": terms_tfidf, "tfidf20": terms_tfidf20}
+def query_model(eval_queries):
+    """Unigram and bigram counts over the autocomplete suggestions and their seeds.
+
+    Any row whose seed is an eval query, or whose suggestion contains one, is dropped, so
+    the model never sees the queries it is scored on."""
+    held_out = {" ".join(tokenize(query)) for query in eval_queries}
+    strings = set()
+    for row in csv.DictReader(open(AUTOCOMPLETE_QUERIES)):
+        seed = " ".join(tokenize(row["query"]))
+        suggestion = " ".join(tokenize(row["suggestion"]))
+        padded = f" {suggestion} "
+        if seed in held_out or any(f" {query} " in padded for query in held_out):
+            continue
+        strings |= {seed, suggestion}
+    counts = Counter()
+    for string in strings:
+        tokens = string.split()
+        counts.update(tokens)
+        counts.update(get_bigrams(len(tokens), tokens))
+    totals = {1: 0, 2: 0}
+    for term, count in counts.items():
+        totals[len(term.split()) if " " in term else 1] += count
+    return {"counts": counts, "totals": totals, "strings": len(strings)}
+
+
+def query_likelihood(term: str, qlm, stats) -> float:
+    """P(term appears in a query), smoothed towards the term's share of the corpus."""
+    order = 2 if " " in term else 1
+    corpus_share = stats["df"].get(term, 1) / stats["df_total"][order]
+    count = qlm["counts"].get(term, 0)
+    return (count + QLM_MU * corpus_share) / (qlm["totals"][order] + QLM_MU)
+
+
+def terms_qlm(doc: Document, stats, power: float, num_terms: int = 10) -> list[str]:
+    """The top terms by P(term in a query)^power x IDF x field weight."""
+    best_field = candidate_terms(field_tokens(doc))
+    scored = [
+        (query_likelihood(term, stats["qlm"], stats) ** power * stats["idf"][term] * FIELD_WEIGHTS[field], term)
+        for term, field in best_field.items()
+        if term not in STOPWORDS
+    ]
+    scored.sort(reverse=True)
+    return [term for _, term in scored[:num_terms]]
+
+
+TERM_SELECTORS = {
+    "current": terms_current,
+    "tfidf10": terms_tfidf,
+    "tfidf20": terms_tfidf20,
+    "qlm10": lambda doc, stats: terms_qlm(doc, stats, power=1.0),
+    "qlm10_half": lambda doc, stats: terms_qlm(doc, stats, power=0.5),
+    "qlm20_half": lambda doc, stats: terms_qlm(doc, stats, power=0.5, num_terms=20),
+}
 
 
 def corpus_stats(docs):
@@ -149,7 +210,12 @@ def corpus_stats(docs):
     num_docs = len(docs)
     idf = defaultdict(lambda: math.log(num_docs))
     idf.update({term: math.log(num_docs / count) for term, count in df.items()})
+    df_total = {1: 0, 2: 0}
+    for term, count in df.items():
+        df_total[2 if " " in term else 1] += count
     stats = {
+        "df": dict(df),
+        "df_total": df_total,
         "idf": dict(idf),
         "avg_length": {field: sum(lengths) / len(lengths) for field, lengths in field_lengths.items()},
     }
@@ -267,11 +333,18 @@ def build(docs, doc_terms, scores, placement: Placement, payload_kind: str, seed
         seen_urls, seen_titles, kept = set(), set(), []
         for term, doc_id in ordered:
             doc = docs[doc_id]
+            if payload_kind == "postings":
+                # A posting list holds a document once per term; nothing else is deduplicated.
+                kept.append((term, doc_id))
+                continue
             if doc.url in seen_urls or doc.title in seen_titles:
                 continue
             seen_urls.add(doc.url)
             seen_titles.add(doc.title)
             kept.append((term, doc_id))
+        if payload_kind == "postings":
+            pages[page_index] = kept[:POSTINGS_PER_PAGE]
+            continue
         items = [payload(docs[doc_id], term, payload_kind) for term, doc_id in kept]
         _, num_stored = pack_index_page(PAGE_SIZE, items)
         pages[page_index] = kept[:num_stored]
@@ -281,18 +354,30 @@ def build(docs, doc_terms, scores, placement: Placement, payload_kind: str, seed
 # --- retrieval and ranking ----------------------------------------------------------
 
 
-def retrieve(query, pages, placement, docs, payload_kind):
-    """Ranker.retrieve, with completions off (DummyCompleter) and no curation."""
+def quantise(score: float, max_score: float) -> int:
+    return round(min(score, max_score) / max_score * 255)
+
+
+def retrieve(query, pages, placement, docs, payload_kind, scores=None, max_score=None, fetch=None):
+    """Ranker.retrieve, with completions off (DummyCompleter) and no curation.
+
+    For postings, the candidates are ranked by the sum of their quantised stored impacts
+    over the query's terms, and only the top `fetch` are fetched from the doc store."""
     terms = tokenize(query)
     keys = set(terms) | set(get_bigrams(len(terms), terms))
     page_reads = set()
     candidates = []
+    stage_one = Counter()
     for key in keys:
         for page_index in placement.lookup_pages(key):
             page_reads.add(page_index)
             for term, doc_id in pages.get(page_index, []):
                 if term == key:
                     candidates.append(doc_id)
+                    if payload_kind == "postings":
+                        stage_one[doc_id] += quantise(scores[(term, doc_id)], max_score)
+    if payload_kind == "postings":
+        candidates = [doc_id for doc_id, _ in stage_one.most_common(fetch)]
     documents = []
     for doc_id in candidates:
         doc = docs[doc_id]
@@ -311,14 +396,16 @@ def ndcg_at_10(ranked_urls, judged):
     return dcg / idcg if idcg > 0 else 0.0
 
 
-def evaluate(corpus, pages, placement, payload_kind, rankers):
+def evaluate(corpus, pages, placement, payload_kind, rankers, scores=None, max_score=None, fetch=None):
     docs = corpus["docs"]
     url_ids = {doc.url: doc_id for doc_id, doc in enumerate(docs)}
     on_any_page = {doc_id for kept in pages.values() for _, doc_id in kept}
     totals = defaultdict(float)
     for query in corpus["queries"]:
         judged = corpus["judgments"][query]
-        terms, documents, candidate_ids, num_reads = retrieve(query, pages, placement, docs, payload_kind)
+        terms, documents, candidate_ids, num_reads = retrieve(
+            query, pages, placement, docs, payload_kind, scores, max_score, fetch
+        )
         good = {url_ids[url]: gain for url, gain in judged.items() if gain >= 2 and url in url_ids}
         candidate_set = set(candidate_ids)
         totals["good_gain"] += sum(good.values())
@@ -358,6 +445,14 @@ ARMS = {
     "baseline_noext": dict(terms="current", order="heuristic", place="hash", payload="none"),
     "current_impact_noext_2choice": dict(terms="current", order="impact", place="two_choice", payload="none"),
     "tfidf20_impact_noext_2choice": dict(terms="tfidf20", order="impact", place="two_choice", payload="none"),
+    "qlm10_impact_noext_2choice": dict(terms="qlm10", order="impact", place="two_choice", payload="none"),
+    "qlm10half_impact_noext_2choice": dict(terms="qlm10_half", order="impact", place="two_choice", payload="none"),
+    "qlm10half_impact": dict(terms="qlm10_half", order="impact", place="hash", payload="full"),
+    "postings_current": dict(terms="current", order="impact", place="hash", payload="postings"),
+    "postings_tfidf10": dict(terms="tfidf10", order="impact", place="hash", payload="postings"),
+    "postings_tfidf20": dict(terms="tfidf20", order="impact", place="hash", payload="postings"),
+    "postings_qlm10half": dict(terms="qlm10_half", order="impact", place="hash", payload="postings"),
+    "postings_qlm20half": dict(terms="qlm20_half", order="impact", place="hash", payload="postings"),
 }
 
 
@@ -384,6 +479,7 @@ def main():
     parser.add_argument("--rankers", default="heuristic,ltr")
     parser.add_argument("--docs-per-page", type=int, default=30, help="multi: copies one page is sized for")
     parser.add_argument("--max-term-pages", type=int, default=8, help="multi: most pages one term gets")
+    parser.add_argument("--fetch", type=int, nargs="+", default=[10, 20, 50, 100], help="postings: docs fetched")
     parser.add_argument("--out", default=str(CACHE / "results.jsonl"))
     args = parser.parse_args()
 
@@ -391,6 +487,8 @@ def main():
     corpus = load_corpus()
     docs = corpus["docs"]
     stats = corpus_stats(docs)
+    stats["qlm"] = query_model(corpus["queries"])
+    print(f"Query model: {stats['qlm']['strings']} query strings", file=sys.stderr)
     all_rankers = {
         "heuristic": HeuristicRanker(None, DummyCompleter()),
         "ltr": MMRRanker(
@@ -414,21 +512,25 @@ def main():
             pages = build(docs, doc_terms, scores, placement, arm["payload"])
             copies = sum(len(kept) for kept in pages.values())
             docs_kept = len({doc_id for kept in pages.values() for _, doc_id in kept})
-            result = {
-                "arm": arm_name,
-                **arm,
-                "pages": num_pages,
-                "mb": num_pages * PAGE_SIZE / 2**20,
-                "terms_per_doc": sum(map(len, doc_terms)) / len(docs),
-                "copies_per_doc": copies / len(docs),
-                "docs_kept": docs_kept,
-                "multi_page_terms": len(placement.term_pages),
-                **evaluate(corpus, pages, placement, arm["payload"], rankers),
-                "seconds": round(time.time() - start),
-            }
-            print(json.dumps(result), flush=True)
-            with open(args.out, "a") as out:
-                out.write(json.dumps(result) + "\n")
+            fetches = args.fetch if arm["payload"] == "postings" else [None]
+            max_score = max(scores.values())
+            for fetch in fetches:
+                result = {
+                    "arm": arm_name,
+                    **arm,
+                    "pages": num_pages,
+                    "mb": num_pages * PAGE_SIZE / 2**20,
+                    "fetch": fetch,
+                    "terms_per_doc": sum(map(len, doc_terms)) / len(docs),
+                    "copies_per_doc": copies / len(docs),
+                    "docs_kept": docs_kept,
+                    "multi_page_terms": len(placement.term_pages),
+                    **evaluate(corpus, pages, placement, arm["payload"], rankers, scores, max_score, fetch),
+                    "seconds": round(time.time() - start),
+                }
+                print(json.dumps(result), flush=True)
+                with open(args.out, "a") as out:
+                    out.write(json.dumps(result) + "\n")
 
 
 if __name__ == "__main__":
