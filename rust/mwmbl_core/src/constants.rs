@@ -26,6 +26,8 @@ pub(crate) use METADATA_SIZE;
 pub static INDEX_VERSION: i32 = 1;
 pub static METADATA_CONSTANT: &[u8; 17] = b"mwmbl-tiny-search";
 pub static ITEM_FACTORY: &str = "Document";
+/// How many of a document's user ids a page keeps. Only the last, its author, is used.
+pub const MAX_USER_IDS: usize = 2;
 
 pub static BLACKLIST_REFRESH_CHECK: Duration = Duration::from_mins(5);
 // Matches the server's BLACKLIST_SNAPSHOT_REFRESH_SECONDS; HaGeZi's lists say they expire after 8.
