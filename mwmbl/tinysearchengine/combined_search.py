@@ -19,10 +19,12 @@ There is no separate Wikipedia fetch: Staan already returns Wikipedia pages when
 relevant, and evaluation found the extra fetch roughly neutral on quality (see
 mwmbl/rankeval/combined-search-handover.md).
 
-Staan's results are written back to the search index, against the query's unigrams and
-bigrams, exactly as Super Search indexes what it finds: a page Staan found for one person's
-query then becomes a candidate for every search, plain /search/ included. The write runs
-alongside ranking, and the response reports how many new pages it added.
+Staan's results are written back to the search index exactly as crawled pages are, under the
+terms of their own title, URL and extract: a page Staan found for one person's query then
+becomes a candidate for every search, plain /search/ included. Never under the query's terms,
+so that the query is in neither the index nor what is uploaded to replay it - see
+mwmbl.indexer.staan_copies. The write runs alongside ranking, and the response reports how
+many new pages it added.
 
 With crawl=true the search also starts a seed crawl: the Staan results the index lacked are
 crawled in the background, following links within Staan's domains, and what that adds is
@@ -50,7 +52,7 @@ from mwmbl.format import format_result_v2
 from mwmbl.imagesearch import seed_images
 from mwmbl.imagesearch.display import ImageResult, build_image_strip
 from mwmbl.imagesearch.seed_images import ImageOutcome, ImageSearch, ImageSelection, RankedImage
-from mwmbl.indexer.index_batches import index_new_results_against_query
+from mwmbl.indexer.index_batches import index_new_documents
 from mwmbl.indexer.seed_crawl import (
     CrawlOutcome,
     get_active_seed_crawl_queries,
@@ -61,6 +63,7 @@ from mwmbl.indexer.seed_crawl import (
     start_seed_crawl,
 )
 from mwmbl.indexer.seed_domains import published_seed_domains
+from mwmbl.indexer.staan_copies import buffer_staan_copies
 from mwmbl.models import UserBilling
 from mwmbl.quota import (
     check_rate_limit,
@@ -71,8 +74,7 @@ from mwmbl.quota import (
 )
 from mwmbl.search_auth import CrawlApiKeyAuth, authenticate_user
 from mwmbl.search_setup import index_path
-from mwmbl.tinysearchengine.indexer import Document, TinyIndex
-from mwmbl.tinysearchengine.rank import find_blacklisted_urls
+from mwmbl.tinysearchengine.indexer import Document, DocumentSource, TinyIndex
 from mwmbl.tinysearchengine.search import CALCULATOR_QUERY, CalculationWidget, CalculatorResults, SearchResponse
 from mwmbl.tinysearchengine.staan import get_staan_results
 from mwmbl.volunteer_membership import user_combined_search_monthly_limit
@@ -89,8 +91,8 @@ IMAGES_SWITCHED_OFF = ImageSelection(ImageOutcome.UNAVAILABLE, [])
 class CombinedSearchResponse(SearchResponse):
     pages_indexed: int = Field(
         description="Number of distinct new pages (URLs) added to the Mwmbl index from EUSP's "
-        "results for this search. Pages are indexed against the query's unigrams and bigrams, "
-        "so a repeated query usually adds none.",
+        "results for this search. Pages are indexed under the terms of their own text, as crawled "
+        "pages are, so a page the index already held does not count.",
         examples=[3],
     )
     crawl_scheduled: bool = Field(
@@ -322,25 +324,29 @@ async def no_images() -> None:
     return None
 
 
-def index_staan_results(query: str, staan_results: list[Document]) -> set[str]:
-    """Index Staan's results against the query, returning the URLs of the new pages added.
+def index_staan_results(staan_results: list[Document]) -> set[str]:
+    """Index Staan's results as crawled pages are, returning the URLs the index lacked.
 
-    Blacklisted domains are dropped first: index_new_results_against_query bypasses the
-    blacklist check in index_documents, and the ranker's read-path filter only stops these
-    pages being shown, not being written.
+    index_documents files each under the terms of its own text and drops blacklisted domains.
+    Each is stored without Staan's rank and as STAAN_INDEXED - see DocumentSource. What it
+    stored is buffered for the crawl bucket, to be replayed through index_documents again.
 
     Never raises: a failed index write costs the index its new pages, not the caller its
     search.
     """
-    blacklisted_urls = find_blacklisted_urls(staan_results)
-    allowed = [document for document in staan_results if document.url not in blacklisted_urls]
-    if not allowed:
+    documents = [
+        Document(result.title, result.url, result.extract, source=DocumentSource.STAAN_INDEXED)
+        for result in staan_results
+    ]
+    if not documents:
         return set()
     try:
-        return index_new_results_against_query(allowed, query, str(index_path))
+        indexed = index_new_documents(documents, str(index_path))
     except Exception:
         logger.exception("combined-search failed to index Staan results")
         return set()
+    buffer_staan_copies(document for document in documents if document.url in indexed.stored)
+    return indexed.new
 
 
 def _keyed_monthly_limit(user) -> int:
@@ -451,7 +457,7 @@ def init_router(ranker, tiny_index: TinyIndex) -> None:
         )
         results, new_staan_urls, image_selection = await asyncio.gather(
             web_ranking,
-            asyncio.to_thread(index_staan_results, q, staan_results),
+            asyncio.to_thread(index_staan_results, staan_results),
             image_finding,
         )
         shown_images = image_selection.images if image_selection else []
