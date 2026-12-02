@@ -13,7 +13,7 @@ from mwmbl_rank import serve_index
 
 
 def _serve(socket_path: str, index_path: str):
-    serve_index(socket_path, [("main", index_path)], 2)
+    serve_index(socket_path, index_path, 2)
 
 
 @pytest.fixture
@@ -42,8 +42,8 @@ def test_python_reads_the_pages_the_server_writes(index_server):
         page = index.get_key_page_index("rust")
     curated = {**document, "title": "The Rust Book", "url": "https://doc.rust-lang.org/", "term": "rust", "state": 7}
 
-    indexed = client.post("/v1/main/documents", json={"documents": [document]})
-    pages = client.post("/v1/main/pages", json={"pages": {str(page): [curated]}})
+    indexed = client.post("/v1/documents", json={"documents": [document]})
+    pages = client.post("/v1/pages", json={"pages": {str(page): [curated]}})
 
     assert indexed.status_code == 200, indexed.text
     assert pages.status_code == 200, pages.text
@@ -53,19 +53,3 @@ def test_python_reads_the_pages_the_server_writes(index_server):
         ("https://rust-lang.org/", "rust", None),
         ("https://doc.rust-lang.org/", "rust", DocumentState.ORGANIC_APPROVED),
     }
-
-
-def test_a_conditional_write_lands_once_and_python_reads_it(index_server):
-    client, index_path = index_server
-    document = {"title": "Rust", "url": "https://rust-lang.org/", "extract": "rust is a language", "term": "rust"}
-    with TinyIndex(Document, index_path) as index:
-        page = index.get_key_page_index("rust")
-    version = client.get(f"/v1/main/page/{page}").json()["version"]
-
-    written = client.put(f"/v1/main/page/{page}", params={"if_version": version}, json={"documents": [document]})
-    stale = client.put(f"/v1/main/page/{page}", params={"if_version": version}, json={"documents": []})
-
-    assert written.json() == {"num_stored": 1}, written.text
-    assert stale.status_code == 409
-    with TinyIndex(Document, index_path) as index:
-        assert [document.url for document in index.retrieve("rust")] == ["https://rust-lang.org/"]

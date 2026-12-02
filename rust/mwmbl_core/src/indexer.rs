@@ -13,7 +13,7 @@ use anyhow::{Context, bail};
 use futures_util::future::join_all;
 use itertools::Itertools;
 use reqwest::Url;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -58,39 +58,15 @@ macro_rules! integer_enum {
     };
 }
 
-/// A state or source as the integer a page holds, kept as it is when this build doesn't know
-/// it, as an older build sees one added since. It reads as None from `Document`'s accessors,
-/// and is written back unchanged, so a merge never erases a newer state or source.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Coded<T> {
-    Known(T),
-    Unknown(i64),
-}
-
-impl<T> Coded<T> {
-    fn known(&self) -> Option<&T> {
-        match self {
-            Coded::Known(value) => Some(value),
-            Coded::Unknown(_) => None,
-        }
-    }
-}
-
-impl<T: Clone + Into<i64>> Serialize for Coded<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value = match self {
-            Coded::Known(known) => known.clone().into(),
-            Coded::Unknown(value) => *value,
-        };
-        serializer.serialize_i64(value)
-    }
-}
-
-impl<'de, T: TryFrom<i64>> Deserialize<'de> for Coded<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = i64::deserialize(deserializer)?;
-        Ok(T::try_from(value).map_or(Coded::Unknown(value), Coded::Known))
-    }
+/// A state or source this build does not know, as an older crawler sees one added since,
+/// reads as None rather than failing the page or the whole API response it is in.
+fn known_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<i64>,
+{
+    let value: Option<i64> = Option::deserialize(deserializer)?;
+    Ok(value.and_then(|value| T::try_from(value).ok()))
 }
 
 integer_enum!(
@@ -137,35 +113,20 @@ pub struct Document {
     score: Option<f32>,
     #[serde(default)]
     term: Option<String>,
-    #[serde(default)]
-    state: Option<Coded<DocumentState>>,
+    #[serde(default, deserialize_with = "known_or_none")]
+    state: Option<DocumentState>,
     #[serde(default)]
     user_ids: Option<Vec<i32>>,
     #[serde(default)]
     last_crawled: Option<i64>,
-    #[serde(default)]
-    source: Option<Coded<DocumentSource>>,
-    /// The elements a page item from a newer build has after the nine this one knows, kept
-    /// to be written back unchanged. The API carries them as `extra`, so a client's
-    /// conditional write of a page it read keeps them too.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    extra: Vec<Value>,
+    #[serde(default, deserialize_with = "known_or_none")]
+    source: Option<DocumentSource>,
 }
 
 #[derive(Debug, Clone)]
 pub enum IndexMode {
     READ,
     WRITE,
-}
-
-/// What opening an index for writing does when another process holds its lock.
-#[derive(Debug, Clone, Copy)]
-pub enum LockPolicy {
-    /// Fail at once, as the crawler does: two crawlers must not share an index.
-    Fail,
-    /// Accept requests at once and apply them once the lock is taken, as the index server
-    /// does while the container it replaces finishes its writes.
-    Wait,
 }
 
 impl Document {
@@ -188,11 +149,10 @@ impl Document {
             extract,
             score,
             term,
-            state: state.map(Coded::Known),
+            state,
             user_ids,
             last_crawled,
-            source: source.map(Coded::Known),
-            extra: Vec::new(),
+            source,
         }
     }
 
@@ -223,7 +183,7 @@ impl Document {
 
     #[must_use]
     pub fn state(&self) -> Option<&DocumentState> {
-        self.state.as_ref().and_then(Coded::known)
+        self.state.as_ref()
     }
 
     #[must_use]
@@ -238,7 +198,7 @@ impl Document {
 
     #[must_use]
     pub fn source(&self) -> Option<&DocumentSource> {
-        self.source.as_ref().and_then(Coded::known)
+        self.source.as_ref()
     }
 }
 
@@ -325,30 +285,41 @@ impl TinyIndex {
         mode: IndexMode,
         num_threads: usize,
     ) -> anyhow::Result<TinyIndex> {
-        Self::open(path, mode, num_threads, LockPolicy::Fail)
+        let (file, metadata) = Self::open_file(path, &mode)?;
+        if matches!(mode, IndexMode::WRITE) {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => bail!(
+                    "Index file '{}' is already open for writing by another process",
+                    path.display()
+                ),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("Could not lock the index file");
+                }
+            }
+        }
+        Self::start(file, metadata, mode, num_threads)
     }
 
-    /// Opens the index at `path` for writing, as `from_file` does in `WRITE` mode, but with
-    /// `policy` deciding what happens while another process holds its lock. With `Wait`,
-    /// requests queue until the owner threads have taken it.
+    /// Opens the index at `path` for writing as `from_file` does, but if another process has
+    /// it open for writing, waits until it closes it.
     ///
     /// # Errors
     ///
-    /// Fails as `from_file` does.
-    pub fn open_writer(
-        path: &Path,
-        num_threads: usize,
-        policy: LockPolicy,
-    ) -> anyhow::Result<TinyIndex> {
-        Self::open(path, IndexMode::WRITE, num_threads, policy)
+    /// Fails if the file can't be read, isn't an index, can't be locked, or `num_threads` is
+    /// zero.
+    pub async fn open_when_unlocked(path: &Path, num_threads: usize) -> anyhow::Result<TinyIndex> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = Self::open_file(&path, &IndexMode::WRITE)?;
+            file.lock().context("Could not lock the index file")?;
+            Self::start(file, metadata, IndexMode::WRITE, num_threads)
+        })
+        .await
+        .context("Could not wait for the index's lock")?
     }
 
-    fn open(
-        path: &Path,
-        mode: IndexMode,
-        num_threads: usize,
-        policy: LockPolicy,
-    ) -> anyhow::Result<TinyIndex> {
+    fn open_file(path: &Path, mode: &IndexMode) -> anyhow::Result<(File, TinyIndexMetadata)> {
         let mut file = File::open(path)?;
         let mut metadata_bytes: [u8; 4096] = [0; METADATA_SIZE!()];
         file.read_exact(&mut metadata_bytes)?;
@@ -365,27 +336,16 @@ impl TinyIndex {
             .read(true)
             .write(matches!(mode, IndexMode::WRITE))
             .open(path)?;
-        let wait_for_lock = matches!(mode, IndexMode::WRITE) && matches!(policy, LockPolicy::Wait);
-        if matches!(mode, IndexMode::WRITE) && matches!(policy, LockPolicy::Fail) {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => bail!(
-                    "Index file '{}' is already open for writing by another process",
-                    path.display()
-                ),
-                Err(TryLockError::Error(error)) => {
-                    return Err(error).context("Could not lock the index file");
-                }
-            }
-        }
-        let partitions = Partitions::start(
-            &Arc::new(file),
-            metadata.page_size,
-            metadata.num_pages,
-            num_threads,
-            wait_for_lock,
-        )?;
+        Ok((file, metadata))
+    }
 
+    fn start(
+        file: File,
+        metadata: TinyIndexMetadata,
+        mode: IndexMode,
+        num_threads: usize,
+    ) -> anyhow::Result<TinyIndex> {
+        let partitions = Partitions::start(&Arc::new(file), metadata.page_size, num_threads)?;
         Ok(Self {
             mode,
             metadata: Arc::new(metadata),
@@ -438,65 +398,6 @@ impl TinyIndex {
         Ok(documents)
     }
 
-    /// The documents on page `page`, and its version for `write_page_if`. A page that
-    /// doesn't decode reads as empty, so a write against its version resets it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the page isn't in the index, can't be read, or its owner thread has stopped.
-    pub async fn read_page(&self, page: usize) -> anyhow::Result<VersionedPage> {
-        let (reply, receiver) = oneshot::channel();
-        self.partitions
-            .send(PageRequest::ReadPage { page, reply })?;
-        let page = receiver.await.context("The index owner thread stopped")??;
-        Ok(page)
-    }
-
-    /// Writes as many of `documents` as fit over page `page`, best first, if it is still at
-    /// `if_version`. Otherwise nothing is written and it returns `Conflict`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the index is read only, the page isn't in it, can't be read or written, or
-    /// the documents won't pack, or if its owner thread has stopped.
-    pub async fn write_page_if(
-        &self,
-        page: usize,
-        documents: Vec<Document>,
-        if_version: u64,
-    ) -> anyhow::Result<ConditionalWrite> {
-        if matches!(self.mode, IndexMode::READ) {
-            bail!("Index is in read only mode");
-        }
-        let (reply, receiver) = oneshot::channel();
-        self.partitions.send(PageRequest::WritePage {
-            page,
-            docs: documents,
-            if_version,
-            reply,
-        })?;
-        let written = receiver.await.context("The index owner thread stopped")??;
-        Ok(written)
-    }
-
-    #[must_use]
-    pub fn num_pages(&self) -> usize {
-        self.metadata.num_pages
-    }
-
-    /// Whether this handle's owner threads may touch the index's pages: always, unless it
-    /// was opened with `LockPolicy::Wait` and the lock isn't held yet.
-    #[must_use]
-    pub fn holds_lock(&self) -> bool {
-        self.partitions.holds_lock()
-    }
-
-    /// Stops waiting for the index's lock if it isn't held yet, failing the requests queued
-    /// meanwhile, so a server told to stop before the old one released the lock can exit.
-    pub fn abandon_lock_wait(&self) {
-        self.partitions.abandon_lock_wait();
-    }
-
     #[must_use]
     pub fn get_key_page_index(&self, key: &str) -> usize {
         murmurhash32::murmurhash3_with_seed::<0>(key.as_bytes()) as usize % self.metadata.num_pages
@@ -529,11 +430,6 @@ impl TinyIndex {
             receivers.push(receiver);
         }
         let replies = join_all(receivers).await;
-        // Owners that stopped waiting for the lock drop their requests unanswered, as they do
-        // a page they skip, but this time nothing at all was written.
-        if !self.partitions.holds_lock() {
-            bail!("The index's lock was never taken, so nothing was written");
-        }
         Ok(replies.into_iter().filter_map(Result::ok).collect())
     }
 
@@ -575,7 +471,7 @@ impl TinyIndex {
 
         for page in self.store_pages(page_documents, None).await? {
             for stored in page.stored {
-                if !matches!(stored.state(), Some(DocumentState::SyncedWithMainIndex))
+                if !matches!(stored.state, Some(DocumentState::SyncedWithMainIndex))
                     && let Some(term) = stored.term()
                 {
                     *new_page_doc_counts.entry(term.to_owned()).or_default() += 1;
@@ -651,7 +547,7 @@ impl TinyIndex {
 
         for page in self.store_pages(page_documents, mark_term_synced).await? {
             for stored in page.stored {
-                if !matches!(stored.state(), Some(DocumentState::SyncedWithMainIndex))
+                if !matches!(stored.state, Some(DocumentState::SyncedWithMainIndex))
                     && let Some(term) = stored.term()
                 {
                     *new_page_doc_counts.entry(term.to_owned()).or_default() += 1;
@@ -745,89 +641,22 @@ pub struct PageItem<'a>(pub &'a Document);
 impl Serialize for PageItem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let document = self.0;
-        let present = [
-            document.score.is_some(),
-            document.term.is_some(),
-            document.state.is_some(),
-            document.user_ids.is_some(),
-            document.last_crawled.is_some(),
-            document.source.is_some(),
+        let mut items = vec![
+            Value::from(document.title.as_str()),
+            Value::from(document.url.as_str()),
+            Value::from(document.extract.as_str()),
+            Value::from(document.score),
+            Value::from(document.term.as_deref()),
+            Value::from(document.state.clone().map(i64::from)),
+            Value::from(document.user_ids.clone()),
+            Value::from(document.last_crawled),
+            Value::from(document.source.clone().map(i64::from)),
         ];
-        let num_optional = if document.extra.is_empty() {
-            present
-                .iter()
-                .rposition(|is_some| *is_some)
-                .map_or(0, |last| last + 1)
-        } else {
-            present.len()
-        };
-        let num_items = 3 + num_optional + document.extra.len();
-        let mut items = serializer.serialize_seq(Some(num_items))?;
-        items.serialize_element(&document.title)?;
-        items.serialize_element(&document.url)?;
-        items.serialize_element(&document.extract)?;
-        if num_optional > 0 {
-            items.serialize_element(&document.score)?;
+        while items.last().is_some_and(Value::is_null) {
+            items.pop();
         }
-        if num_optional > 1 {
-            items.serialize_element(&document.term)?;
-        }
-        if num_optional > 2 {
-            items.serialize_element(&document.state)?;
-        }
-        if num_optional > 3 {
-            items.serialize_element(&document.user_ids)?;
-        }
-        if num_optional > 4 {
-            items.serialize_element(&document.last_crawled)?;
-        }
-        if num_optional > 5 {
-            items.serialize_element(&document.source)?;
-        }
-        for extra in &document.extra {
-            items.serialize_element(extra)?;
-        }
-        items.end()
+        items.serialize(serializer)
     }
-}
-
-/// A document as a page holds it, read from either form a page may hold: the array Python
-/// writes, or the object older crawlers wrote. An array may have more elements than this
-/// build knows, written by a newer one. They are kept, to be written back unchanged, rather
-/// than failing the page, which a merge would then reset.
-pub struct PageDocument(pub Document);
-
-/// The number of elements of a page item's array that this build reads.
-const DOCUMENT_FIELDS: usize = 9;
-
-impl<'de> Deserialize<'de> for PageDocument {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        let extra = match &mut value {
-            Value::Array(items) if items.len() > DOCUMENT_FIELDS => {
-                items.split_off(DOCUMENT_FIELDS)
-            }
-            _ => Vec::new(),
-        };
-        let mut document = Document::deserialize(value).map_err(serde::de::Error::custom)?;
-        document.extra = extra;
-        Ok(PageDocument(document))
-    }
-}
-
-/// A page's documents, and its version: a hash of its bytes as stored.
-pub struct VersionedPage {
-    pub documents: Vec<Document>,
-    pub version: u64,
-}
-
-/// What a conditional page write did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ConditionalWrite {
-    /// The page was still at the version given, and this many documents fit on it.
-    Stored(usize),
-    /// The page had changed, so nothing was written.
-    Conflict,
 }
 
 #[derive(Default)]
@@ -851,8 +680,11 @@ where
     for document in existing {
         // A curated copy or a copy of Staan's has no author of its own, yet takes on the
         // user_ids of the copies it beats, so its last id names one of them.
-        let attributed =
-            !document.state().is_some_and(DocumentState::is_curated) && document.source.is_none();
+        let attributed = !document
+            .state
+            .as_ref()
+            .is_some_and(DocumentState::is_curated)
+            && document.source.is_none();
         // Another crawler's copy: the stored text may be this crawler's own, from an earlier
         // submission, and comparing that with itself says nothing.
         if attributed
@@ -916,7 +748,7 @@ where
                 && doc.state.is_none()
                 && doc.term.as_ref() == mark_term_synced
             {
-                doc.state = Some(Coded::Known(DocumentState::SyncedWithMainIndex));
+                doc.state = Some(DocumentState::SyncedWithMainIndex);
             }
             doc
         })
@@ -960,9 +792,9 @@ where
     let mut existing_other = Vec::new();
 
     for doc in existing_documents {
-        if doc.state().is_some_and(DocumentState::is_curated) {
+        if doc.state.as_ref().is_some_and(DocumentState::is_curated) {
             curated.push(doc);
-        } else if matches!(doc.source(), Some(DocumentSource::Widget)) {
+        } else if matches!(&doc.source, Some(DocumentSource::Widget)) {
             widgets_urls.insert(doc.url.clone());
             widgets.push(doc);
         } else {
@@ -973,7 +805,7 @@ where
     let mut other_documents = Vec::new();
 
     for doc in documents {
-        if matches!(doc.source(), Some(DocumentSource::Widget)) {
+        if matches!(doc.source, Some(DocumentSource::Widget)) {
             if !widgets_urls.contains(&doc.url) {
                 widgets.push(doc);
             }

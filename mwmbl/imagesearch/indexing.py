@@ -12,7 +12,8 @@ IMAGE_INDEX_MIN_UPLOAD_AGE ago, so that Commons has had time to delete the spam 
 be found; it is written by a later search that finds it.
 
 Which files are written follows from what people searched for, so a file appearing in the index says that someone's
-search found it, if not who or when. The query itself never reaches this module.
+search found it, if not who. The query itself never reaches this module. Each write is also uploaded to the crawl
+bucket, as crawler submissions are, so that it can be replayed onto a restored dump of the index.
 """
 
 import re
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from django.conf import settings
 
+from mwmbl.crawler.bucket import IMAGE_RESULTS, upload_indexed_documents
 from mwmbl.imagesearch.commons import commons_file_key
 from mwmbl.imagesearch.licences import licence_source
 from mwmbl.imagesearch.types import SourceImage
@@ -43,6 +45,9 @@ PANASONIC_PATTERN = re.compile(r"p\d{7}", re.IGNORECASE)
 MIN_PREFIXED_DIGITS = 3
 MIN_BARE_DIGITS = 6
 FILE_NAMESPACE = "File:"
+# The crawl bucket folder every search's files are uploaded to, so the bucket says no more than the index of who
+# searched: nothing. Of when, it says what the files' last_crawled already does.
+COMMONS_FOLDER = "commons"
 
 
 def file_name(title: str) -> str:
@@ -113,4 +118,5 @@ def index_images(images: list[SourceImage]) -> int:
         return 0
     index_path = str(Path(settings.DATA_PATH) / settings.INDEX_NAME)
     indexed = index_documents(documents, index_path)
+    upload_indexed_documents(documents, now, COMMONS_FOLDER, IMAGE_RESULTS)
     return len(indexed.urls.stored)
