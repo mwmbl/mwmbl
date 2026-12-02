@@ -128,7 +128,11 @@ def terms_tfidf(doc: Document, stats, num_terms: int = 10) -> list[str]:
     return [term for _, term in scored[:num_terms]]
 
 
-TERM_SELECTORS = {"current": terms_current, "tfidf10": terms_tfidf}
+def terms_tfidf20(doc: Document, stats) -> list[str]:
+    return terms_tfidf(doc, stats, num_terms=20)
+
+
+TERM_SELECTORS = {"current": terms_current, "tfidf10": terms_tfidf, "tfidf20": terms_tfidf20}
 
 
 def corpus_stats(docs):
@@ -230,7 +234,7 @@ class Placement:
 
 
 def payload(doc: Document, term: str, kind: str) -> tuple:
-    extract = {"full": doc.extract, "none": "", "short": doc.extract[:80]}[kind]
+    extract = {"full": doc.extract, "none": "", "none_nofetch": "", "short": doc.extract[:80]}[kind]
     return Document(doc.title, doc.url, extract, term=term).as_tuple()
 
 
@@ -294,7 +298,8 @@ def retrieve(query, pages, placement, docs, payload_kind):
         doc = docs[doc_id]
         # "none" stands for a two-tier fetch: the page holds no extract, and the ranker gets
         # the full one from a doc store, one read per candidate.
-        extract = doc.extract[:80] if payload_kind == "short" else doc.extract
+        # "none_nofetch" ranks on the title and URL alone, the floor if nothing is fetched.
+        extract = {"short": doc.extract[:80], "none_nofetch": ""}.get(payload_kind, doc.extract)
         documents.append(Document(doc.title, doc.url, extract))
     return terms, documents, candidates, len(page_reads)
 
@@ -349,6 +354,10 @@ ARMS = {
     "impact_noext_2choice": dict(terms="tfidf10", order="impact", place="two_choice", payload="none"),
     "baseline_2choice": dict(terms="current", order="heuristic", place="two_choice", payload="full"),
     "baseline_multi": dict(terms="current", order="heuristic", place="multi", payload="full"),
+    "impact_noext_2choice_nofetch": dict(terms="tfidf10", order="impact", place="two_choice", payload="none_nofetch"),
+    "baseline_noext": dict(terms="current", order="heuristic", place="hash", payload="none"),
+    "current_impact_noext_2choice": dict(terms="current", order="impact", place="two_choice", payload="none"),
+    "tfidf20_impact_noext_2choice": dict(terms="tfidf20", order="impact", place="two_choice", payload="none"),
 }
 
 
