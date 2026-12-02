@@ -54,6 +54,8 @@ EXCLUDED_DOMAINS = {
     "shinhancard.com",
     "shinhansec.com",
     "shinhanlife.co.kr",
+    # The site owner asked us to stop crawling it (2026-12-01).
+    "schorn.ch",
 }
 # `booru.org` is a free hosting platform for imageboards; every subdomain we've found ranking
 # (nyou/hypno/inflate/futaba/captions.booru.org) hosts adult/fetish content, so block the whole domain.

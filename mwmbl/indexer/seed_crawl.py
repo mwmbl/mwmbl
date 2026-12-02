@@ -55,6 +55,7 @@ from django_redis import get_redis_connection
 from redis import WatchError
 from redis.client import Pipeline
 
+from mwmbl.crawler.bucket import SEED_RESULTS, upload_indexed_documents
 from mwmbl.crawler.retrieve import crawl_batch
 from mwmbl.indexer.index_batches import index_new_documents
 from mwmbl.indexer.seed_domains import new_page_score, record_seed_domain_crawls, register_seed_domains
@@ -499,6 +500,9 @@ def _run_round(redis, record_key: str, token: int, fields: dict[str, str], index
     # Should the worker die between indexing the round and recording it, the round is run
     # again, and finds its pages already indexed: they are lost from the record, not counted twice.
     indexed = index_new_documents(documents, index_path)
+    if documents:
+        # Filed under the seed crawler, whose pages these are, never the user whose search started the crawl.
+        upload_indexed_documents(documents, datetime.now(timezone.utc), SEED_CRAWLER_USERNAME, SEED_RESULTS)
     # Combined Search has since written Staan's snippets of the new seeds, so the index alone
     # no longer says they were new. Only those this write stored count.
     new_seed_urls = set(json.loads(fields["new_seed_urls"]))

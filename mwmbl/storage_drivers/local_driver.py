@@ -22,6 +22,10 @@ def upload(data: bytes, name: str):
         file.write(data)
 
 
+def download(name: str) -> bytes:
+    return _safe_build_path(Path(STORAGE_BASE_PATH), name).read_bytes()
+
+
 def get_batches_for_prefix(prefix: str):
     path = _safe_build_path(Path(STORAGE_BASE_PATH), prefix)
     if not path.exists():
