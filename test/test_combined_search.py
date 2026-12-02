@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import pytest
 from allauth.account.models import EmailAddress
@@ -28,7 +28,9 @@ import mwmbl.tinysearchengine.combined_search as combined_search
 from mwmbl import pricing, search_setup
 from mwmbl.imagesearch import commons, seed_images
 from mwmbl.imagesearch.seed_images import ImageOutcome, ImageSelection, RankedImage
-from mwmbl.indexer import seed_crawl
+from mwmbl.indexer import index_batches, seed_crawl
+from mwmbl.indexer.index import tokenize_document
+from mwmbl.indexer.index_batches import IndexedURLs
 from mwmbl.membership import MembershipTier, VolunteerTier
 from mwmbl.models import ApiKey, Membership, UserBilling, VolunteerMembership, generate_api_key
 from mwmbl.quota import (
@@ -133,16 +135,15 @@ def stub_sources(monkeypatch):
             calls["calculator_query"] = query
             return list(index)
 
-        def fake_index(documents, query, path):
+        def fake_index(documents, path):
             calls["indexed"] = [document.url for document in documents]
-            calls["indexed_query"] = query
             if isinstance(new_urls, Exception):
                 raise new_urls
-            return set(new_urls)
+            return IndexedURLs(stored=set(new_urls), new=set(new_urls))
 
         monkeypatch.setattr(combined_search, "get_staan_results", fake_staan)
-        monkeypatch.setattr(combined_search, "index_new_results_against_query", fake_index)
-        monkeypatch.setattr(combined_search, "find_blacklisted_urls", lambda documents: set())
+        monkeypatch.setattr(combined_search, "index_new_documents", fake_index)
+        monkeypatch.setattr(combined_search, "buffer_staan_copies", lambda documents: None)
         # The router closed over the ranker at registration time, so the ranker instance
         # itself is what has to be patched, not the name in search_setup.
         from mwmbl.search_setup import combined_ranker
@@ -470,30 +471,13 @@ def test_an_empty_pool_is_an_empty_response_not_an_error(client, access_token, f
 
 
 @pytest.mark.django_db
-def test_staan_results_are_indexed_against_the_query(client, access_token, fresh_quota, stub_sources):
+def test_staan_results_are_indexed_as_crawled_pages(client, access_token, fresh_quota, stub_sources):
     calls = stub_sources(new_urls=("https://a.example/", "https://b.example/", "https://c.example/"))
 
     body = _get(client, access_token, query="rust").json()
 
     assert calls["indexed"] == [STAAN_RESULT.url]
-    assert calls["indexed_query"] == "rust"
     assert body["pages_indexed"] == 3
-
-
-@pytest.mark.django_db
-def test_blacklisted_staan_results_are_not_indexed(client, access_token, fresh_quota, stub_sources, monkeypatch):
-    """index_new_results_against_query bypasses index_documents' blacklist check."""
-    bad = Document("Bad", "https://badsite.test/x", "bad", 5.0, source=DocumentSource.STAAN)
-    calls = stub_sources(staan=(bad, STAAN_RESULT))
-    monkeypatch.setattr(
-        combined_search,
-        "find_blacklisted_urls",
-        lambda documents: {d.url for d in documents if urlparse(d.url).netloc == "badsite.test"},
-    )
-
-    _get(client, access_token)
-
-    assert calls["indexed"] == [STAAN_RESULT.url]
 
 
 @pytest.mark.django_db
@@ -516,33 +500,43 @@ def test_a_failed_index_write_still_serves_the_results(client, access_token, fre
     assert [result["url"] for result in body["results"]] == [INDEX_RESULT.url, STAAN_RESULT.url]
 
 
-def test_index_staan_results_writes_new_pages_once(tmp_path, monkeypatch):
+@pytest.fixture
+def staan_index_path(tmp_path, monkeypatch, redis_cache):
     index_path = Path(tmp_path) / "index.tinysearch"
     with TinyIndex.create(Document, str(index_path), num_pages=64, page_size=4096):
         pass
     monkeypatch.setattr(combined_search, "index_path", index_path)
-    monkeypatch.setattr(combined_search, "find_blacklisted_urls", lambda documents: set())
+    monkeypatch.setattr(index_batches, "filter_blacklisted_documents", lambda documents: documents)
+    return str(index_path)
 
-    assert combined_search.index_staan_results("tokio", [STAAN_RESULT]) == {STAAN_RESULT.url}
-    assert combined_search.index_staan_results("tokio", [STAAN_RESULT]) == set()
 
-    with TinyIndex(Document, str(index_path), "r") as index:
+def test_index_staan_results_writes_new_pages_once(staan_index_path):
+    assert combined_search.index_staan_results([STAAN_RESULT]) == {STAAN_RESULT.url}
+    assert combined_search.index_staan_results([STAAN_RESULT]) == set()
+
+    with TinyIndex(Document, staan_index_path, "r") as index:
         assert [document.url for document in index.retrieve("tokio")] == [STAAN_RESULT.url]
 
 
-def test_index_staan_results_marks_them_as_staans_in_the_index(tmp_path, monkeypatch):
+def test_index_staan_results_files_them_under_their_own_terms_alone(staan_index_path):
+    """As a crawled page is, so that what a search wrote does not say what was searched for."""
+    combined_search.index_staan_results([STAAN_RESULT])
+
+    with TinyIndex(Document, staan_index_path, "r") as index:
+        terms = {document.term for page in range(64) for document in index.get_page(page)}
+    tokens = tokenize_document(STAAN_RESULT.url, STAAN_RESULT.title, STAAN_RESULT.extract, None).tokens
+    assert terms and terms <= set(tokens)
+
+
+def test_index_staan_results_marks_them_as_staans_in_the_index(staan_index_path):
     """Not as STAAN, which the rankers read as a result of this request with Staan's rank in
     its score, and not as nothing, which would pass them off as our own crawl."""
-    index_path = Path(tmp_path) / "index.tinysearch"
-    with TinyIndex.create(Document, str(index_path), num_pages=64, page_size=4096):
-        pass
-    monkeypatch.setattr(combined_search, "index_path", index_path)
-    monkeypatch.setattr(combined_search, "find_blacklisted_urls", lambda documents: set())
+    combined_search.index_staan_results([STAAN_RESULT])
 
-    combined_search.index_staan_results("tokio", [STAAN_RESULT])
-
-    with TinyIndex(Document, str(index_path), "r") as index:
-        assert [document.source for document in index.retrieve("tokio")] == [DocumentSource.STAAN_INDEXED]
+    with TinyIndex(Document, staan_index_path, "r") as index:
+        assert [(document.source, document.score) for document in index.retrieve("tokio")] == [
+            (DocumentSource.STAAN_INDEXED, None)
+        ]
 
 
 # ---------------------------------------------------------------------------

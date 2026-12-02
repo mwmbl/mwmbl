@@ -150,8 +150,9 @@ def write_to_index(images: list[SourceImage]) -> None:
     try:
         indexing.index_images(images)
     except Exception as e:
-        # Only the type: a message can embed a file name.
-        logger.warning("Indexing images failed: %s", type(e).__name__)
+        # Only the type: a message can embed a file name. An error, not a warning, since a write that reached the
+        # index but not the crawl bucket is one a replay of the bucket onto a restored dump cannot restore.
+        logger.error("Indexing images failed: %s", type(e).__name__)
 
 
 def retrieve_outcome(future: asyncio.Future) -> None:
