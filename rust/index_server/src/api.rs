@@ -17,7 +17,7 @@ use futures_util::future::{Shared, join_all};
 use mwmbl_core::{
     agreement::Agreement,
     blacklist_providers::StaticBlacklistProvider,
-    indexer::{Document, TinyIndex},
+    indexer::{Document, Removal, TinyIndex},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -31,6 +31,7 @@ pub fn router(index: OpenIndex) -> Router {
         .route("/v1/documents", post(index_documents))
         .route("/v1/pages", post(index_pages))
         .route("/v1/retrieve", post(retrieve))
+        .route("/v1/remove", post(remove))
         .with_state(index)
 }
 
@@ -146,4 +147,25 @@ async fn retrieve(
         .map(|(term, documents)| Ok((term, documents?)))
         .collect::<anyhow::Result<_>>()?;
     Ok(Json(RetrieveResponse { results }))
+}
+
+#[derive(Deserialize)]
+struct RemoveRequest {
+    documents: Vec<Removal>,
+}
+
+#[derive(Serialize)]
+struct RemoveResponse {
+    num_removed: usize,
+}
+
+/// Removes each `{term, url}` from the documents the term retrieves, and counts the URLs
+/// removed.
+async fn remove(
+    State(index): State<OpenIndex>,
+    Json(request): Json<RemoveRequest>,
+) -> Result<Json<RemoveResponse>, ApiError> {
+    let index = open(index).await?;
+    let num_removed = index.remove(request.documents).await?;
+    Ok(Json(RemoveResponse { num_removed }))
 }

@@ -92,6 +92,9 @@ async fn indexed_documents_are_retrieved() {
     let (status, body) = post(&router, "/v1/retrieve", json!({"terms": ["rust"]})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"]["rust"].as_array().unwrap().len(), 1);
+    let removal = json!({"term": "rust", "url": "https://rust-lang.org/"});
+    let (status, body) = post(&router, "/v1/remove", json!({"documents": [removal]})).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"num_removed": 1})));
     let (status, _) = post(&router, "/v1/pages", json!({"pages": {"16": []}})).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }

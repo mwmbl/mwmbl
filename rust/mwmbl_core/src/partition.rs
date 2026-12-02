@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 
 use crate::{
     constants::METADATA_SIZE,
-    index::{PageIoError, pack_page, read_index_page},
-    indexer::{Document, PageItem, StoredPage, combine_documents, find_stored_copies},
+    index::{PageIoError, pack_page, read_index_page, write_index_page},
+    indexer::{Document, PageItem, Removal, StoredPage, combine_documents, find_stored_copies},
     rank::HeuristicRanker,
 };
 
@@ -31,12 +31,21 @@ pub(crate) enum PageRequest {
         mark_term_synced: Option<String>,
         reply: oneshot::Sender<StoredPage>,
     },
+    /// Replies with the URLs removed. Dropping the reply unanswered means the page was
+    /// skipped; the owner says why.
+    Remove {
+        page: usize,
+        removals: Vec<Removal>,
+        reply: oneshot::Sender<Vec<String>>,
+    },
 }
 
 impl PageRequest {
     fn page(&self) -> usize {
         match self {
-            PageRequest::Retrieve { page, .. } | PageRequest::Merge { page, .. } => *page,
+            PageRequest::Retrieve { page, .. }
+            | PageRequest::Merge { page, .. }
+            | PageRequest::Remove { page, .. } => *page,
         }
     }
 }
@@ -120,6 +129,15 @@ impl Owner {
                         respond(reply, stored_page);
                     }
                 }
+                PageRequest::Remove {
+                    page,
+                    removals,
+                    reply,
+                } => {
+                    if let Some(removed) = self.remove(page, &removals) {
+                        respond(reply, removed);
+                    }
+                }
             }
         }
     }
@@ -171,6 +189,37 @@ impl Owner {
             existing,
             stored_copies,
         })
+    }
+
+    /// Removes the documents the removals match from the page, and writes it if there were
+    /// any. Returns their URLs, or `None`, having said why, if the page is skipped.
+    fn remove(&self, page: usize, removals: &[Removal]) -> Option<Vec<String>> {
+        let offset = self.offset(page);
+        let existing: Vec<Document> =
+            match read_index_page(&self.file, offset, self.page_size, None) {
+                Ok(existing) => existing,
+                Err(error) => {
+                    eprintln!("Skipping a removal from index page {page}: {error}");
+                    return None;
+                }
+            };
+        let (removed, kept): (Vec<Document>, Vec<Document>) = existing
+            .into_iter()
+            .partition(|doc| removals.iter().any(|removal| removal.matches(doc)));
+        if removed.is_empty() {
+            return Some(Vec::new());
+        }
+        let items: Vec<PageItem> = kept.iter().map(PageItem).collect();
+        if let Err(error) = write_index_page(&self.file, offset, self.page_size, &items) {
+            eprintln!("Skipping a removal from index page {page}: {error}");
+            return None;
+        }
+        Some(
+            removed
+                .into_iter()
+                .map(|doc| doc.url().to_owned())
+                .collect(),
+        )
     }
 }
 
