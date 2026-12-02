@@ -313,12 +313,7 @@ impl TinyIndex {
                 }
             }
         }
-        let partitions = Partitions::start(
-            &Arc::new(file),
-            metadata.page_size,
-            metadata.num_pages,
-            num_threads,
-        )?;
+        let partitions = Partitions::start(&Arc::new(file), metadata.page_size, num_threads)?;
 
         Ok(Self {
             mode,
