@@ -18,97 +18,118 @@
 //! client ever does a read-modify-write of a page itself.
 
 pub mod api;
-pub mod ownership;
 
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, bail};
+use futures_util::FutureExt;
+use mwmbl_core::indexer::TinyIndex;
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
 };
 
-/// Enough runtime threads to parse and answer requests; the index work is done on the
-/// indexes' own owner threads.
-const WORKER_THREADS: usize = 4;
-
 /// Serves the indexes at `index_paths`, named by their keys, on `socket_path` until
-/// `shutdown` completes, and then until every request already queued has been applied. An
-/// index whose lock isn't held by then, because the server it replaces never released it,
-/// fails the requests queued for it rather than waiting.
+/// `shutdown` completes, and then until every request already received has been answered.
+///
+/// The socket is bound at once, and requests wait until the server holds the indexes'
+/// locks. During a deploy the server being replaced keeps them until it has applied its
+/// last writes and exits, and the new one takes over its queue without failing a request.
+/// If `shutdown` completes before the locks are held, the waiting requests fail.
 ///
 /// # Errors
 ///
-/// Fails if an index can't be opened, the socket can't be bound, or serving fails.
+/// Fails if the socket can't be bound, an index can't be opened, or serving fails.
 pub async fn serve(
     socket_path: &Path,
     index_paths: &[(String, PathBuf)],
     num_threads: usize,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let indexes = Arc::new(ownership::open_indexes(index_paths, num_threads)?);
     let listener = bind(socket_path)?;
-    let waiting = Arc::clone(&indexes);
-    let shutdown = async move {
-        shutdown.await;
-        for index in waiting.values() {
-            index.abandon_lock_wait();
+    let (opened, indexes) = oneshot::channel();
+    let shutdown = shutdown.shared();
+    let serving = async {
+        axum::serve(listener, api::router(indexes.shared()))
+            .with_graceful_shutdown(shutdown.clone())
+            .await
+            .context("The index server failed")
+    };
+    let opening = async {
+        tokio::select! {
+            indexes = open_indexes(index_paths, num_threads) => {
+                let indexes = Arc::new(indexes?);
+                if opened.send(Arc::clone(&indexes)).is_err() {
+                    bail!("The index server stopped before its indexes were open");
+                }
+                Ok(Some(indexes))
+            }
+            () = shutdown.clone() => {
+                // Fails the requests waiting for the indexes.
+                drop(opened);
+                Ok(None)
+            }
         }
     };
-    axum::serve(listener, api::router(Arc::clone(&indexes)))
-        .with_graceful_shutdown(shutdown)
+    let ((), indexes) = tokio::try_join!(serving, opening)?;
+    // Dropping the last handle to an index joins its owner threads, which would block a
+    // runtime thread.
+    tokio::task::spawn_blocking(move || drop(indexes))
         .await
-        .context("The index server failed")?;
-    ownership::close(indexes).await
+        .context("Could not close the indexes")
 }
 
-/// Binds the socket, readable and writable by this user alone. A socket already at the
-/// path is one a server this container ran before left, which nothing listens on.
-fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
-    match fs::symlink_metadata(socket_path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            fs::remove_file(socket_path).context("Could not remove the old index server socket")?;
-        }
-        Ok(_) => bail!("{} exists and is not a socket", socket_path.display()),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Could not check the socket path"),
+async fn open_indexes(
+    index_paths: &[(String, PathBuf)],
+    num_threads: usize,
+) -> anyhow::Result<HashMap<String, TinyIndex>> {
+    let mut indexes = HashMap::new();
+    for (name, path) in index_paths {
+        let index = TinyIndex::open_when_unlocked(path, num_threads)
+            .await
+            .with_context(|| format!("Could not open the {name} index"))?;
+        indexes.insert(name.clone(), index);
     }
-    let listener = UnixListener::bind(socket_path).context("Could not bind the socket")?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
-        .context("Could not restrict the socket")?;
-    Ok(listener)
+    Ok(indexes)
 }
 
-/// Runs `serve` on a runtime of its own until the process gets SIGTERM or SIGINT.
+/// Binds the socket, replacing one a server this container ran before left behind.
+fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
+    match fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not remove the old index server socket"),
+    }
+    UnixListener::bind(socket_path).context("Could not bind the socket")
+}
+
+/// Runs `serve` on a runtime of its own until the process gets SIGTERM.
 ///
 /// # Errors
 ///
-/// Fails as `serve` does, or if the runtime or the signal handlers can't be set up.
+/// Fails as `serve` does, or if the runtime or the signal handler can't be set up.
 pub fn run(
     socket_path: &Path,
     index_paths: &[(String, PathBuf)],
     num_threads: usize,
 ) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKER_THREADS)
-        .enable_all()
-        .build()
-        .context("Could not start a runtime")?;
-    runtime.block_on(async {
+    let runtime = tokio::runtime::Runtime::new().context("Could not start a runtime")?;
+    let served = runtime.block_on(async {
         let mut terminate = signal(SignalKind::terminate()).context("Could not handle SIGTERM")?;
-        let mut interrupt = signal(SignalKind::interrupt()).context("Could not handle SIGINT")?;
         let shutdown = async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
+            terminate.recv().await;
         };
         serve(socket_path, index_paths, num_threads, shutdown).await
-    })
+    });
+    // A server stopped before it got its locks is still blocked waiting for one, so don't
+    // wait for that.
+    runtime.shutdown_background();
+    served
 }
