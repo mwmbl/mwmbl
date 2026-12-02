@@ -25,6 +25,10 @@ def upload(data: bytes, name: str):
     bucket.put(Body=data)
 
 
+def download(name: str) -> bytes:
+    return _get_bucket(name).get()["Body"].read()
+
+
 def get_batches_for_prefix(prefix):
     s3 = boto3.resource(
         "s3", endpoint_url=ENDPOINT_URL, aws_access_key_id=KEY_ID, aws_secret_access_key=APPLICATION_KEY

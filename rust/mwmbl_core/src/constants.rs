@@ -52,6 +52,8 @@ pub static EXCLUDED_DOMAINS: phf::Set<&'static str> = phf_set! {
     "shinhancard.com",
     "shinhansec.com",
     "shinhanlife.co.kr",
+    // The site owner asked us to stop crawling it (2026-12-01).
+    "schorn.ch",
 };
 
 pub static CORE_DOMAINS: [&str; 9] = [
