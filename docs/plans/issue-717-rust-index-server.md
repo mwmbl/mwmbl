@@ -68,8 +68,10 @@ fixes `find_stored_copies`, which was inverted relative to `mwmbl/indexer/agreem
 Axum on a Unix socket: `POST /v1/documents` (`index_documents`, returning stored URLs,
 new URLs, page counts and agreements), `POST /v1/pages`, `POST /v1/retrieve` and
 `GET /v1/health`. Exposed as `mwmbl_rank.serve_index(socket_path, index_path,
-num_threads)`. The server takes the `flock` before it binds; until then clients cannot
-connect and retry. On SIGTERM it drains its queues and exits.
+num_threads)`. The server binds at once and queues writes until it holds the `flock`, so
+during a deploy the new container accepts requests while the old one finishes; Dokku's
+wait-to-retire (~60 s) is longer than the clients' retry budget, so they must not have to
+wait to connect. On SIGTERM it drains its queues and exits.
 
 - Tests drive the router with `tower::ServiceExt::oneshot`.
 
