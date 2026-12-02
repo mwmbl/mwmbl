@@ -36,6 +36,9 @@ django.setup()
 import csv  # noqa: E402
 
 import mmh3  # noqa: E402
+import numpy as np  # noqa: E402
+import xgboost  # noqa: E402
+import zstandard  # noqa: E402
 from django.conf import settings  # noqa: E402
 
 from mwmbl.indexer.index import STOPWORDS, prepare_url_for_tokenizing, tokenize_document  # noqa: E402
@@ -54,7 +57,15 @@ AUTOCOMPLETE_QUERIES = Path("devdata/rankeval/queries.csv")
 # A posting: an 8-byte URL hash, a byte of field bits and position, a byte of quantised
 # impact. A page holds this many after a small header.
 POSTING_BYTES = 10
-POSTINGS_PER_PAGE = (4096 - 16) // POSTING_BYTES
+PAGE_HEADER_BYTES = 16
+POSTINGS_PER_PAGE = (4096 - PAGE_HEADER_BYTES) // POSTING_BYTES
+# Bits of the posting's second byte: which fields hold the term, a position bucket, a quality bucket.
+FIELD_BITS = {"title": 1, "url": 2, "extract": 4}
+POSITION_EDGES = [1, 3, 8]
+# Key spaces for the packed codecs: a URL hash truncated to 40 bits (a 0.07% chance that a
+# given key also names another of 790M documents), or a dense doc ID for 790M documents.
+HASH40_UNIVERSE = 2**40
+DENSE_UNIVERSE = 2**30
 # Query-likelihood smoothing: pseudo-counts given to the corpus distribution.
 QLM_MU = 10_000
 PAGE_SIZE = 4096
@@ -261,6 +272,154 @@ def impact_score(term: str, doc: Document, stats) -> float:
     return score * quality_prior(doc)
 
 
+def posting_meta(term: str, doc: Document) -> int:
+    """The posting's second byte: field bits (3), first-position bucket (2), quality bucket (3).
+
+    The position is the term's first token position in the highest-weighted field holding it."""
+    fields = field_tokens(doc)
+    term_tokens = term.split()
+    field_bits = 0
+    position = None
+    for field in ["title", "url", "extract"]:
+        tokens = fields[field]
+        sequence = tokens if len(term_tokens) == 1 else get_bigrams(len(tokens), tokens)
+        if term in sequence:
+            field_bits |= FIELD_BITS[field]
+            if position is None:
+                position = sequence.index(term)
+    position_bucket = sum(position >= edge for edge in POSITION_EDGES) if position is not None else 3
+    return field_bits | position_bucket << 3 | quality_bucket(doc) << 5
+
+
+def quality_bucket(doc: Document) -> int:
+    """quality_prior in 3 bits: 0 for junk, 1-7 across its [0.5, 2] range otherwise."""
+    prior = quality_prior(doc)
+    if prior < 0.5:
+        return 0
+    return 1 + min(6, int((prior - 0.5) / 1.5 * 7))
+
+
+def get_meta(docs, doc_terms, terms_kind):
+    cache_path = CACHE / f"meta-{terms_kind}.pkl"
+    if cache_path.exists():
+        return pickle.loads(cache_path.read_bytes())
+    meta = {
+        (term, doc_id): posting_meta(term, docs[doc_id]) for doc_id, terms in enumerate(doc_terms) for term in terms
+    }
+    cache_path.write_bytes(pickle.dumps(meta))
+    return meta
+
+
+# --- posting page codecs ------------------------------------------------------------
+#
+# Each returns how many of a page's postings, taken in priority order, fit in 4 KB. A page
+# must say which term each posting belongs to, so every codec but "fixed10" (the earlier,
+# optimistic count) pays for a header per term group on the page.
+
+
+def elias_fano_bits(count: int, universe: int) -> int:
+    """Bits to store `count` sorted keys from [0, universe)."""
+    return count * (2 + max(0, int(math.log2(universe / count))))
+
+
+def gamma_bits(count: int) -> int:
+    return 2 * int(math.log2(count)) + 1
+
+
+def fit_incremental(kept, group_bits, posting_bits):
+    """The longest prefix of `kept` that fits, for a codec whose size is a sum over groups."""
+    budget = (PAGE_SIZE - PAGE_HEADER_BYTES) * 8
+    group_sizes = Counter()
+    total = 0
+    for num_fit, (term, _) in enumerate(kept):
+        size = group_sizes[term]
+        total += group_bits(size + 1) - (group_bits(size) if size else 0) + posting_bits
+        if total > budget:
+            return num_fit
+        group_sizes[term] = size + 1
+    return len(kept)
+
+
+def fit_zstd(kept, url_hashes, meta, impacts):
+    """Real bytes: column-wise groups sorted by term hash, keys sorted within a group, zstd."""
+    compressor = zstandard.ZstdCompressor(level=9)
+    budget = PAGE_SIZE - PAGE_HEADER_BYTES
+
+    def encoded_size(prefix):
+        groups = defaultdict(list)
+        for term, doc_id in prefix:
+            groups[mmh3.hash(term, signed=False)].append(
+                (url_hashes[doc_id], meta[(term, doc_id)], impacts[(term, doc_id)])
+            )
+        term_hashes = sorted(groups)
+        rows = [row for term_hash in term_hashes for row in sorted(groups[term_hash])]
+        columns = [
+            np.array(term_hashes, dtype="<u4").tobytes(),
+            np.array([len(groups[term_hash]) for term_hash in term_hashes], dtype="<u2").tobytes(),
+            np.array([row[0] for row in rows], dtype="<u8").tobytes(),
+            bytes(row[1] for row in rows),
+            bytes(row[2] for row in rows),
+        ]
+        return len(compressor.compress(b"".join(columns)))
+
+    if encoded_size(kept) <= budget:
+        return len(kept)
+    low, high = 0, len(kept)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if encoded_size(kept[:middle]) <= budget:
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def fit_fingerprinted(kept, bits_for):
+    """The other layout: no term headers, a 16-bit term fingerprint in every posting.
+
+    A crowded page holds about one posting per term, where a header per term costs more than
+    a fingerprint per posting. A query term matches another term's fingerprint on a page
+    with ~300 terms 0.5% of the time; the simulation ignores those false matches."""
+    budget = (PAGE_SIZE - PAGE_HEADER_BYTES) * 8
+    num_fit = len(kept)
+    while num_fit and bits_for(num_fit) > budget:
+        num_fit -= 1
+    return num_fit
+
+
+def best_layout(group_bits, posting_bits, fingerprinted_bits):
+    """A page uses whichever layout fits more of its postings, flagged in its header."""
+
+    def fit(kept, **_):
+        return max(fit_incremental(kept, group_bits, posting_bits), fit_fingerprinted(kept, fingerprinted_bits))
+
+    return fit
+
+
+def packed(universe):
+    # Grouped: a 24-bit term fingerprint and a gamma-coded count per group, Elias-Fano coded
+    # keys per group. Fingerprinted: Elias-Fano over (fingerprint, key) for the whole page.
+    # Either way 16 bits of field, position, quality and impact per posting.
+    return best_layout(
+        lambda n: 24 + gamma_bits(n) + elias_fano_bits(n, universe),
+        16,
+        lambda n: elias_fano_bits(n, 2**16 * universe) + 16 * n,
+    )
+
+
+CODECS = {
+    # 10 bytes per posting, no way to tell terms apart: the earlier experiment's count.
+    "fixed10": lambda kept, **_: min(len(kept), POSTINGS_PER_PAGE),
+    # 10-byte postings with a 4-byte term hash and a 1-byte count per term group, or
+    # 12-byte postings that carry a 2-byte term fingerprint.
+    "fixed": best_layout(lambda n: 5 * 8, 10 * 8, lambda n: 12 * 8 * n),
+    # The grouped fixed layout's bytes, column-wise, compressed with zstd.
+    "zstd": lambda kept, url_hashes, meta, impacts: fit_zstd(kept, url_hashes, meta, impacts),
+    "packed40": packed(HASH40_UNIVERSE),
+    "packed_dense": packed(DENSE_UNIVERSE),
+}
+
+
 # --- building pages -----------------------------------------------------------------
 
 
@@ -319,7 +478,7 @@ def order_page(entries, scores):
     return [(term, doc_id) for _, _, term, doc_id in ranked]
 
 
-def build(docs, doc_terms, scores, placement: Placement, payload_kind: str, seed: int = 0):
+def build(docs, doc_terms, scores, placement: Placement, payload_kind: str, seed: int = 0, codec=None):
     arrival = list(range(len(docs)))
     random.Random(seed).shuffle(arrival)
     page_entries = defaultdict(list)
@@ -343,7 +502,7 @@ def build(docs, doc_terms, scores, placement: Placement, payload_kind: str, seed
             seen_titles.add(doc.title)
             kept.append((term, doc_id))
         if payload_kind == "postings":
-            pages[page_index] = kept[:POSTINGS_PER_PAGE]
+            pages[page_index] = kept[: codec(kept)]
             continue
         items = [payload(docs[doc_id], term, payload_kind) for term, doc_id in kept]
         _, num_stored = pack_index_page(PAGE_SIZE, items)
@@ -427,6 +586,158 @@ def evaluate(corpus, pages, placement, payload_kind, rankers, scores=None, max_s
     }
 
 
+# --- posting pages: a two-stage evaluation -----------------------------------------
+
+STAGE_ONE_FEATURES = [
+    "sum_impact",
+    "max_impact",
+    "unigrams_matched",
+    "unigram_share",
+    "bigrams_matched",
+    "title_unigrams",
+    "url_unigrams",
+    "extract_unigrams",
+    "all_in_title",
+    "first_position_hits",
+    "best_position",
+    "quality",
+    "query_unigrams",
+]
+
+
+def stage_one_features(query, pages, placement, impacts, meta):
+    """What a query can compute from the postings alone: one feature row per candidate."""
+    terms = tokenize(query)
+    unigrams = set(terms)
+    bigrams = set(get_bigrams(len(terms), terms))
+    page_reads = set()
+    rows = {}
+    for key in unigrams | bigrams:
+        for page_index in placement.lookup_pages(key):
+            page_reads.add(page_index)
+            for term, doc_id in pages.get(page_index, []):
+                if term != key:
+                    continue
+                row = rows.setdefault(doc_id, dict.fromkeys(STAGE_ONE_FEATURES, 0) | {"best_position": 4})
+                impact = impacts[(term, doc_id)]
+                posting = meta[(term, doc_id)]
+                row["sum_impact"] += impact
+                row["max_impact"] = max(row["max_impact"], impact)
+                row["quality"] = posting >> 5
+                if key in bigrams:
+                    row["bigrams_matched"] += 1
+                    continue
+                position = posting >> 3 & 3
+                row["unigrams_matched"] += 1
+                row["title_unigrams"] += bool(posting & FIELD_BITS["title"])
+                row["url_unigrams"] += bool(posting & FIELD_BITS["url"])
+                row["extract_unigrams"] += bool(posting & FIELD_BITS["extract"])
+                row["first_position_hits"] += position == 0
+                row["best_position"] = min(row["best_position"], position)
+    for row in rows.values():
+        row["query_unigrams"] = len(unigrams)
+        row["unigram_share"] = row["unigrams_matched"] / len(unigrams)
+        row["all_in_title"] = int(row["title_unigrams"] == len(unigrams))
+    doc_ids = list(rows)
+    matrix = np.array([[rows[doc_id][name] for name in STAGE_ONE_FEATURES] for doc_id in doc_ids], dtype=float)
+    return terms, doc_ids, matrix.reshape(len(doc_ids), len(STAGE_ONE_FEATURES)), len(page_reads)
+
+
+# The features a posting of only a URL hash and an impact byte supports.
+IMPACT_ONLY_FEATURES = [
+    "sum_impact",
+    "max_impact",
+    "unigrams_matched",
+    "unigram_share",
+    "bigrams_matched",
+    "query_unigrams",
+]
+
+
+def learned_stage_one(per_query, labels, features_used, folds: int = 5):
+    """XGBoost ranking on the stage-one features, cross-validated by query."""
+    columns = [STAGE_ONE_FEATURES.index(name) for name in features_used]
+    fold_of = {query: i % folds for i, query in enumerate(random.Random(0).sample(list(per_query), len(per_query)))}
+    predictions = {}
+    for fold in range(folds):
+        train = [query for query in per_query if fold_of[query] != fold and len(per_query[query][1])]
+        features = np.vstack([per_query[query][2][:, columns] for query in train])
+        targets = np.concatenate([labels[query] for query in train])
+        groups = [len(per_query[query][1]) for query in train]
+        model = xgboost.XGBRanker(
+            objective="rank:ndcg",
+            n_estimators=300,
+            max_depth=4,
+            learning_rate=0.05,
+            lambdarank_pair_method="topk",
+            lambdarank_num_pair_per_sample=50,
+        )
+        model.fit(features, targets, group=groups)
+        for query in per_query:
+            if fold_of[query] == fold and len(per_query[query][1]):
+                predictions[query] = model.predict(per_query[query][2][:, columns])
+    return predictions
+
+
+def stage_one_order(mode, matrix, learned_scores):
+    column = {name: matrix[:, i] for i, name in enumerate(STAGE_ONE_FEATURES)}
+    if mode == "impact":
+        score = column["sum_impact"]
+    elif mode == "coord":
+        # Most query words matched first, then title matches, then summed impact.
+        score = column["unigrams_matched"] * 1e6 + column["title_unigrams"] * 1e3 + column["sum_impact"]
+    else:
+        score = learned_scores
+    return np.argsort(-score, kind="stable")
+
+
+def evaluate_postings(corpus, pages, placement, impacts, meta, ranker, modes, fetches):
+    docs = corpus["docs"]
+    url_ids = {doc.url: doc_id for doc_id, doc in enumerate(docs)}
+    per_query = {query: stage_one_features(query, pages, placement, impacts, meta) for query in corpus["queries"]}
+    labels = {
+        query: np.array([corpus["judgments"][query].get(docs[doc_id].url, 0) for doc_id in doc_ids])
+        for query, (_, doc_ids, _, _) in per_query.items()
+    }
+    learned = {
+        "learned": learned_stage_one(per_query, labels, STAGE_ONE_FEATURES) if "learned" in modes else {},
+        "learned_impact_only": (
+            learned_stage_one(per_query, labels, IMPACT_ONLY_FEATURES) if "learned_impact_only" in modes else {}
+        ),
+    }
+    num_queries = len(per_query)
+    results = []
+    for mode in modes:
+        for fetch in fetches:
+            totals = defaultdict(float)
+            for query, (terms, doc_ids, matrix, num_reads) in per_query.items():
+                judged = corpus["judgments"][query]
+                good = {url_ids[url]: gain for url, gain in judged.items() if gain >= 2 and url in url_ids}
+                order = stage_one_order(mode, matrix, learned.get(mode, {}).get(query)) if doc_ids else []
+                fetched = [doc_ids[i] for i in order[:fetch]]
+                totals["good_gain"] += sum(good.values())
+                totals["good_gain_candidates"] += sum(good.get(doc_id, 0) for doc_id in doc_ids)
+                totals["good_gain_fetched"] += sum(good.get(doc_id, 0) for doc_id in fetched)
+                totals["reads"] += num_reads
+                totals["candidates"] += len(doc_ids)
+                documents = [Document(docs[doc_id].title, docs[doc_id].url, docs[doc_id].extract) for doc_id in fetched]
+                retrieval = Retrieval(query, terms, [], False, [], documents)
+                ranked = ranker.search_retrieved(retrieval, [])
+                totals["ndcg_ltr"] += ndcg_at_10([result.url for result in ranked], judged)
+            results.append(
+                {
+                    "stage_one": mode,
+                    "fetch": fetch,
+                    "ndcg_ltr": totals["ndcg_ltr"] / num_queries,
+                    "recall_good_gain": totals["good_gain_candidates"] / totals["good_gain"],
+                    "fetched_good_gain": totals["good_gain_fetched"] / totals["good_gain"],
+                    "reads_per_query": totals["reads"] / num_queries,
+                    "candidates_per_query": totals["candidates"] / num_queries,
+                }
+            )
+    return results
+
+
 # --- arms ---------------------------------------------------------------------------
 
 ARMS = {
@@ -480,6 +791,8 @@ def main():
     parser.add_argument("--docs-per-page", type=int, default=30, help="multi: copies one page is sized for")
     parser.add_argument("--max-term-pages", type=int, default=8, help="multi: most pages one term gets")
     parser.add_argument("--fetch", type=int, nargs="+", default=[10, 20, 50, 100], help="postings: docs fetched")
+    parser.add_argument("--codecs", default="fixed10", help="postings: page codecs, comma separated")
+    parser.add_argument("--stage-one", default="impact", help="postings: impact, coord, learned; comma separated")
     parser.add_argument("--out", default=str(CACHE / "results.jsonl"))
     args = parser.parse_args()
 
@@ -506,6 +819,9 @@ def main():
         doc_terms = doc_terms_cache[arm["terms"]]
         scores = get_scores(arm["order"], docs, doc_terms, arm["terms"], stats)
         term_counts = Counter(term for terms in doc_terms for term in terms)
+        if arm["payload"] == "postings":
+            run_postings(arm_name, arm, args, corpus, doc_terms, scores, term_counts, all_rankers["ltr"])
+            continue
         for num_pages in args.pages:
             start = time.time()
             placement = Placement(arm["place"], num_pages, term_counts, args.docs_per_page, args.max_term_pages)
@@ -531,6 +847,44 @@ def main():
                 print(json.dumps(result), flush=True)
                 with open(args.out, "a") as out:
                     out.write(json.dumps(result) + "\n")
+
+
+def run_postings(arm_name, arm, args, corpus, doc_terms, scores, term_counts, ranker):
+    docs = corpus["docs"]
+    meta = get_meta(docs, doc_terms, arm["terms"])
+    max_score = max(scores.values())
+    impacts = {pair: quantise(score, max_score) for pair, score in scores.items()}
+    url_hashes = [mmh3.hash64(doc.url, signed=False)[0] for doc in docs]
+    for codec_name in args.codecs.split(","):
+        codec = CODECS[codec_name]
+
+        def fit(kept):
+            return codec(kept, url_hashes=url_hashes, meta=meta, impacts=impacts)
+
+        for num_pages in args.pages:
+            start = time.time()
+            placement = Placement(arm["place"], num_pages, term_counts, args.docs_per_page, args.max_term_pages)
+            pages = build(docs, doc_terms, scores, placement, "postings", codec=fit)
+            copies = sum(len(kept) for kept in pages.values())
+            groups = sum(len({term for term, _ in kept}) for kept in pages.values())
+            build_info = {
+                "arm": arm_name,
+                **arm,
+                "codec": codec_name,
+                "pages": num_pages,
+                "mb": num_pages * PAGE_SIZE / 2**20,
+                "terms_per_doc": sum(map(len, doc_terms)) / len(docs),
+                "copies_per_doc": copies / len(docs),
+                "postings_per_page": copies / num_pages,
+                "terms_per_page": groups / num_pages,
+                "docs_kept": len({doc_id for kept in pages.values() for _, doc_id in kept}),
+            }
+            modes = args.stage_one.split(",")
+            for result in evaluate_postings(corpus, pages, placement, impacts, meta, ranker, modes, args.fetch):
+                row = build_info | result | {"seconds": round(time.time() - start)}
+                print(json.dumps(row), flush=True)
+                with open(args.out, "a") as out:
+                    out.write(json.dumps(row) + "\n")
 
 
 if __name__ == "__main__":
