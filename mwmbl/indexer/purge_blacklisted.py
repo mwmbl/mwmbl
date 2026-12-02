@@ -14,6 +14,7 @@ retrieval still filters them out, and they are only reachable through terms like
 "wikipedia," that no query produces any more.
 
 Not every copy of a document comes from its own tokens, though. index_results_against_query
+(Super Search's write, and Combined Search's until it indexed Staan's results as crawled pages)
 files documents under the *query's* unigrams and bigrams, and curation files them under the
 curated term; those terms are arbitrary and unrecoverable from the document's text. Each
 such copy carries the term it was filed under, so the copy that retrieval surfaced is

@@ -306,17 +306,16 @@ fn wiki_score(url: &str) -> f64 {
     wiki::get_wiki_score(url)
 }
 
-/// Runs the index server on `socket_path` for the indexes in `index_paths`, a list of (name,
-/// path) pairs, until the process gets SIGTERM. The GIL is released throughout, so this is
-/// for a process of its own.
+/// Runs the index server on `socket_path` for the index at `index_path` until the process
+/// gets SIGTERM. The GIL is released throughout, so this is for a process of its own.
 #[pyfunction]
 fn serve_index(
     py: Python<'_>,
     socket_path: PathBuf,
-    index_paths: Vec<(String, PathBuf)>,
+    index_path: PathBuf,
     num_threads: usize,
 ) -> PyResult<()> {
-    py.allow_threads(move || index_server::run(&socket_path, &index_paths, num_threads))
+    py.allow_threads(move || index_server::run(&socket_path, &index_path, num_threads))
         .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))
 }
 

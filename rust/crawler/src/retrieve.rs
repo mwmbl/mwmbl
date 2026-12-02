@@ -6,7 +6,7 @@ use rand::seq::IndexedRandom;
 use readabilityrs::ReadabilityOptions;
 #[cfg(feature = "servo")]
 use std::str::FromStr;
-use std::{cmp::max, collections::HashSet};
+use std::{cmp::max, collections::HashSet, panic};
 use tokio::task::spawn_blocking;
 
 #[cfg(feature = "servo")]
@@ -312,22 +312,33 @@ pub async fn crawl(
     }
 
     let owned_url = url.clone();
-    let crawl_result =
-        match spawn_blocking(move || sanitize(&html, resolved_url, status, timestamp, owned_url))
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    claimed_url,
-                    CrawlResult::AbortError {
-                        timestamp,
-                        url,
-                        _err: err.into(),
-                    },
-                );
-            }
-        };
+    let crawl_result = match spawn_blocking(move || {
+        panic::catch_unwind(move || sanitize(&html, resolved_url, status, timestamp, owned_url))
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => {
+            return (
+                claimed_url,
+                CrawlResult::AbortError {
+                    timestamp,
+                    url,
+                    _err: anyhow::anyhow!("Caught panic"),
+                },
+            );
+        }
+        Err(err) => {
+            return (
+                claimed_url,
+                CrawlResult::AbortError {
+                    timestamp,
+                    url,
+                    _err: err.into(),
+                },
+            );
+        }
+    };
 
     (claimed_url, crawl_result)
 }

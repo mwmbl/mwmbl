@@ -219,7 +219,7 @@ def restore_index(client, bucket: str, key: str, output_path: Path):
     """
     if output_path.exists():
         raise FileExistsError(f"{output_path} already exists; restore to a new path")
-    manifest = json.loads(client.get_object(Bucket=bucket, Key=_manifest_key(key))["Body"].read())
+    manifest = read_manifest(client, bucket, key)
     partial_path = output_path.with_name(output_path.name + ".partial")
     sha256 = hashlib.sha256()
     size = 0
@@ -278,6 +278,10 @@ def get_cached_dumps() -> list[dict]:
         dumps = list_dumps(client, bucket, os.environ["MWMBL_DUMP_PUBLIC_URL"])
         cache.set(DUMPS_CACHE_KEY, dumps, DUMPS_CACHE_SECONDS)
     return dumps
+
+
+def read_manifest(client, bucket: str, key: str) -> dict:
+    return json.loads(client.get_object(Bucket=bucket, Key=_manifest_key(key))["Body"].read())
 
 
 def _manifest_key(key: str) -> str:
