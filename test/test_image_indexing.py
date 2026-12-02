@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
+from test_bucket import record_uploads
 from test_image_search import make_image
 from test_index_batches import PATCH_TARGET, snapshot_blacklist
 
@@ -31,6 +32,11 @@ def index_path(tmp_path, settings):
     settings.INDEX_NAME = path.name
     with patch(PATCH_TARGET, return_value=snapshot_blacklist(set())):
         yield str(path)
+
+
+@pytest.fixture(autouse=True)
+def uploads(monkeypatch):
+    return record_uploads(monkeypatch)
 
 
 def written(index_path) -> list[Document]:
@@ -99,6 +105,22 @@ def test_a_written_file_keeps_its_licence_in_the_index_under_its_own_terms(index
     assert {"panda", "zoo"} <= {document.term for document in documents}
     assert {document.url for document in documents} == {URL}
     assert {document.source for document in documents} == {DocumentSource.COMMONS_CC_BY_SA_4_0}
+
+
+def test_a_written_file_is_uploaded_as_it_was_handed_to_the_index(index_path, uploads):
+    indexing.index_images([image()])
+
+    ((name, uploaded),) = uploads
+    assert "/image-results/commons/" in name
+    documents = [Document(**document) for document in uploaded["documents"]]
+    assert [(document.url, document.source) for document in documents] == [(URL, DocumentSource.COMMONS_CC_BY_SA_4_0)]
+    assert documents[0].last_crawled is not None
+
+
+def test_nothing_is_uploaded_when_no_file_is_worth_writing(index_path, uploads):
+    indexing.index_images([image("File:IMG_1234.jpg", description="")])
+
+    assert uploads == []
 
 
 def test_a_blocked_file_is_not_written(index_path):
