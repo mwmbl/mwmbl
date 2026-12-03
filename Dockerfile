@@ -55,6 +55,10 @@ RUN SODIR=/venv/lib/python3.11/site-packages/mwmbl_rank && \
     cp /app/mwmbl_rank/target/release/deps/libxgboost.so "$SODIR/" && \
     patchelf --set-rpath '$ORIGIN' "$SODIR/mwmbl_rank.cpython-311-x86_64-linux-gnu.so"
 
+# The index server is an executable of its own, which mwmbl.main starts beside gunicorn.
+RUN cargo build --release --locked --manifest-path /app/rust/index_server/Cargo.toml && \
+    cp /app/rust/index_server/target/release/mwmbl-index-server /venv/bin/
+
 FROM base as final
 
 RUN apt-get update && apt-get install -y postgresql-client && rm -rf /var/lib/apt/lists/*

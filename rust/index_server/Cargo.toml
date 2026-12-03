@@ -3,6 +3,10 @@ name = "index_server"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "mwmbl-index-server"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8"
