@@ -72,11 +72,9 @@ class IndexServer:
     child that was already reaped returns at once, with a return code of 0.
     """
 
-    def __init__(self, socket_path: str, index_path: str, num_threads: int):
+    def __init__(self, binary: str, socket_path: str, index_path: str, num_threads: int):
         os.makedirs(os.path.dirname(socket_path), exist_ok=True)
-        self.process = subprocess.Popen(
-            [sys.executable, "-m", "mwmbl.indexer.index_server", socket_path, index_path, str(num_threads)]
-        )
+        self.process = subprocess.Popen([binary, socket_path, index_path, str(num_threads)])
         self.stopping = False
         logger.info("Started the index server (pid %d)", self.process.pid)
 
@@ -178,6 +176,7 @@ def run():
             # Before gunicorn forks, like the task queue, and stopped once the workers have
             # finished the requests that write through it.
             index_server = IndexServer(
+                settings.INDEX_SERVER_BINARY,
                 settings.INDEX_SERVER_SOCKET,
                 f"{settings.DATA_PATH}/{settings.INDEX_NAME}",
                 settings.INDEX_SERVER_THREADS,
