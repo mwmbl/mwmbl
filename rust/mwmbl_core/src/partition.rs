@@ -41,9 +41,14 @@ impl PageRequest {
     }
 }
 
+/// One owner thread and the channel that feeds it.
+struct Partition {
+    sender: mpsc::Sender<PageRequest>,
+    thread: JoinHandle<()>,
+}
+
 pub(crate) struct Partitions {
-    senders: Vec<mpsc::Sender<PageRequest>>,
-    threads: Vec<JoinHandle<()>>,
+    partitions: Vec<Partition>,
 }
 
 impl Partitions {
@@ -55,8 +60,7 @@ impl Partitions {
         if num_threads == 0 {
             bail!("An index needs at least one owner thread");
         }
-        let mut senders = Vec::with_capacity(num_threads);
-        let mut threads = Vec::with_capacity(num_threads);
+        let mut partitions = Vec::with_capacity(num_threads);
         for number in 0..num_threads {
             let (sender, receiver) = mpsc::channel();
             let owner = Owner {
@@ -67,17 +71,18 @@ impl Partitions {
                 .name(format!("index-owner-{number}"))
                 .spawn(move || owner.run(&receiver))
                 .context("Could not start an index owner thread")?;
-            senders.push(sender);
-            threads.push(thread);
+            partitions.push(Partition { sender, thread });
         }
-        Ok(Partitions { senders, threads })
+        Ok(Partitions { partitions })
     }
 
     pub(crate) fn send(&self, request: PageRequest) -> anyhow::Result<()> {
         let page = request.page();
-        #[allow(clippy::indexing_slicing, reason = "page % len is always in range")]
-        let sender = &self.senders[page % self.senders.len()];
-        if sender.send(request).is_err() {
+        let owner = page.checked_rem(self.partitions.len());
+        let Some(partition) = owner.and_then(|owner| self.partitions.get(owner)) else {
+            bail!("No owner thread for page {page}");
+        };
+        if partition.sender.send(request).is_err() {
             bail!("The owner thread of page {page} has stopped");
         }
         Ok(())
@@ -86,9 +91,16 @@ impl Partitions {
 
 impl Drop for Partitions {
     fn drop(&mut self) {
-        // Closing the channels is what tells the threads to finish their queues and stop.
-        self.senders.clear();
-        for thread in self.threads.drain(..) {
+        // Closing every channel first lets the threads finish their queues in parallel.
+        let threads: Vec<JoinHandle<()>> = self
+            .partitions
+            .drain(..)
+            .map(|Partition { sender, thread }| {
+                drop(sender);
+                thread
+            })
+            .collect();
+        for thread in threads {
             if thread.join().is_err() {
                 eprintln!("An index owner thread panicked");
             }
