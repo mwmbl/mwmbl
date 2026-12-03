@@ -4,24 +4,28 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, atomic::AtomicBool},
+    sync::{Arc, LazyLock},
 };
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
-use fastbloom::AtomicBloomFilter;
 use mwmbl_core::hn_top_domains_filtered::DOMAINS;
+use probabilistic_collections::bloom::ScalableBloomFilter;
 use reqwest::Url;
 use strum::IntoEnumIterator;
 use strum_macros::{Display, EnumIter};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     spawn,
+    sync::RwLock,
     time::sleep,
 };
 
 use crate::{
-    constants::{BLOOM_DB_SAVE_INTERVAL, DOMAINS_VEC, NUM_DOMAINS_IN_BLOOM_FILTER},
+    constants::{
+        BLOOM_DB_SAVE_INTERVAL, BLOOM_FILTER_INITIAL_SIZE, BLOOM_FILTER_MAX_FPP,
+        BLOOM_FILTER_MAX_SIZE, DOMAINS_VEC,
+    },
     path_creation::bloom_path,
     retrieve::CrawlResult,
 };
@@ -139,8 +143,7 @@ impl FoundURL {
 // replace both URLDatabase and DomainLinkDatabase
 pub struct BloomDatabase {
     // single bloom and format!("{}::{}") instead of key value
-    bloom: AtomicBloomFilter,
-    changed: AtomicBool,
+    bloom: RwLock<ScalableBloomFilter<String>>,
     home: PathBuf,
 }
 
@@ -159,19 +162,18 @@ impl BloomDatabase {
             .await?;
         file.read_to_end(&mut buffer).await?;
 
-        let bloom: AtomicBloomFilter = if let Ok(bloom) = postcard::from_bytes(&buffer) {
+        let bloom: ScalableBloomFilter<String> = if let Ok(bloom) = postcard::from_bytes(&buffer) {
             bloom
         } else {
-            let bloom: AtomicBloomFilter =
-                AtomicBloomFilter::with_false_pos(1e-6).expected_items(NUM_DOMAINS_IN_BLOOM_FILTER);
+            let bloom: ScalableBloomFilter<String> =
+                ScalableBloomFilter::<String>::new(BLOOM_FILTER_INITIAL_SIZE, 1e-4, 2.0, 0.5);
             file.rewind().await?;
             file.write_all(&postcard::to_stdvec(&bloom)?).await?;
             bloom
         };
 
         let db = Arc::new(BloomDatabase {
-            bloom,
-            changed: false.into(),
+            bloom: RwLock::new(bloom),
             home: home.to_path_buf(),
         });
 
@@ -182,29 +184,33 @@ impl BloomDatabase {
                 sleep(BLOOM_DB_SAVE_INTERVAL).await;
                 if let Some(db) = weak.upgrade() {
                     let db = db.clone();
-
-                    if !db.changed.load(std::sync::atomic::Ordering::Relaxed) {
-                        continue;
-                    }
                     let bloompath = bloom_path(&db.home);
 
+                    let bloom_lock = db.bloom.read().await;
+                    let size = bloom_lock.len();
+                    let est_fpp = bloom_lock.estimated_fpp();
+                    drop(bloom_lock);
+
+                    if size >= BLOOM_FILTER_MAX_SIZE || est_fpp > BLOOM_FILTER_MAX_FPP {
+                        let mut bloom_lock = db.bloom.write().await;
+                        bloom_lock.clear();
+                    }
+
+                    let bloom_lock = db.bloom.read().await;
                     if let Ok(mut file) = tokio::fs::File::options()
                         .write(true)
                         .create(false)
                         .open(bloompath)
                         .await
-                        && let Ok(vec) = postcard::to_stdvec(&db.bloom)
+                        && let Ok(vec) = postcard::to_stdvec(&*bloom_lock)
                     {
+                        drop(bloom_lock);
                         if file.write_all(&vec).await.is_err() {
                             eprintln!("Cannot write to bloom file");
-                            continue;
                         }
                     } else {
                         eprintln!("Cannot open bloom file");
-                        continue;
                     }
-
-                    db.changed.store(false, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     break;
                 }
@@ -213,14 +219,15 @@ impl BloomDatabase {
         Ok(db)
     }
 
-    pub fn get_domain_score(&self, domain: &str) -> f32 {
+    pub async fn get_domain_score(&self, domain: &str) -> f32 {
+        let bloom_lock = self.bloom.read().await;
         DomainGroups::iter()
-            .filter(|group| self.bloom.contains(&format!("{group}::{domain}")))
+            .filter(|group| bloom_lock.contains(&format!("{group}::{domain}")))
             .map(|group| group.score())
             .sum()
     }
 
-    pub fn update_domain_links<I>(&self, source: &str, target: I)
+    pub async fn update_domain_links<I>(&self, source: &str, target: I)
     where
         I: IntoIterator<Item = String>,
     {
@@ -241,13 +248,9 @@ impl BloomDatabase {
             }
         };
 
-        let mut any_change = false;
+        let mut bloom_lock = self.bloom.write().await;
         for v in target {
-            any_change |= !self.bloom.insert(&Self::format_group_links(&group, &v));
-        }
-        if any_change {
-            self.changed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            bloom_lock.insert(&Self::format_group_links(&group, &v));
         }
     }
 
@@ -255,30 +258,24 @@ impl BloomDatabase {
         format!("{group}::{domain}")
     }
 
-    pub fn update_found_urls<'a, I>(&self, found_urls: I)
+    pub async fn update_found_urls<'a, I>(&self, found_urls: I)
     where
         I: IntoIterator<Item = &'a mut FoundURL>,
     {
         let times = Self::db_times();
-        let mut any_change = false;
+        let mut bloom_lock = self.bloom.write().await;
         found_urls.into_iter().for_each(|url| {
             if url.status.crawled() {
                 url.last_crawled = Some(url.timestamp.date_naive());
             }
             for time in times {
-                if self.bloom.contains(&Self::format_url_time(time, &url.url)) {
+                if bloom_lock.contains(&Self::format_url_time(time, &url.url)) {
                     url.last_crawled =
                         Some(max(time, url.last_crawled.unwrap_or(NaiveDate::default())));
                 }
             }
-            any_change |= !self
-                .bloom
-                .insert(&Self::format_url_time(times[0], &url.url));
+            bloom_lock.insert(&Self::format_url_time(times[0], &url.url));
         });
-        if any_change {
-            self.changed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 
     fn format_url_time(time: NaiveDate, url: &Url) -> String {
@@ -304,16 +301,14 @@ impl BloomDatabase {
 
 impl Drop for BloomDatabase {
     fn drop(&mut self) {
-        if !self.changed.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
         let bloompath = bloom_path(&self.home);
 
         if let Ok(mut file) = fs::File::options()
             .write(true)
             .create(false)
             .open(bloompath)
-            && let Ok(vec) = postcard::to_stdvec(&self.bloom)
+            && let Ok(bloom) = self.bloom.try_read()
+            && let Ok(vec) = postcard::to_stdvec(&*bloom)
         {
             if file.write_all(&vec).is_err() {
                 eprintln!("Cannot write to bloom file (final)");
@@ -344,18 +339,18 @@ mod tests {
 
         let db = BloomDatabase::new(&home).await.unwrap();
         let mut new = [found(&url, UrlStatus::New)];
-        db.update_found_urls(new.iter_mut());
+        db.update_found_urls(new.iter_mut()).await;
         assert_eq!(new[0].last_crawled(), None);
 
         let mut crawled = [found(&url, UrlStatus::Crawled)];
-        db.update_found_urls(crawled.iter_mut());
+        db.update_found_urls(crawled.iter_mut()).await;
         assert_eq!(crawled[0].last_crawled(), Some(today));
         drop(db);
 
         // Seen again after a restart, the URL is known to have been crawled this month.
         let db = BloomDatabase::new(&home).await.unwrap();
         let mut again = [found(&url, UrlStatus::New)];
-        db.update_found_urls(again.iter_mut());
+        db.update_found_urls(again.iter_mut()).await;
         let first_of_month = today.with_day(1).unwrap();
         assert_eq!(again[0].last_crawled(), Some(first_of_month));
     }
@@ -364,16 +359,18 @@ mod tests {
     async fn links_from_a_trusted_domain_raise_the_score_of_the_domains_they_link_to() {
         let home = scratch_home("domain-links");
         let db = BloomDatabase::new(&home).await.unwrap();
-        assert!(db.get_domain_score("linked.example").abs() < f32::EPSILON);
+        assert!(db.get_domain_score("linked.example").await.abs() < f32::EPSILON);
 
-        db.update_domain_links("en.wikipedia.org", ["linked.example".to_owned()]);
-        db.update_domain_links("unknown-source.example", ["ignored.example".to_owned()]);
+        db.update_domain_links("en.wikipedia.org", ["linked.example".to_owned()])
+            .await;
+        db.update_domain_links("unknown-source.example", ["ignored.example".to_owned()])
+            .await;
 
         assert!(
-            (db.get_domain_score("linked.example") - DomainGroups::WikipediaEn.score()).abs()
+            (db.get_domain_score("linked.example").await - DomainGroups::WikipediaEn.score()).abs()
                 < f32::EPSILON
         );
-        assert!(db.get_domain_score("ignored.example").abs() < f32::EPSILON);
+        assert!(db.get_domain_score("ignored.example").await.abs() < f32::EPSILON);
     }
 
     #[test]
