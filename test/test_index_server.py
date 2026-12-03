@@ -50,10 +50,10 @@ def test_python_reads_the_pages_the_server_writes(index_server):
     }
 
 
-def test_a_server_that_dies_stops_gunicorn_and_then_exits_with_status_1(tmp_path, monkeypatch):
+def test_a_server_that_dies_stops_gunicorn_and_then_exits_with_status_1(tmp_path, monkeypatch, index_server_binary):
     signals = []
     monkeypatch.setattr(main.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-    server = IndexServer(str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2)
+    server = IndexServer(index_server_binary, str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2)
 
     server.watch()
     with pytest.raises(SystemExit) as stopped:

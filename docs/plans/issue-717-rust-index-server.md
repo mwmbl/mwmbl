@@ -87,7 +87,7 @@ never touches a crawled document with the same URL. Raise the crawler version.
 
 ## PR 5: Python client and server startup (Done)
 **Estimated added lines:** ~250
-**Files:** mwmbl/indexer/index_client.py, mwmbl/indexer/index_server.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py, test/test_index_server.py
+**Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py, test/test_index_server.py
 
 `IndexClient` wraps the endpoints, including `remove`. Requests retry on connection errors
 and 503s for up to 40 s and time out after 40 s, each inside gunicorn's 120 s worker
