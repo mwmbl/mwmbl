@@ -30,8 +30,9 @@ Design decisions, from the issue thread and review:
 - **HTTP, not gRPC.** Axum with JSON on a Unix socket, under `/v1/`. Python uses `httpx`
   with `HTTPTransport(uds=...)`.
 - **Started as a plain child process from `main.py`,** in the simplest way that works
-  alongside gunicorn. The server is its own crate (`rust/index_server`), linked by
-  `mwmbl_rank`, so there is no new build.
+  alongside gunicorn. The server is an executable of its own (`rust/index_server`,
+  `mwmbl-index-server`), not part of `mwmbl_rank`, so it could later serve the API without
+  Python. The Dockerfile builds it into `/venv/bin`.
 - **Out of scope.** Curations are deprecated and not supported. The external cache stays
   out of the server: only `mwmbl/indexer/external_cache.py` writes that file, so its
   existing locking stays.
@@ -63,12 +64,11 @@ fixes `find_stored_copies`, which was inverted relative to `mwmbl/indexer/agreem
 
 ## PR 3: Index server crate
 **Estimated added lines:** ~400
-**Files:** rust/index_server/…, mwmbl_rank/Cargo.toml, mwmbl_rank/src/lib.rs, Dockerfile
+**Files:** rust/index_server/…, Dockerfile
 
 Axum on a Unix socket: `POST /v1/documents` (`index_documents`, returning stored URLs,
 new URLs, page counts and agreements), `POST /v1/pages`, `POST /v1/retrieve` and
-`GET /v1/health`. Exposed as `mwmbl_rank.serve_index(socket_path, index_path,
-num_threads)`. The server binds at once and queues writes until it holds the `flock`, so
+`GET /v1/health`. Run as `mwmbl-index-server SOCKET_PATH INDEX_PATH NUM_THREADS`. The server binds at once and queues writes until it holds the `flock`, so
 during a deploy the new container accepts requests while the old one finishes; Dokku's
 wait-to-retire (~60 s) is longer than the clients' retry budget, so they must not have to
 wait to connect. On SIGTERM it drains its queues and exits.
@@ -87,12 +87,12 @@ never touches a crawled document with the same URL. Raise the crawler version.
 
 ## PR 5: Python client and server startup (Done)
 **Estimated added lines:** ~250
-**Files:** mwmbl/indexer/index_client.py, mwmbl/indexer/index_server.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py, test/test_index_server.py
+**Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py, test/test_index_server.py
 
 `IndexClient` wraps the endpoints, including `remove`. Requests retry on connection errors
 and 503s for up to 40 s and time out after 40 s, each inside gunicorn's 120 s worker
-timeout, then raise. A retried write can apply twice. `main.py` starts the server with
-`subprocess.Popen` before gunicorn when `RUN_INDEX_SERVER` is set, on the socket
+timeout, then raise. A retried write can apply twice. `main.py` starts the server's
+executable, `INDEX_SERVER_BINARY`, with `subprocess.Popen` before gunicorn when `RUN_INDEX_SERVER` is set, on the socket
 `INDEX_SERVER_SOCKET`, and gunicorn's `on_exit` sends it SIGTERM and waits for it to
 drain. gunicorn's master reaps any child with `waitpid(-1)`, which `Popen` survives. A
 thread stops gunicorn if the server dies, and the master then exits with status 1 so the

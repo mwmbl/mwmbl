@@ -222,6 +222,8 @@ RUN_BACKGROUND_TASKS = os.environ.get("RUN_BACKGROUND_TASKS", "false").lower() =
 RUN_INDEX_SERVER = os.environ.get("RUN_INDEX_SERVER", "false").lower() == "true"
 # Must be in a directory local to the container, never on a shared volume, or the servers
 # of the old and new containers in a deploy would share it.
+# The executable the Dockerfile builds from rust/index_server.
+INDEX_SERVER_BINARY = os.environ.get("INDEX_SERVER_BINARY", "/venv/bin/mwmbl-index-server")
 INDEX_SERVER_SOCKET = os.environ.get("INDEX_SERVER_SOCKET", "/tmp/mwmbl-index-server/index.sock")
 INDEX_SERVER_THREADS = 8  # owner threads
 # How long main.py waits for the server to apply its queued writes on SIGTERM, after

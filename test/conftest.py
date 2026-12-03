@@ -12,6 +12,8 @@ accidental sync calls leaking into async paths.
 """
 
 import os
+import subprocess
+from pathlib import Path
 from typing import Iterator
 
 import pytest
@@ -26,6 +28,18 @@ from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 def pytest_sessionstart(session):
     """Create the test search index before collection, which imports mwmbl.search_setup."""
     create_index(settings.INDEX_NAME, settings.NUM_PAGES)
+
+
+INDEX_SERVER_CRATE = Path(__file__).parent.parent / "rust" / "index_server"
+
+
+@pytest.fixture(scope="session")
+def index_server_binary() -> str:
+    """The index server's executable, built from this checkout."""
+    subprocess.run(
+        ["cargo", "build", "--locked", "--manifest-path", str(INDEX_SERVER_CRATE / "Cargo.toml")], check=True
+    )
+    return str(INDEX_SERVER_CRATE / "target" / "debug" / "mwmbl-index-server")
 
 
 @pytest.fixture
@@ -70,13 +84,13 @@ def redis_cache(settings):
 
 
 @pytest.fixture
-def index_server(tmp_path) -> Iterator[tuple[str, str]]:
+def index_server(tmp_path, index_server_binary) -> Iterator[tuple[str, str]]:
     """The socket and index paths of the Rust index server on a new index, started as
     mwmbl.main starts it."""
     index_path = str(tmp_path / "index.tinysearch")
     socket_path = str(tmp_path / "index.sock")
     TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
-    server = IndexServer(socket_path, index_path, 2)
+    server = IndexServer(index_server_binary, socket_path, index_path, 2)
     yield socket_path, index_path
     server.stop(10)
     assert server.process.returncode == 0
