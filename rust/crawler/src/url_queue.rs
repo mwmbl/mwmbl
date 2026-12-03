@@ -358,7 +358,7 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
             }
         }
 
-        db.update_found_urls(found_urls.iter_mut());
+        db.update_found_urls(found_urls.iter_mut()).await;
 
         let grouped = found_urls
             .clone()
@@ -377,7 +377,8 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
                 found_urls
                     .into_iter()
                     .filter_map(|url| url.url().domain().map(std::borrow::ToOwned::to_owned)),
-            );
+            )
+            .await;
         }
     }
 
@@ -415,9 +416,8 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
             })
             .collect();
 
-        let domain_score = db.get_domain_score(&domain);
-
         spawn(async move {
+            let domain_score = db.get_domain_score(&domain).await;
             let lock = match timeout(DOMAIN_TIMEOUT, domain_claims.entry_async(domain.clone()))
                 .await
             {
