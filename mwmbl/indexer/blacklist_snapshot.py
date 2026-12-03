@@ -51,6 +51,7 @@ import mmh3
 import numpy as np
 import redis
 from django.conf import settings
+from django.core.cache import cache
 
 from mwmbl.blocked_urls import key_hash_input, url_hash_input
 from mwmbl.curated_domains import get_curated_domains
@@ -68,6 +69,8 @@ from mwmbl.models import BlockedUrl
 logger = getLogger(__name__)
 
 
+BLOCKED_URL_HASHES_CACHE_KEY = "blocked-url-hashes"
+BLOCKED_URL_HASHES_CACHE_TIMEOUT = 300
 SNAPSHOT_KEY = "blacklist:domain-hashes:v1"
 SNAPSHOT_VERSION_KEY = "blacklist:domain-hashes:v1:version"
 
@@ -127,6 +130,21 @@ def get_blocked_url_keys() -> list[str]:
         return []
     # The key rather than the url column, which a classifier shortens for a URL too long for it.
     return list(BlockedUrl.objects.filter(overridden=False).values_list("key", flat=True))
+
+
+def get_published_blocked_url_hashes() -> list[str]:
+    """The blocks in force, for crawlers to enforce, as the hashes the snapshot holds for them, in hex.
+
+    Hashes rather than URLs because the list is public, and a list of the pages blocked for child abuse or
+    bomb-making would be a directory of them. A crawler hashes a URL's key the same way to look it up.
+
+    Cached, so a fleet of crawlers polling for them costs one database read every few minutes.
+    """
+    hashes = cache.get(BLOCKED_URL_HASHES_CACHE_KEY)
+    if hashes is None:
+        hashes = sorted(f"{hash_domain(key_hash_input(key)):016x}" for key in get_blocked_url_keys())
+        cache.set(BLOCKED_URL_HASHES_CACHE_KEY, hashes, BLOCKED_URL_HASHES_CACHE_TIMEOUT)
+    return hashes
 
 
 def build_snapshot(provider: BlacklistProvider) -> bytes:
