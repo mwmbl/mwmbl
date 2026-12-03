@@ -1,8 +1,8 @@
-"""The Rust index server, started as the server will start it, through mwmbl_rank."""
+"""The Rust index server, run as its executable."""
 
-import multiprocessing
 import os
 import signal
+import subprocess
 import time
 
 import httpx
@@ -11,30 +11,23 @@ import pytest
 from mwmbl import main
 from mwmbl.main import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
-from mwmbl_rank import serve_index
-
-
-def _serve(socket_path: str, index_path: str):
-    serve_index(socket_path, index_path, 2)
 
 
 @pytest.fixture
-def index_server(tmp_path):
+def index_server(tmp_path, index_server_binary):
     index_path = str(tmp_path / "index.tinysearch")
     socket_path = str(tmp_path / "index.sock")
     TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
-    process = multiprocessing.get_context("spawn").Process(target=_serve, args=(socket_path, index_path))
-    process.start()
+    process = subprocess.Popen([index_server_binary, socket_path, index_path, "2"])
     client = httpx.Client(transport=httpx.HTTPTransport(uds=socket_path), base_url="http://index-server")
     deadline = time.monotonic() + 30
     while not os.path.exists(socket_path):
-        assert process.is_alive() and time.monotonic() < deadline, "The index server did not start"
+        assert process.poll() is None and time.monotonic() < deadline, "The index server did not start"
         time.sleep(0.05)
     yield client, index_path
     client.close()
-    os.kill(process.pid, signal.SIGTERM)
-    process.join(10)
-    assert process.exitcode == 0
+    process.terminate()
+    assert process.wait(10) == 0
 
 
 def test_python_reads_the_pages_the_server_writes(index_server):
