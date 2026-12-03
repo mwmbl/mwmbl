@@ -4,7 +4,7 @@ use mwmbl_core::hn_top_domains_filtered::DOMAINS;
 use ordered_float::OrderedFloat;
 
 pub static INDEX_NAME: &str = "crawl-index.tinysearch";
-pub static BLOOM_NAME: &str = "crawl-bloom";
+pub static BLOOM_NAME: &str = "crawl-bloom-v2";
 pub static HEALTH_FILE_NAME: &str = "indexing.health";
 pub static NUM_PAGES: usize = 100_000;
 pub static DATA_DIR: &str = ".mwmbl";
@@ -49,7 +49,9 @@ pub static MAX_DOMAIN_DELAY: Duration = MAX_BLOCK_COOL_OFF;
 pub static BLOCK_COOL_OFF: Duration = Duration::from_mins(1);
 
 // much bigger than python to because we keep a single of it
-pub static NUM_DOMAINS_IN_BLOOM_FILTER: usize = 10_000_000;
+pub static BLOOM_FILTER_INITIAL_SIZE: usize = 1 << 29;
+pub static BLOOM_FILTER_MAX_SIZE: usize = 1 << 33;
+pub static BLOOM_FILTER_MAX_FPP: f64 = 0.25;
 
 pub static BLOOM_DB_SAVE_INTERVAL: Duration = Duration::from_mins(5);
 
