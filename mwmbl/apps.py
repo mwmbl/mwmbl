@@ -151,6 +151,7 @@ class MwmblConfig(AppConfig):
             from background_task.models import Task
 
             from mwmbl.background import (
+                classify_pages_from_queue,
                 count_index_urls,
                 flush_expired_tokens,
                 prune_crawler_agreements,
@@ -166,6 +167,7 @@ class MwmblConfig(AppConfig):
             POLAR_REPORT_TASK = "mwmbl.background.report_usage_to_polar"
             BLACKLIST_SNAPSHOT_TASK = "mwmbl.background.refresh_blacklist_snapshot"
             BLACKLIST_PURGE_TASK = "mwmbl.background.purge_blacklisted_from_queue"
+            PAGE_CLASSIFICATION_TASK = "mwmbl.background.classify_pages_from_queue"
             MODERATION_RETRAIN_TASK = "mwmbl.background.retrain_domain_moderation_model"
             INDEX_COUNT_TASK = "mwmbl.background.count_index_urls"
             FLUSH_TOKENS_TASK = "mwmbl.background.flush_expired_tokens"
@@ -194,6 +196,9 @@ class MwmblConfig(AppConfig):
             # Drain the queue of blacklisted documents that retrieval has filtered out
             if not Task.objects.filter(task_name=BLACKLIST_PURGE_TASK).exists():
                 purge_blacklisted_from_queue(repeat=settings.BLACKLIST_PURGE_INTERVAL_SECONDS, repeat_until=None)
+
+            if not Task.objects.filter(task_name=PAGE_CLASSIFICATION_TASK).exists():
+                classify_pages_from_queue(repeat=settings.PAGE_CLASSIFICATION_INTERVAL_SECONDS, repeat_until=None)
 
             # Retrain the moderation suggester monthly. Scheduled a month out rather than
             # schedule=0: unlike the blacklist snapshot there is nothing useful about

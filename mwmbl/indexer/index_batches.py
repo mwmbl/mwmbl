@@ -8,9 +8,12 @@ from logging import getLogger
 from typing import Collection, Iterable, NamedTuple, Optional
 from urllib.parse import unquote
 
+from django.conf import settings
+
 from mwmbl.crawler.batch import HashedBatch
 from mwmbl.indexer.agreement import Agreement, StoredCopy, compare, find_stored_copies
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
+from mwmbl.indexer.classify_queue import enqueue_for_classification
 from mwmbl.indexer.index import prepare_url_for_tokenizing, tokenize_document
 from mwmbl.tinysearchengine.indexer import (
     CURATED_STATES,
@@ -120,6 +123,9 @@ def index_documents(documents, index_path) -> IndexedDocuments:
     ]
     incoming_urls = {document.url for documents in page_documents.values() for document in documents}
     written_urls = stored_urls & incoming_urls
+    # Only a server with a database runs the task that drains the queue.
+    if settings.HAS_DATABASE:
+        enqueue_for_classification(submitted_by_url[url] for url in written_urls)
     urls = IndexedURLs(stored=written_urls, new=written_urls - held_urls)
     end_time = datetime.now(timezone.utc)
     return IndexedDocuments(end_time, new_page_doc_counts, agreements, urls)

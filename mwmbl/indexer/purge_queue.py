@@ -89,7 +89,7 @@ def get_redis() -> redis.Redis:
     return _redis
 
 
-def _payload(document: Document) -> str:
+def document_payload(document: Document) -> str:
     return json.dumps(
         {
             "url": document.url,
@@ -105,7 +105,7 @@ def _payload(document: Document) -> str:
 def enqueue_for_purge(documents: Iterable[Document], redis_client: Optional[redis.Redis] = None) -> int:
     """Queue these documents for removal from the index. Returns the number of *new*
     entries added (already-queued duplicates do not count). Never raises."""
-    payloads = _unqueued(list(dict.fromkeys(_payload(document) for document in documents)))
+    payloads = _unqueued(list(dict.fromkeys(document_payload(document) for document in documents)))
     if not payloads:
         return 0
 
@@ -126,7 +126,7 @@ def enqueue_for_purge(documents: Iterable[Document], redis_client: Optional[redi
     return added
 
 
-def _documents_from_payloads(payloads: Iterable[str]) -> list[Document]:
+def documents_from_payloads(payloads: Iterable[str]) -> list[Document]:
     documents = []
     for payload in payloads:
         try:
@@ -151,7 +151,7 @@ def drain_purge_queue(limit: int, redis_client: Optional[redis.Redis] = None) ->
     """Remove and return up to `limit` queued documents."""
     client = redis_client if redis_client is not None else get_redis()
     payloads = client.spop(PURGE_QUEUE_KEY, limit) or []
-    return _documents_from_payloads(payloads)
+    return documents_from_payloads(payloads)
 
 
 def peek_purge_queue(limit: int, redis_client: Optional[redis.Redis] = None) -> list[Document]:
@@ -163,7 +163,7 @@ def peek_purge_queue(limit: int, redis_client: Optional[redis.Redis] = None) -> 
     """
     client = redis_client if redis_client is not None else get_redis()
     payloads = client.srandmember(PURGE_QUEUE_KEY, limit) or []
-    return _documents_from_payloads(payloads)
+    return documents_from_payloads(payloads)
 
 
 def queue_size(redis_client: Optional[redis.Redis] = None) -> int:

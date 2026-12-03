@@ -410,6 +410,10 @@ BLACKLIST_PURGE_INTERVAL_SECONDS = 300  # how often the purge queue is drained
 BLACKLIST_PURGE_BATCH_SIZE = 1000  # documents removed from the index per purge run
 # Decides which pages to block whatever their domain, see mwmbl.page_classification.
 PAGE_CLASSIFIER = "mwmbl.page_rules.LocalRulesClassifier"
+PAGE_CLASSIFICATION_INTERVAL_SECONDS = 60  # how often the documents indexing queued are classified
+PAGE_CLASSIFICATION_BATCH_SIZE = 10_000  # documents classified per run
+# Pages fetched per run to confirm a flag; each can take seconds, and every other background task waits.
+PAGE_CLASSIFICATION_MAX_FETCHES = 50
 
 # Counting the unique URLs in the index means reading all of it, which takes hours. It is
 # done a slice at a time so it never holds up the rest of the task queue - see
