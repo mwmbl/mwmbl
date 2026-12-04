@@ -152,14 +152,14 @@ impl Crawler {
                 let url = url_queue.get_url().await;
                 let permit = permit;
 
-                let (url, result) = crawl(
+                let (url, result) = Box::pin(crawl(
                     url,
                     cache.clone(),
                     crawl_client,
                     &blacklist,
                     #[cfg(feature = "servo")]
                     user_agent,
-                )
+                ))
                 .await;
 
                 drop(permit);
