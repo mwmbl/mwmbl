@@ -769,7 +769,11 @@ def vote_on_search_result(request, vote_request: VoteRequest):
         user=request.user,
         url=vote_request.url,
         query=vote_request.query,
-        defaults={"vote_type": vote_request.vote_type},
+        defaults={
+            "vote_type": vote_request.vote_type,
+            "title": vote_request.title,
+            "description": vote_request.description,
+        },
     )
 
     action = "created" if created else "updated"

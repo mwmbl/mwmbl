@@ -575,6 +575,14 @@ class VoteRequest(Schema):
 
     url: str = Field(description="The URL of the search result being voted on", example="https://example.com/article")
     query: str = Field(description="The search query that returned this result", example="python tutorial")
+    title: str = Field(
+        description="The title of the page voted on at the time the user voted", example="Mwmbl Search Engine"
+    )
+    description: str = Field(
+        description="The description of the page voted on at the time the user voted",
+        example="This is an example description.",
+    )
+
     vote_type: Literal["upvote", "downvote"] = Field(
         description="Type of vote - either 'upvote' for positive feedback or 'downvote' for negative feedback",
         example="upvote",
@@ -629,6 +637,11 @@ class UserVoteHistory(Schema):
         description="The URL of the search result that was voted on", example="https://example.com/article"
     )
     query: str = Field(description="The search query that returned this result", example="python tutorial")
+    title: str = Field(description="The title of the page at the time the user voted", example="Mwmbl Search Engine")
+    description: str = Field(
+        description="The description of the page at the time the user voted",
+        example="This is an example description.",
+    )
     vote_type: Literal["upvote", "downvote"] = Field(description="The type of vote cast by the user", example="upvote")
     timestamp: datetime = Field(description="When the vote was cast", example="2024-01-15T10:30:00Z")
 
