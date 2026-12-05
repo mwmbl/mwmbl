@@ -100,6 +100,25 @@ async fn indexed_documents_are_retrieved() {
 }
 
 #[tokio::test]
+async fn read_gives_the_bytes_of_the_pages() {
+    let scratch = Scratch::new("read");
+    let router = router(&scratch.index());
+    let request = Request::post("/v1/read")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"start_page": 2, "num_pages": 3}).to_string(),
+        ))
+        .unwrap();
+
+    let response = router.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let file = std::fs::read(scratch.index()).unwrap();
+    assert_eq!(bytes, file[4096 * 3..4096 * 6]);
+}
+
+#[tokio::test]
 async fn a_second_server_queues_writes_until_the_first_releases_the_lock() {
     let scratch = Scratch::new("handover");
     let first = TinyIndex::from_file(&scratch.index(), IndexMode::WRITE, 1).unwrap();

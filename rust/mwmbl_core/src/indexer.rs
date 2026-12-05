@@ -450,6 +450,41 @@ impl TinyIndex {
         Ok(removed_urls.len())
     }
 
+    /// The bytes of `num_pages` pages from `start_page` on, as they are in the file. Each
+    /// page is read by its owner thread, after any write to it queued before, so no page is
+    /// caught half-written.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the pages run past the end of the index, a page can't be read, or an owner
+    /// thread has stopped.
+    pub async fn read_pages(&self, start_page: usize, num_pages: usize) -> anyhow::Result<Vec<u8>> {
+        let end_page = start_page
+            .checked_add(num_pages)
+            .filter(|end_page| *end_page <= self.metadata.num_pages);
+        let Some(end_page) = end_page else {
+            bail!(
+                "{num_pages} pages from page {start_page} are not all in an index of {} pages",
+                self.metadata.num_pages
+            );
+        };
+        let mut receivers = Vec::with_capacity(num_pages);
+        for page in start_page..end_page {
+            let (reply, receiver) = oneshot::channel();
+            self.partitions.send(PageRequest::Read { page, reply })?;
+            receivers.push((page, receiver));
+        }
+        let mut bytes = Vec::with_capacity(num_pages * self.metadata.page_size);
+        for (page, receiver) in receivers {
+            let page_bytes = receiver
+                .await
+                .context("The index owner thread stopped")?
+                .with_context(|| format!("Could not read index page {page}"))?;
+            bytes.extend_from_slice(&page_bytes);
+        }
+        Ok(bytes)
+    }
+
     #[must_use]
     pub fn get_key_page_index(&self, key: &str) -> usize {
         murmurhash32::murmurhash3_with_seed::<0>(key.as_bytes()) as usize % self.metadata.num_pages

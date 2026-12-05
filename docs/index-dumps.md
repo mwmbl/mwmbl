@@ -47,11 +47,21 @@ conditions), and each manifest says so.
      MWMBL_DUMP_BUCKET=<bucket> \
      MWMBL_DUMP_KEY_ID=<key id> \
      MWMBL_DUMP_APPLICATION_KEY=<application key> \
-     MWMBL_DUMP_PUBLIC_URL=https://f003.backblazeb2.com/file/<bucket>
+     MWMBL_DUMP_PUBLIC_URL=https://f003.backblazeb2.com/file/<bucket> \
+     MWMBL_DUMP_SOURCE_URL=https://api.mwmbl.org \
+     MWMBL_DUMP_READ_TOKEN=$(openssl rand -hex 32)
    ```
 
    `MWMBL_DUMP_PUBLIC_URL` is where the bucket's files can be downloaded, with no trailing
    slash: B2's friendly URL for the bucket, or a CDN's in front of it.
+
+   The dump runs in a container of its own, which can't reach the index server's socket,
+   so it reads the index's pages from the web app's `/api/v1/search/dumps/pages` at
+   `MWMBL_DUMP_SOURCE_URL`, sending `MWMBL_DUMP_READ_TOKEN` as a bearer token. The web
+   app has the index server read each page, so no page in the dump is caught half-written.
+   The endpoint refuses every request while `MWMBL_DUMP_READ_TOKEN` is unset. The public
+   URL works, but the whole index then goes out through nginx and back; an address on the
+   host's internal network, if the cron's container can reach one, saves that.
 
 4. Run the first dump by hand rather than waiting for the cron:
    `dokku run mwmbl ionice -c2 -n7 /venv/bin/python /app/manage.py dump_index`.

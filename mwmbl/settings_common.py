@@ -224,6 +224,10 @@ INDEX_SERVER_THREADS = 8  # owner threads
 # gunicorn's 30 s graceful stop. The container's stop timeout must exceed both:
 # `dokku ps:set <app> stop-timeout-seconds 75`.
 INDEX_SERVER_STOP_SECONDS = 30
+# The secret the dump cron sends to read the index's pages through the web app (see
+# mwmbl.indexer.dump). The cron runs in another container, which can't reach the index
+# server's socket. Unset, nothing can read them.
+INDEX_DUMP_READ_TOKEN = os.environ.get("MWMBL_DUMP_READ_TOKEN")
 
 
 SENTRY_DSN = os.environ.get("SENTRY_DSN")

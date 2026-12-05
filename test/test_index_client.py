@@ -12,7 +12,7 @@ from django.test import Client
 from mwmbl.indexer import index_client
 from mwmbl.indexer.index_client import IndexClient, IndexServerUnavailable, client_for, serving
 from mwmbl.models import ApiKey, generate_api_key
-from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
+from mwmbl.tinysearchengine.indexer import METADATA_SIZE, Document, DocumentState, TinyIndex
 
 
 @pytest.fixture
@@ -53,6 +53,16 @@ def test_remove_takes_a_url_off_its_term(client):
 
     assert client.remove([("rust", "https://rust-lang.org/"), ("rust", "https://missing.example/")]) == 1
     assert client.retrieve(["rust"]) == {"rust": []}
+
+
+def test_read_pages_gives_the_pages_as_they_are_in_the_file(client, index_server):
+    client.index_documents([Document("Rust", "https://rust-lang.org/", "rust is a language")])
+
+    read = client.read_pages(2, 5)
+
+    with open(index_server, "rb") as index_file:
+        index_file.seek(METADATA_SIZE + 2 * 4096)
+        assert read == index_file.read(5 * 4096)
 
 
 def _mock_client(*outcomes) -> tuple[IndexClient, list[httpx.Request]]:

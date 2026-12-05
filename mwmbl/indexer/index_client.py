@@ -62,6 +62,9 @@ class IndexClient:
         self.client = httpx.Client(transport=transport, base_url="http://index-server", timeout=TIMEOUT_SECONDS)
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        return self._send(path, body).json()
+
+    def _send(self, path: str, body: dict[str, Any]) -> httpx.Response:
         """Retries while the server restarts or has yet to take its lock, then raises.
 
         A connection dropped mid-request may follow a write the server applied, and the
@@ -76,7 +79,7 @@ class IndexClient:
                 response = self.client.post(path, json=body)
                 if response.status_code != httpx.codes.SERVICE_UNAVAILABLE:
                     response.raise_for_status()
-                    return response.json()
+                    return response
                 failure = response.text
             except httpx.TimeoutException as error:
                 raise IndexServerUnavailable(f"{path}: {error!r}") from error
@@ -114,6 +117,11 @@ class IndexClient:
         many distinct URLs were removed."""
         documents = [{"term": term, "url": url} for term, url in pairs]
         return self._post("/v1/remove", {"documents": documents})["num_removed"]
+
+    def read_pages(self, start_page: int, num_pages: int) -> bytes:
+        """The bytes of the pages from start_page on, as they are in the file. The server
+        reads each page after any write to it queued before, so none is half-written."""
+        return self._send("/v1/read", {"start_page": start_page, "num_pages": num_pages}).content
 
 
 @cache

@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use axum::{
     Json, Router,
     extract::State,
@@ -32,6 +32,7 @@ pub fn router(index: OpenIndex) -> Router {
         .route("/v1/pages", post(index_pages))
         .route("/v1/retrieve", post(retrieve))
         .route("/v1/remove", post(remove))
+        .route("/v1/read", post(read))
         .with_state(index)
 }
 
@@ -168,4 +169,28 @@ async fn remove(
     let index = open(index).await?;
     let num_removed = index.remove(request.documents).await?;
     Ok(Json(RemoveResponse { num_removed }))
+}
+
+#[derive(Deserialize)]
+struct ReadRequest {
+    start_page: usize,
+    num_pages: usize,
+}
+
+/// At most 16 MB in a response, which a single request holds in memory.
+const MAX_READ_PAGES: usize = 4096;
+
+/// The bytes of a run of pages, as they are in the file, for dumps. Each page is read by
+/// its owner thread, so none is caught half-written.
+async fn read(
+    State(index): State<OpenIndex>,
+    Json(request): Json<ReadRequest>,
+) -> Result<Vec<u8>, ApiError> {
+    if request.num_pages > MAX_READ_PAGES {
+        return Err(anyhow!("Read at most {MAX_READ_PAGES} pages at a time").into());
+    }
+    let index = open(index).await?;
+    Ok(index
+        .read_pages(request.start_page, request.num_pages)
+        .await?)
 }
