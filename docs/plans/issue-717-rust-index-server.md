@@ -40,7 +40,7 @@ Design decisions, from the issue thread and review:
   for unknown values or extra tuple elements, no `process::abort`, no lock-wait polling or
   abandon machinery.
 
-## PR 1: Partitioned, lock-free TinyIndex in mwmbl_core
+## PR 1: Partitioned, lock-free TinyIndex in mwmbl_core (Done)
 **Estimated added lines:** ~450
 **Files:** rust/mwmbl_core/src/indexer.rs, rust/mwmbl_core/src/partition.rs, rust/crawler/src/crawler.rs, rust/crawler/Cargo.toml
 
@@ -88,7 +88,9 @@ returns how many were removed.
 
 `IndexClient` wraps the endpoints. Writes retry with backoff for a bounded time, which
 covers restarts and deploys, then raise. `main.py` starts the server as a child process
-when `RUN_INDEX_SERVER` is set; the socket path is `INDEX_SERVER_SOCKET`. A pytest
+when `RUN_INDEX_SERVER` is set; the socket path is `INDEX_SERVER_SOCKET`. It
+defaults off and stays off in production until PR 8: until then Python still writes
+the same file under OFD locks the owner threads don't take. A pytest
 fixture starts the server on a temporary socket.
 
 ## PR 6: Indexing fixes
