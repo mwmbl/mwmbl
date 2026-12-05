@@ -285,6 +285,41 @@ impl TinyIndex {
         mode: IndexMode,
         num_threads: usize,
     ) -> anyhow::Result<TinyIndex> {
+        let (file, metadata) = Self::open_file(path, &mode)?;
+        if matches!(mode, IndexMode::WRITE) {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => bail!(
+                    "Index file '{}' is already open for writing by another process",
+                    path.display()
+                ),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("Could not lock the index file");
+                }
+            }
+        }
+        Self::start(file, metadata, mode, num_threads)
+    }
+
+    /// Opens the index at `path` for writing as `from_file` does, but if another process has
+    /// it open for writing, waits until it closes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file can't be read, isn't an index, can't be locked, or `num_threads` is
+    /// zero.
+    pub async fn open_when_unlocked(path: &Path, num_threads: usize) -> anyhow::Result<TinyIndex> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = Self::open_file(&path, &IndexMode::WRITE)?;
+            file.lock().context("Could not lock the index file")?;
+            Self::start(file, metadata, IndexMode::WRITE, num_threads)
+        })
+        .await
+        .context("Could not wait for the index's lock")?
+    }
+
+    fn open_file(path: &Path, mode: &IndexMode) -> anyhow::Result<(File, TinyIndexMetadata)> {
         let mut file = File::open(path)?;
         let mut metadata_bytes: [u8; 4096] = [0; METADATA_SIZE!()];
         file.read_exact(&mut metadata_bytes)?;
@@ -301,20 +336,16 @@ impl TinyIndex {
             .read(true)
             .write(matches!(mode, IndexMode::WRITE))
             .open(path)?;
-        if matches!(mode, IndexMode::WRITE) {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => bail!(
-                    "Index file '{}' is already open for writing by another process",
-                    path.display()
-                ),
-                Err(TryLockError::Error(error)) => {
-                    return Err(error).context("Could not lock the index file");
-                }
-            }
-        }
-        let partitions = Partitions::start(&Arc::new(file), metadata.page_size, num_threads)?;
+        Ok((file, metadata))
+    }
 
+    fn start(
+        file: File,
+        metadata: TinyIndexMetadata,
+        mode: IndexMode,
+        num_threads: usize,
+    ) -> anyhow::Result<TinyIndex> {
+        let partitions = Partitions::start(&Arc::new(file), metadata.page_size, num_threads)?;
         Ok(Self {
             mode,
             metadata: Arc::new(metadata),

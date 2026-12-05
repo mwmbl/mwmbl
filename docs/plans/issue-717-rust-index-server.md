@@ -30,8 +30,9 @@ Design decisions, from the issue thread and review:
 - **HTTP, not gRPC.** Axum with JSON on a Unix socket, under `/v1/`. Python uses `httpx`
   with `HTTPTransport(uds=...)`.
 - **Started as a plain child process from `main.py`,** in the simplest way that works
-  alongside gunicorn. The server is its own crate (`rust/index_server`), linked by
-  `mwmbl_rank`, so there is no new build.
+  alongside gunicorn. The server is an executable of its own (`rust/index_server`,
+  `mwmbl-index-server`), not part of `mwmbl_rank`, so it could later serve the API without
+  Python. The Dockerfile builds it into `/venv/bin`.
 - **Out of scope.** Curations are deprecated and not supported. The external cache stays
   out of the server: only `mwmbl/indexer/external_cache.py` writes that file, so its
   existing locking stays.
@@ -63,12 +64,11 @@ fixes `find_stored_copies`, which was inverted relative to `mwmbl/indexer/agreem
 
 ## PR 3: Index server crate
 **Estimated added lines:** ~400
-**Files:** rust/index_server/…, mwmbl_rank/Cargo.toml, mwmbl_rank/src/lib.rs, Dockerfile
+**Files:** rust/index_server/…, Dockerfile
 
 Axum on a Unix socket: `POST /v1/documents` (`index_documents`, returning stored URLs,
 new URLs, page counts and agreements), `POST /v1/pages`, `POST /v1/retrieve` and
-`GET /v1/health`. Exposed as `mwmbl_rank.serve_index(socket_path, index_path,
-num_threads)`. The server binds at once and queues writes until it holds the `flock`, so
+`GET /v1/health`. Run as `mwmbl-index-server SOCKET_PATH INDEX_PATH NUM_THREADS`. The server binds at once and queues writes until it holds the `flock`, so
 during a deploy the new container accepts requests while the old one finishes; Dokku's
 wait-to-retire (~60 s) is longer than the clients' retry budget, so they must not have to
 wait to connect. On SIGTERM it drains its queues and exits.
@@ -87,8 +87,9 @@ returns how many were removed.
 **Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py
 
 `IndexClient` wraps the endpoints. Writes retry with backoff for a bounded time, which
-covers restarts and deploys, then raise. `main.py` starts the server as a child process
-when `RUN_INDEX_SERVER` is set; the socket path is `INDEX_SERVER_SOCKET`. It
+covers restarts and deploys, then raise. `main.py` starts the server's executable,
+`INDEX_SERVER_BINARY`, as a child process when `RUN_INDEX_SERVER` is set; the socket path
+is `INDEX_SERVER_SOCKET`. It
 defaults off and stays off in production until PR 8: until then Python still writes
 the same file under OFD locks the owner threads don't take. A pytest
 fixture starts the server on a temporary socket.

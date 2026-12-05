@@ -12,6 +12,8 @@ accidental sync calls leaking into async paths.
 """
 
 import os
+import subprocess
+from pathlib import Path
 
 import pytest
 from django.conf import settings
@@ -23,6 +25,18 @@ from mwmbl.apps import create_index
 def pytest_sessionstart(session):
     """Create the test search index before collection, which imports mwmbl.search_setup."""
     create_index(settings.INDEX_NAME, settings.NUM_PAGES)
+
+
+INDEX_SERVER_CRATE = Path(__file__).parent.parent / "rust" / "index_server"
+
+
+@pytest.fixture(scope="session")
+def index_server_binary() -> str:
+    """The index server's executable, built from this checkout."""
+    subprocess.run(
+        ["cargo", "build", "--locked", "--manifest-path", str(INDEX_SERVER_CRATE / "Cargo.toml")], check=True
+    )
+    return str(INDEX_SERVER_CRATE / "target" / "debug" / "mwmbl-index-server")
 
 
 @pytest.fixture
