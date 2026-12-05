@@ -205,10 +205,11 @@ HAS_DATABASE = True
 # (see mwmbl.main). Note the distinction from HAS_DATABASE above: that gates *scheduling*
 # the tasks, this gates *running* them.
 #
-# Opt-in rather than on by default because beta shares its database, index and Redis with
-# production. Exactly one deployment should run the queue, and it should be production:
-# the tasks report billable usage to Polar and write to the index, so a beta container
-# picking up the same rows would do both against production. Turn it on with
+# Opt-in rather than on by default because beta shares its database and Redis with
+# production (though not its index - see settings_beta). Exactly one deployment should run
+# the queue, and it should be production: the tasks report billable usage to Polar and
+# write to the index, so a beta container picking up the same rows would report usage
+# twice and write production's work to beta's index. Turn it on with
 # `dokku config:set <app> RUN_BACKGROUND_TASKS=true`.
 RUN_BACKGROUND_TASKS = os.environ.get("RUN_BACKGROUND_TASKS", "false").lower() == "true"
 
