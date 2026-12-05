@@ -123,6 +123,21 @@ pub struct Document {
     source: Option<DocumentSource>,
 }
 
+/// A URL to take out of the documents a term retrieves.
+#[derive(Deserialize)]
+pub struct Removal {
+    pub term: String,
+    pub url: String,
+}
+
+impl Removal {
+    /// Whether `doc` is this URL and belongs to the term, as `retrieve` sees it: a document
+    /// with no term belongs to every term on its page.
+    pub(crate) fn matches(&self, doc: &Document) -> bool {
+        doc.url == self.url && doc.term.as_ref().is_none_or(|term| *term == self.term)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum IndexMode {
     READ,
@@ -396,6 +411,42 @@ impl TinyIndex {
         })?;
         let documents = receiver.await.context("The index owner thread stopped")??;
         Ok(documents)
+    }
+
+    /// Removes each URL from the documents its term retrieves. The pages' owner threads do
+    /// the work, after any write to the page queued before it. A page that can't be read or
+    /// written is skipped, and its owner says why. Returns how many distinct URLs were
+    /// removed, however many pages each was on.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the index is read only or an owner thread has stopped.
+    pub async fn remove(&self, removals: Vec<Removal>) -> anyhow::Result<usize> {
+        if matches!(self.mode, IndexMode::READ) {
+            bail!("Index is in read only mode");
+        }
+        let mut page_removals: HashMap<usize, Vec<Removal>> = HashMap::new();
+        for removal in removals {
+            let page = self.get_key_page_index(&removal.term);
+            page_removals.entry(page).or_default().push(removal);
+        }
+        let mut receivers = Vec::with_capacity(page_removals.len());
+        for (page, removals) in page_removals {
+            let (reply, receiver) = oneshot::channel();
+            self.partitions.send(PageRequest::Remove {
+                page,
+                removals,
+                reply,
+            })?;
+            receivers.push(receiver);
+        }
+        let removed_urls: HashSet<String> = join_all(receivers)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+        Ok(removed_urls.len())
     }
 
     #[must_use]

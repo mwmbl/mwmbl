@@ -21,7 +21,7 @@ Design decisions, from the issue thread and review:
   writes queued before it.
 - **Writes are operations, never finished pages.** No client does read-modify-write, so
   there is no compare-and-swap. Indexing is one operation; the other is a small `remove`
-  (given URLs from given pages or terms), used by purge and widget cleanup.
+  (given URLs from given terms), used by purge and widget cleanup.
 - **The only lock is one whole-file `flock(LOCK_EX)`,** taken at startup, so two
   processes never own one file (two crawlers sharing a home directory, or old and new
   containers during a deploy).
@@ -77,10 +77,13 @@ wait to connect. On SIGTERM it drains its queues and exits.
 
 ## PR 4: Remove operation
 **Estimated added lines:** ~150
-**Files:** rust/mwmbl_core/src/indexer.rs, rust/index_server/src/api.rs
+**Files:** rust/mwmbl_core/src/indexer.rs, rust/mwmbl_core/src/partition.rs, rust/index_server/src/api.rs, rust/crawler/Cargo.toml
 
-`POST /v1/remove` removes the given URLs from the given pages or terms' pages, and
-returns how many were removed.
+`POST /v1/remove` takes `{term, url}` pairs and removes each URL from the documents its
+term retrieves (those filed under the term, or under no term), through the page's owner
+thread. It returns how many distinct URLs were removed. Purge sends a pair for each of a
+document's tokens and its own term; widget cleanup sends its stale (key, URL) pairs, so it
+never touches a crawled document with the same URL. Raise the crawler version.
 
 ## PR 5: Python client and server startup
 **Estimated added lines:** ~300
