@@ -1,0 +1,128 @@
+# Issue #717: Rust index server as the single writer to the index
+
+The Rust crawler produces results faster than the Python server can index them, and the
+Rust `TinyIndex` can't run on the server because it allocates one `RwLock` per page (~6–8 GB
+at 102M pages). Today several Python processes write the index and coordinate with OFD
+page locks. When this is finished, `mwmbl_core`'s `TinyIndex` is a lock-free, partitioned
+handle: page `p` is only ever read or written by owner thread `p % K`. The crawler uses
+that handle on its own index file. On the server, a Rust index server built on it is the
+only writer to the main index: an axum HTTP/JSON server on a Unix socket, started as a
+child process of the app, with every Python writer of the main index as its client.
+
+Design decisions, from the issue thread and review:
+- **We stay on TinyIndex.** Tantivy was tried and abandoned.
+- **Rust indexing is the source of truth.** There is no byte-for-byte parity goal with
+  Python. A difference is accepted when the Rust behaviour is reasonable; in particular,
+  URLs with no domain (IP hosts, unparseable URLs) are dropped.
+- **Lock-free partitioning.** Each owner thread is an OS thread fed by a
+  `std::sync::mpsc` channel, answering on a `tokio::sync::oneshot`. It handles one
+  request at a time: read the page, merge, write, reply. Grouping requests per page was
+  benchmarked and gave no gain. Reads go on the same channel, so a read always sees the
+  writes queued before it.
+- **Writes are operations, never finished pages.** No client does read-modify-write, so
+  there is no compare-and-swap. Indexing is one operation; the other is a small `remove`
+  (given URLs from given pages or terms), used by purge and widget cleanup.
+- **The only lock is one whole-file `flock(LOCK_EX)`,** taken at startup, so two
+  processes never own one file (two crawlers sharing a home directory, or old and new
+  containers during a deploy).
+- **Single writer, so an undecodable page is real damage.** The owner thread resets it
+  and logs it.
+- **HTTP, not gRPC.** Axum with JSON on a Unix socket, under `/v1/`. Python uses `httpx`
+  with `HTTPTransport(uds=...)`.
+- **Started as a plain child process from `main.py`,** in the simplest way that works
+  alongside gunicorn. The server is its own crate (`rust/index_server`), linked by
+  `mwmbl_rank`, so there is no new build.
+- **Out of scope.** Curations are deprecated and not supported. The external cache stays
+  out of the server: only `mwmbl/indexer/external_cache.py` writes that file, so its
+  existing locking stays.
+- **Python keeps the blacklist check** and filters documents before sending them.
+- **No speculative robustness.** No body or concurrency limits, no forward compatibility
+  for unknown values or extra tuple elements, no `process::abort`, no lock-wait polling or
+  abandon machinery.
+
+## PR 1: Partitioned, lock-free TinyIndex in mwmbl_core
+**Estimated added lines:** ~450
+**Files:** rust/mwmbl_core/src/indexer.rs, rust/mwmbl_core/src/partition.rs, rust/crawler/src/crawler.rs, rust/crawler/Cargo.toml
+
+Replace the page locks with `K` owner threads (`K` a constructor argument and a crawler
+flag). `index_documents`, `index_pages` and `retrieve` keep their async signatures. Take
+the whole-file `flock` in `from_file` for `WRITE` mode. Raise the crawler version.
+
+- Opening a 102M-page index allocates nothing proportional to it.
+- Concurrent `index_documents` calls on overlapping pages lose no documents.
+- A second `WRITE` open of the same file fails while the first is alive.
+
+## PR 2: Write index pages in Python's array format
+**Estimated added lines:** ~200
+**Files:** rust/mwmbl_core/src/indexer.rs, test/…
+
+Rust writes pages as the tuples Python's `as_tuple` writes, trailing `None`s trimmed, and
+fixes `find_stored_copies`, which was inverted relative to `mwmbl/indexer/agreement.py`.
+
+- A page Rust writes is read by Python.
+
+## PR 3: Index server crate
+**Estimated added lines:** ~400
+**Files:** rust/index_server/…, mwmbl_rank/Cargo.toml, mwmbl_rank/src/lib.rs, Dockerfile
+
+Axum on a Unix socket: `POST /v1/documents` (`index_documents`, returning stored URLs,
+new URLs, page counts and agreements), `POST /v1/pages`, `POST /v1/retrieve` and
+`GET /v1/health`. Exposed as `mwmbl_rank.serve_index(socket_path, index_path,
+num_threads)`. The server binds at once and queues writes until it holds the `flock`, so
+during a deploy the new container accepts requests while the old one finishes; Dokku's
+wait-to-retire (~60 s) is longer than the clients' retry budget, so they must not have to
+wait to connect. On SIGTERM it drains its queues and exits.
+
+- Tests drive the router with `tower::ServiceExt::oneshot`.
+
+## PR 4: Remove operation
+**Estimated added lines:** ~150
+**Files:** rust/mwmbl_core/src/indexer.rs, rust/index_server/src/api.rs
+
+`POST /v1/remove` removes the given URLs from the given pages or terms' pages, and
+returns how many were removed.
+
+## PR 5: Python client and server startup
+**Estimated added lines:** ~300
+**Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py
+
+`IndexClient` wraps the endpoints. Writes retry with backoff for a bounded time, which
+covers restarts and deploys, then raise. `main.py` starts the server as a child process
+when `RUN_INDEX_SERVER` is set; the socket path is `INDEX_SERVER_SOCKET`. A pytest
+fixture starts the server on a temporary socket.
+
+## PR 6: Indexing fixes
+**Estimated added lines:** ~300
+**Files:** rust/mwmbl_core/src/indexer.rs, …
+
+Real fixes to Rust indexing, each with a test:
+- The kept copy's author is last in `user_ids` (agreements rely on it; `MAX_USER_IDS=2`).
+- Title dedup does not merge ids.
+- Trigram similarity works on short strings.
+- Re-storing a widget replaces it in place.
+- Only terms with incoming documents are re-ranked.
+
+## PR 7: Batch indexing through the server
+**Estimated added lines:** ~300
+**Files:** mwmbl/indexer/index_batches.py, mwmbl/crawler/app.py, test/…
+
+`index_documents` and `index_pages` call the client; the blacklist filter and text
+cleaning stay in Python. POST /crawler/results answers 503 when the server is down.
+
+- A switch-over test indexes the same fixture batches both ways and checks properties:
+  the same URLs are stored, agreement authors match, and blacklisted URLs are dropped.
+
+## PR 8: Purge and widgets through the server
+**Estimated added lines:** ~200
+**Files:** mwmbl/indexer/purge_blacklisted.py, mwmbl/management/commands/index_widgets.py, test/…
+
+Purge and widget cleanup use `remove`; widget storing uses `index_pages`. Nothing on the
+server opens the main index in `"w"` mode any more, except offline tools.
+
+## PR 9: Cleanup
+**Estimated added lines:** ~50 (mostly deletions)
+**Files:** mwmbl/tinysearchengine/indexer.py, mwmbl/indexer/index_batches.py, test/…
+
+Delete the Python indexing path (`combine_documents`, `_store_pages`) and any page
+locking only the main index used; the external cache keeps its own. Deletes this plan
+and says `Closes #717`.
