@@ -1,6 +1,7 @@
 import logging
 import multiprocessing
 import os
+import sys
 import threading
 from time import sleep
 from typing import Callable
@@ -140,10 +141,13 @@ def run():
             settings.INDEX_SERVER_THREADS,
         )
         threading.Thread(target=index_server.watch, name="index-server-watch", daemon=True).start()
-        run_gunicorn(
-            multiprocessing.cpu_count() * 2 + 1,
-            lambda arbiter: index_server.stop(settings.INDEX_SERVER_STOP_SECONDS),
-        )
+
+        def on_exit(arbiter):
+            # Exits with status 1 if the server had already exited, so the container restarts.
+            if not index_server.stop(settings.INDEX_SERVER_STOP_SECONDS):
+                sys.exit(1)
+
+        run_gunicorn(multiprocessing.cpu_count() * 2 + 1, on_exit)
     else:
         raise ValueError(f"Unknown MWMBL_APP: {mwmbl_app}")
 

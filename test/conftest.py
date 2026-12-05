@@ -94,9 +94,11 @@ class _ServersOnDemand(dict):
         self.binary = binary
         self.socket_dir = socket_dir
         self.servers: list[tuple[IndexServer, index_client.IndexClient]] = []
+        self.main_index_only = False
 
     def __missing__(self, index_path: str) -> index_client.IndexClient:
-        if not os.path.exists(index_path):
+        main_index_path = os.path.abspath(os.path.join(settings.DATA_PATH, settings.INDEX_NAME))
+        if not os.path.exists(index_path) or (self.main_index_only and index_path != main_index_path):
             raise KeyError(index_path)
         socket_path = str(self.socket_dir / f"{len(self.servers)}.sock")
         server = IndexServer(self.binary, socket_path, index_path, 2)
@@ -106,10 +108,12 @@ class _ServersOnDemand(dict):
         return client
 
     def stop(self):
+        # Every server is stopped before any failure is reported, so none is left running.
+        stopped_cleanly = []
         for server, client in self.servers:
             client.close()
-            server.stop(10)
-            assert server.process.returncode == 0
+            stopped_cleanly.append(server.stop(10) and server.process.returncode == 0)
+        assert all(stopped_cleanly), "an index server exited early or with an error"
 
 
 @pytest.fixture(autouse=True)
@@ -122,6 +126,13 @@ def index_servers(index_server_binary, settings, monkeypatch) -> Iterator[_Serve
         monkeypatch.setattr(index_client, "_served", servers)
         yield servers
         servers.stop()
+
+
+@pytest.fixture
+def only_the_main_index_served(index_servers):
+    """For code that must run a server of its own (`serving`) on any other file: without it,
+    its writes to that file fail as they would in production."""
+    index_servers.main_index_only = True
 
 
 @pytest.fixture

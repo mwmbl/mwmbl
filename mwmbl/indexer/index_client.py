@@ -158,7 +158,13 @@ def serving(index_path: str | os.PathLike) -> Iterator[IndexClient]:
         _served[path] = client
         try:
             yield client
+        except BaseException:
+            # The block's own error says what went wrong, even if the server is why.
+            server.stop(settings.INDEX_SERVER_STOP_SECONDS)
+            raise
+        else:
+            if not server.stop(settings.INDEX_SERVER_STOP_SECONDS):
+                raise IndexServerUnavailable(f"The index server for {path} exited before the block ended")
         finally:
             del _served[path]
             client.close()
-            server.stop(settings.INDEX_SERVER_STOP_SECONDS)

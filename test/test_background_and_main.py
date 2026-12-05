@@ -182,6 +182,11 @@ def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_a
     )
     gunicorn_settings["on_exit"](None)
     index_server.return_value.stop.assert_called_once_with(settings.INDEX_SERVER_STOP_SECONDS)
+    # A server that had already exited makes the container restart.
+    index_server.return_value.stop.return_value = False
+    with pytest.raises(SystemExit) as exited:
+        gunicorn_settings["on_exit"](None)
+    assert exited.value.code == 1
     assert gunicorn_settings["bind"] == "0.0.0.0:5000"
     assert gunicorn_settings["worker_class"] == "uvicorn.workers.UvicornWorker"
     expected_processes = 2 if run_background_tasks else 0

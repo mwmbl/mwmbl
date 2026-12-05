@@ -1,7 +1,7 @@
 """IndexClient against the Rust index server, and what its callers do when it is unavailable."""
 
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -133,6 +133,29 @@ def test_serving_runs_a_server_on_the_file_for_the_block(tmp_path, monkeypatch):
         client_for(index_path)
     with TinyIndex(Document, str(index_path)) as index:
         assert [document.url for document in index.retrieve("rust")] == ["https://rust-lang.org/"]
+
+
+def test_serving_says_when_its_server_exited_early(tmp_path, monkeypatch):
+    monkeypatch.setattr(index_client, "_served", {})
+    server = MagicMock()
+    server.return_value.stop.return_value = False  # it had already exited
+    monkeypatch.setattr(index_client, "IndexServer", server)
+
+    with pytest.raises(IndexServerUnavailable, match="exited before the block ended"):
+        with serving(tmp_path / "offline.tinysearch"):
+            pass
+
+
+def test_serving_keeps_the_blocks_own_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(index_client, "_served", {})
+    server = MagicMock()
+    server.return_value.stop.return_value = False
+    monkeypatch.setattr(index_client, "IndexServer", server)
+
+    with pytest.raises(RuntimeError, match="the replay failed"):
+        with serving(tmp_path / "offline.tinysearch"):
+            raise RuntimeError("the replay failed")
+    server.return_value.stop.assert_called_once()
 
 
 @pytest.mark.django_db

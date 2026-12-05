@@ -6,14 +6,13 @@ main index, or one an offline tool runs on a file of its own (see mwmbl.indexer.
 import os
 import signal
 import subprocess
-import sys
 from logging import getLogger
 
 logger = getLogger(__name__)
 
 
 class IndexServer:
-    """The Rust index server, in a child process of the gunicorn master.
+    """The Rust index server in a child process: of the gunicorn master, or of an offline tool.
 
     gunicorn's master reaps any child of its own with waitpid(-1, WNOHANG) when it gets
     SIGCHLD, so the server's exit status may be lost to it. Popen copes: waiting on a
@@ -34,17 +33,17 @@ class IndexServer:
             logger.error("The index server exited unexpectedly; stopping")
             os.kill(os.getpid(), signal.SIGTERM)
 
-    def stop(self, timeout_seconds: float):
-        """Send SIGTERM and wait for the server to apply the writes queued for it.
-
-        Exits with status 1 if the server had already exited, so the container restarts.
+    def stop(self, timeout_seconds: float) -> bool:
+        """Send SIGTERM and wait for the server to apply the writes queued for it. Returns
+        False if it had already exited, so the writes sent to it since may be lost.
         """
         self.stopping = True
         if self.process.poll() is not None:
-            sys.exit(1)
+            return False
         self.process.terminate()
         try:
             self.process.wait(timeout_seconds)
         except subprocess.TimeoutExpired:
             self.process.kill()
             logger.error("The index server did not stop within %ss; writes queued for it are lost", timeout_seconds)
+        return True
