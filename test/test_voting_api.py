@@ -68,7 +68,13 @@ def unverified_access_token(unverified_user):
 @pytest.fixture
 def sample_vote_data():
     """Sample vote data for testing"""
-    return {"url": "https://example.com/test-page", "query": "test search query", "vote_type": "upvote"}
+    return {
+        "url": "https://example.com/test-page",
+        "query": "test search query",
+        "title": "Test Page",
+        "description": "A test page description",
+        "vote_type": "upvote",
+    }
 
 
 @pytest.mark.django_db
@@ -305,9 +311,27 @@ def test_get_user_vote_history(client, verified_user, access_token):
     """Test getting user's voting history"""
     # Create multiple votes
     votes_data = [
-        {"url": "https://example.com/page1", "query": "query1", "vote_type": "upvote"},
-        {"url": "https://example.com/page2", "query": "query2", "vote_type": "downvote"},
-        {"url": "https://example.com/page3", "query": "query3", "vote_type": "upvote"},
+        {
+            "url": "https://example.com/page1",
+            "query": "query1",
+            "vote_type": "upvote",
+            "title": "Page 1",
+            "description": "First page",
+        },
+        {
+            "url": "https://example.com/page2",
+            "query": "query2",
+            "vote_type": "downvote",
+            "title": "Page 2",
+            "description": "Second page",
+        },
+        {
+            "url": "https://example.com/page3",
+            "query": "query3",
+            "vote_type": "upvote",
+            "title": "Page 3",
+            "description": "Third page",
+        },
     ]
 
     for vote_data in votes_data:
@@ -326,6 +350,8 @@ def test_get_user_vote_history(client, verified_user, access_token):
         assert vote["url"] == votes_data[2 - i]["url"]  # Reverse order due to ordering by -timestamp
         assert vote["query"] == votes_data[2 - i]["query"]
         assert vote["vote_type"] == votes_data[2 - i]["vote_type"]
+        assert vote["title"] == votes_data[2 - i]["title"]
+        assert vote["description"] == votes_data[2 - i]["description"]
 
 
 @pytest.mark.django_db
