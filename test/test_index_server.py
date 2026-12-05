@@ -1,12 +1,15 @@
 """The Rust index server, run as its executable."""
 
 import os
+import signal
 import subprocess
 import time
 
 import httpx
 import pytest
 
+from mwmbl import main
+from mwmbl.main import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
 
 
@@ -45,3 +48,16 @@ def test_python_reads_the_pages_the_server_writes(index_server):
         ("https://rust-lang.org/", "rust", None),
         ("https://doc.rust-lang.org/", "rust", DocumentState.ORGANIC_APPROVED),
     }
+
+
+def test_a_server_that_dies_stops_gunicorn_and_then_exits_with_status_1(tmp_path, monkeypatch, index_server_binary):
+    signals = []
+    monkeypatch.setattr(main.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    server = IndexServer(index_server_binary, str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2)
+
+    server.watch()
+    with pytest.raises(SystemExit) as stopped:
+        server.stop(1)
+
+    assert signals == [(os.getpid(), signal.SIGTERM)]
+    assert stopped.value.code == 1

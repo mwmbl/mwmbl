@@ -14,12 +14,15 @@ accidental sync calls leaking into async paths.
 import os
 import subprocess
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 from django.conf import settings
 from django_redis import get_redis_connection
 
 from mwmbl.apps import create_index
+from mwmbl.main import IndexServer
+from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 
 
 def pytest_sessionstart(session):
@@ -78,3 +81,16 @@ def redis_cache(settings):
     connection.flushdb()
     yield connection
     connection.flushdb()
+
+
+@pytest.fixture
+def index_server(tmp_path, index_server_binary) -> Iterator[tuple[str, str]]:
+    """The socket and index paths of the Rust index server on a new index, started as
+    mwmbl.main starts it."""
+    index_path = str(tmp_path / "index.tinysearch")
+    socket_path = str(tmp_path / "index.sock")
+    TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
+    server = IndexServer(index_server_binary, socket_path, index_path, 2)
+    yield socket_path, index_path
+    server.stop(10)
+    assert server.process.returncode == 0

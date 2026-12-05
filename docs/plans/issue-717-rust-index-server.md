@@ -85,17 +85,20 @@ thread. It returns how many distinct URLs were removed. Purge sends a pair for e
 document's tokens and its own term; widget cleanup sends its stale (key, URL) pairs, so it
 never touches a crawled document with the same URL. Raise the crawler version.
 
-## PR 5: Python client and server startup
-**Estimated added lines:** ~300
-**Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py
+## PR 5: Python client and server startup (Done)
+**Estimated added lines:** ~250
+**Files:** mwmbl/indexer/index_client.py, mwmbl/main.py, mwmbl/settings_common.py, test/conftest.py, test/test_index_client.py, test/test_index_server.py
 
-`IndexClient` wraps the endpoints. Writes retry with backoff for a bounded time, which
-covers restarts and deploys, then raise. `main.py` starts the server's executable,
-`INDEX_SERVER_BINARY`, as a child process when `RUN_INDEX_SERVER` is set; the socket path
-is `INDEX_SERVER_SOCKET`. It
-defaults off and stays off in production until PR 8: until then Python still writes
-the same file under OFD locks the owner threads don't take. A pytest
-fixture starts the server on a temporary socket.
+`IndexClient` wraps the endpoints, including `remove`. Requests retry on connection errors
+and 503s for up to 40 s and time out after 40 s, each inside gunicorn's 120 s worker
+timeout, then raise. A retried write can apply twice. `main.py` starts the server's
+executable, `INDEX_SERVER_BINARY`, with `subprocess.Popen` before gunicorn when `RUN_INDEX_SERVER` is set, on the socket
+`INDEX_SERVER_SOCKET`, and gunicorn's `on_exit` sends it SIGTERM and waits for it to
+drain. gunicorn's master reaps any child with `waitpid(-1)`, which `Popen` survives. A
+thread stops gunicorn if the server dies, and the master then exits with status 1 so the
+container restarts. It defaults off and stays off in production until PR 8: until then
+Python still writes the same file under OFD locks the owner threads don't take. A pytest
+fixture starts the server as `main.py` does.
 
 ## PR 6: Indexing fixes
 **Estimated added lines:** ~300
