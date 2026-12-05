@@ -175,18 +175,9 @@ pub fn to_document(
     url: &str,
     copy: &StoredCopy,
 ) -> anyhow::Result<TantivyDocument> {
-    let parsed = Url::parse(url)?;
-    let Some(host) = parsed.domain() else {
-        bail!("The URL's host is not a domain");
-    };
-    // Leaves out the top-level domain, whose term would match most of the index.
-    let domains = domain_and_parents(host);
-    if domains.is_empty() {
-        bail!("The URL's host is a single label");
-    }
     let mut document = TantivyDocument::new();
     document.add_text(fields.url, url);
-    for domain in domains {
+    for domain in url_domains(url)? {
         document.add_text(fields.domains, domain);
     }
     document.add_text(fields.title, &copy.title);
@@ -202,6 +193,25 @@ pub fn to_document(
         document.add_i64(fields.user_ids, i64::from(user_id));
     }
     Ok(document)
+}
+
+/// What the `domains` field holds for `url`: its host, and each domain the host is under,
+/// short of the top-level domain, whose term would match most of the index.
+///
+/// # Errors
+///
+/// Fails if `url` doesn't parse, or its host is an IP address or a single label such as
+/// "localhost": neither belongs in a web search engine.
+pub(crate) fn url_domains(url: &str) -> anyhow::Result<Vec<String>> {
+    let parsed = Url::parse(url)?;
+    let Some(host) = parsed.domain() else {
+        bail!("The URL's host is not a domain");
+    };
+    let domains = domain_and_parents(host);
+    if domains.is_empty() {
+        bail!("The URL's host is a single label");
+    }
+    Ok(domains)
 }
 
 #[cfg(test)]
