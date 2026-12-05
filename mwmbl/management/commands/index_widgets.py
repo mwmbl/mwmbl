@@ -22,7 +22,8 @@ from django.core.management.base import BaseCommand
 from django_redis import get_redis_connection
 
 from mwmbl.crawler.retrieve import RobotsUnavailable, robots_allowed
-from mwmbl.indexer.index_batches import index_widget_documents
+from mwmbl.indexer.index_batches import index_widget_documents, server_client
+from mwmbl.indexer.index_client import IndexClient
 from mwmbl.tinysearchengine.indexer import Document, DocumentSource, TinyIndex
 from mwmbl.widgets.keys import storage_key
 from mwmbl.widgets.places import Place, place_documents, read_countries, read_places
@@ -87,6 +88,23 @@ def remove_stale_widgets(index: TinyIndex, keys: set[str], wanted: set[tuple[str
                 page.store(kept)
 
 
+def remove_stale_widgets_through_server(client: IndexClient, keys: set[str], wanted: set[tuple[str, str]]):
+    """remove_stale_widgets for the index server. It reads the widget documents under the keys
+    and removes each unwanted one by its key and URL. A crawled document filed under the key
+    is left alone unless it has the widget's URL and no term: the server removes a URL from
+    every document a term retrieves, and a document with no term belongs to every term on
+    its page."""
+    retrieved = client.retrieve(sorted(keys))
+    stale = [
+        (key, document.url)
+        for key, documents in retrieved.items()
+        for document in documents
+        if document.source == DocumentSource.WIDGET and document.term == key and (key, document.url) not in wanted
+    ]
+    if stale:
+        client.remove(stale)
+
+
 def sync_widgets(
     index_path: str,
     specs: list[WidgetSpec],
@@ -110,8 +128,12 @@ def sync_widgets(
     allowed_specs = [spec for spec in specs if allowed(spec)]
     wanted = [document for spec in allowed_specs for document in documents_by_spec[spec.name]]
     previous_keys |= {document.term for document in documents}
-    with TinyIndex(Document, index_path, "w") as index:
-        remove_stale_widgets(index, previous_keys, {(document.term, document.url) for document in wanted})
+    wanted_pairs = {(document.term, document.url) for document in wanted}
+    if settings.RUN_INDEX_SERVER:
+        remove_stale_widgets_through_server(server_client(index_path), previous_keys, wanted_pairs)
+    else:
+        with TinyIndex(Document, index_path, "w") as index:
+            remove_stale_widgets(index, previous_keys, wanted_pairs)
     index_widget_documents([(document, document.term) for document in wanted], index_path)
     return {document.term for document in wanted}
 

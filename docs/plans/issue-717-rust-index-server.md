@@ -127,7 +127,7 @@ fails loudly. Each process has one client, cleared on fork. POST /crawler/result
   submission during a long deploy handover; and management commands in `dokku run`
   can't reach the container-local socket, so they fail with the setting on.
 
-## PR 8: Purge and widgets through the server
+## PR 8: Purge and widgets through the server (Done)
 **Estimated added lines:** ~200
 **Files:** mwmbl/indexer/purge_blacklisted.py, mwmbl/management/commands/index_widgets.py, test/…
 

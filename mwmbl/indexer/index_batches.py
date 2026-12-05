@@ -74,7 +74,7 @@ def index_batches(batch_data: Collection[HashedBatch], index_path: str) -> Count
     return indexed.new_page_doc_counts
 
 
-def _server_client(index_path: str) -> IndexClient:
+def server_client(index_path: str) -> IndexClient:
     """The index server's client, for a write to `index_path`. The server serves only the
     main index, so a write to any other file while it runs is a mistake."""
     served_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
@@ -101,7 +101,7 @@ def index_documents(documents, index_path) -> IndexedDocuments:
     cleaning here: it indexes with no blacklist of its own."""
     documents = _cleaned_documents(documents)
     if settings.RUN_INDEX_SERVER:
-        return _server_client(index_path).index_documents(documents)
+        return server_client(index_path).index_documents(documents)
     page_documents = preprocess_documents(documents, index_path)
     new_page_doc_counts = Counter()
     copy_pages = Counter()
@@ -191,7 +191,7 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
 
 def index_pages(index_path: str, page_documents: dict[int, list[Document]]) -> Counter:
     if settings.RUN_INDEX_SERVER:
-        return _server_client(index_path).index_pages(page_documents)
+        return server_client(index_path).index_pages(page_documents)
     term_new_doc_counts = Counter()
     for page in _store_pages(index_path, page_documents):
         term_new_doc_counts.update(_new_terms(page.stored))

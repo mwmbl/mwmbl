@@ -29,7 +29,8 @@ from mwmbl.count_urls import count_urls_step, get_redis
 from mwmbl.crawler.agreement import prune_agreements
 from mwmbl.crawler.stats import StatsManager
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist, refresh_snapshot
-from mwmbl.indexer.purge_blacklisted import purge_documents
+from mwmbl.indexer.index_client import get_index_client
+from mwmbl.indexer.purge_blacklisted import purge_documents, purge_documents_through_server
 from mwmbl.indexer.purge_queue import drain_purge_queue, queue_size
 from mwmbl.models import DomainEvidence, DomainSubmission, OldIndex, UsageBucket
 from mwmbl.moderation.evidence import crawl_domain, store_evidence, store_failure
@@ -204,6 +205,14 @@ def purge_blacklisted_from_queue():
         return
 
     blacklist = get_snapshot_blacklist()
+    if settings.RUN_INDEX_SERVER:
+        num_removed = purge_documents_through_server(
+            get_index_client(), documents, blacklist.is_domain_blacklisted, blacklist.is_url_blocked
+        )
+        stats_manager.record_blacklisted_removed(num_removed)
+        logger.info("Purged %d documents from the index; %d still queued", num_removed, queue_size())
+        return
+
     index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
     with TinyIndex(Document, str(index_path), "w") as index:
         removed_by_domain = purge_documents(index, documents, blacklist.is_domain_blacklisted, blacklist.is_url_blocked)

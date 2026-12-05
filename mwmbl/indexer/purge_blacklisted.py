@@ -22,30 +22,62 @@ removed along with the token pages. Other copies of the same URL under other ter
 for the queries that surface them, which is what makes the loop converge: every purge
 removes at least the copy that was queued, so no document can churn through the queue
 forever.
+
+With RUN_INDEX_SERVER on, purge_documents_through_server sends the same documents to the
+index server as removals: each URL under each term it is filed under. Removal by term is
+narrower than the page rewrite here, which also drops copies of the URL that other terms
+filed on the same page; those are left for the queries that surface them, like any other
+copy under another term.
 """
 
 from collections import defaultdict
 from logging import getLogger
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from mwmbl.indexer.index import tokenize_document
+from mwmbl.indexer.index_client import IndexClient
 from mwmbl.tinysearchengine.indexer import Document, PageError, TinyIndex
 from mwmbl.utils import get_domain
 
 logger = getLogger(__name__)
 
 
-def pages_for_document(index: TinyIndex, document: Document) -> set[int]:
-    """Every page this copy of the document is filed under.
+def terms_for_document(document: Document) -> set[str]:
+    """Every term this copy of the document is filed under.
 
     The document's own tokens, plus the term it was filed under if it has one - a query
     term or a curated term, neither of which is derivable from the document's text.
     """
     tokenized = tokenize_document(document.url, document.title, document.extract, document.score)
-    pages = {index.get_key_page_index(token) for token in tokenized.tokens}
+    terms = set(tokenized.tokens)
     if document.term:
-        pages.add(index.get_key_page_index(document.term))
-    return pages
+        terms.add(document.term)
+    return terms
+
+
+def pages_for_document(index: TinyIndex, document: Document) -> set[int]:
+    """Every page this copy of the document is filed under."""
+    return {index.get_key_page_index(term) for term in terms_for_document(document)}
+
+
+def _still_blocked(
+    documents: Iterable[Document],
+    is_blacklisted: Optional[Callable[[str], bool]],
+    is_blocked_url: Optional[Callable[[str], bool]],
+) -> Iterator[Document]:
+    """The documents to remove: all of them if `is_blacklisted` is None, otherwise those
+    whose domain is still blacklisted or whose URL is still blocked."""
+    for document in documents:
+        if is_blacklisted is not None:
+            try:
+                domain = get_domain(document.url)
+            except ValueError:
+                continue
+            still_blocked_by_url = is_blocked_url is not None and is_blocked_url(document.url)
+            if not is_blacklisted(domain) and not still_blocked_by_url:
+                logger.info("Skipping purge of %s: no longer blacklisted", document.url)
+                continue
+        yield document
 
 
 def purge_documents(
@@ -71,17 +103,7 @@ def purge_documents(
     """
     target_urls = set()
     pages_to_urls: dict[int, set[str]] = defaultdict(set)
-    for document in documents:
-        if is_blacklisted is not None:
-            try:
-                domain = get_domain(document.url)
-            except ValueError:
-                continue
-            still_blocked_by_url = is_blocked_url is not None and is_blocked_url(document.url)
-            if not is_blacklisted(domain) and not still_blocked_by_url:
-                logger.info("Skipping purge of %s: no longer blacklisted", document.url)
-                continue
-
+    for document in _still_blocked(documents, is_blacklisted, is_blocked_url):
         target_urls.add(document.url)
         for page_index in pages_for_document(index, document):
             pages_to_urls[page_index].add(document.url)
@@ -124,3 +146,22 @@ def purge_documents(
             len(target_urls),
         )
     return removed_by_domain
+
+
+def purge_documents_through_server(
+    client: IndexClient,
+    documents: Iterable[Document],
+    is_blacklisted: Optional[Callable[[str], bool]] = None,
+    is_blocked_url: Optional[Callable[[str], bool]] = None,
+) -> int:
+    """purge_documents for the index server: removes each document's URL under every term
+    it is filed under, and returns how many distinct URLs were removed. The re-check is
+    the same as purge_documents'."""
+    removals = {
+        (term, document.url)
+        for document in _still_blocked(documents, is_blacklisted, is_blocked_url)
+        for term in terms_for_document(document)
+    }
+    if not removals:
+        return 0
+    return client.remove(sorted(removals))
