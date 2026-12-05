@@ -66,7 +66,9 @@ def remove_stale_widgets(client: IndexClient, keys: set[str], wanted: set[tuple[
     """Delete the widget documents under these keys whose (key, URL) is not wanted.
 
     It reads the widget documents under the keys and removes each unwanted one by its key and
-    URL, which leaves a crawled document filed under the key alone. It does not go through
+    URL. A crawled document filed under the key is left alone unless it has the widget's URL
+    and no term: the server removes a URL from every document a term retrieves, and a
+    document with no term belongs to every term on its page. It does not go through
     purge_blacklisted.purge_documents, which removes a URL under the terms of its text, and a
     widget is not filed under those, while a crawled page might have the same URL.
     """
