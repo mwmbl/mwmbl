@@ -9,6 +9,9 @@ A spec whose page URL has placeholders (the weather ones) is indexed once per pl
 `--places cities15000.txt countryInfo.txt` (GeoNames, see mwmbl.widgets.places). A plain run leaves the place
 documents alone, and their keys are remembered apart from the others'; `--places` syncs them again and
 `--no-places` removes them all.
+
+It writes through the app's index server, whose socket is local to the web container, so run it there
+(`dokku enter <app> web python manage.py index_widgets`), not in a one-off `dokku run` container.
 """
 
 import json

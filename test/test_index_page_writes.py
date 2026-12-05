@@ -243,7 +243,7 @@ def _corrupt(index_path: str, page_index: int):
 
 
 def test_one_unreadable_page_does_not_abandon_the_rest_of_the_batch(index_path):
-    """index_pages runs inside POST /crawler/results and the batch indexer, so one bad page
+    """index_pages runs inside POST /crawler/results and index_results_against_query, so one bad page
     must not cost the others."""
     _corrupt(index_path, 3)
 

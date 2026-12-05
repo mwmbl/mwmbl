@@ -57,7 +57,7 @@ def index_batches(batch_data: Collection[HashedBatch], index_path: str) -> Count
 
 def index_documents(documents, index_path) -> IndexedDocuments:
     """The common choke point every indexing path (the trusted-crawler POST /results
-    endpoint, the standalone crawl tool) goes through, so
+    endpoint, seed and image results, Staan copies, replay) goes through, so
     this is where the blacklist is enforced. Crawling/link-discovery also check the
     blacklist (the crawler's URL queue) but only to stop *new* crawling -
     a /results submission can contain a blacklisted domain's pages regardless of whether that domain was ever handed out to be crawled (e.g. a
@@ -144,7 +144,7 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     order). Matching docs are stored against that term via index_pages(). Returns the distinct URLs newly
     added to the index.
 
-    The count is computed in the read pass, before combine/store, so a candidate
+    The count is computed in the read pass, before the server stores anything, so a candidate
     later dropped by URL/title dedup or by the full-page trim is still counted;
     the figure is therefore a slight upper bound on what is persisted.
     """

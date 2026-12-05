@@ -2,8 +2,8 @@
 //!
 //! A page is a zstd frame holding a JSON array of documents, padded with zeros to the page
 //! size. The page functions borrow a file the caller has open, so that the caller keeps the
-//! file and the page locks on it: `mwmbl_rank` reads and writes pages with the GIL released
-//! while Python holds them.
+//! file and any locks on it: the index server holds the whole-file lock, and `mwmbl_rank`
+//! reads pages with the GIL released while Python holds the page lock (the external cache).
 
 use std::cell::RefCell;
 use std::error::Error;
