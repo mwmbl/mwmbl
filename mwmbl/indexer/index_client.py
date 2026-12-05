@@ -3,17 +3,19 @@ A client of the Rust index server (rust/index_server). It listens on a Unix sock
 container - see mwmbl.main.
 """
 
+import os
 import time
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timezone
+from functools import cache
 from logging import getLogger
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import httpx
+from django.conf import settings
 
 from mwmbl.indexer.agreement import Agreement
-from mwmbl.indexer.index_batches import IndexedDocuments, IndexedURLs
 from mwmbl.tinysearchengine.indexer import Document
 
 logger = getLogger(__name__)
@@ -28,6 +30,22 @@ MAX_BACKOFF_SECONDS = 10
 
 class IndexServerUnavailable(Exception):
     """The server did not answer within RETRY_SECONDS."""
+
+
+# Here rather than in index_batches, which imports this module.
+class IndexedURLs(NamedTuple):
+    stored: set[str]
+    """URLs of the documents written, now on at least one of their pages."""
+    new: set[str]
+    """Of those, the URLs none of their pages held beforehand."""
+
+
+class IndexedDocuments(NamedTuple):
+    end_time: datetime
+    new_page_doc_counts: Counter
+    agreements: list[Agreement]
+    """One for each submitted URL another crawler's stored copy of was met."""
+    urls: IndexedURLs
 
 
 def _document_json(document: Document) -> dict[str, Any]:
@@ -89,3 +107,19 @@ class IndexClient:
         many distinct URLs were removed."""
         documents = [{"term": term, "url": url} for term, url in pairs]
         return self._post("/v1/remove", {"documents": documents})["num_removed"]
+
+
+@cache
+def _index_client(socket_path: str) -> IndexClient:
+    return IndexClient(socket_path)
+
+
+# A client's pooled connections must not be shared by a forked child, such as a gunicorn
+# worker forked from a master that had made one, so each process makes its own.
+os.register_at_fork(after_in_child=_index_client.cache_clear)
+
+
+def get_index_client() -> IndexClient:
+    """This process's client of the server at INDEX_SERVER_SOCKET. It blocks, so an async
+    caller must run it in a thread."""
+    return _index_client(settings.INDEX_SERVER_SOCKET)

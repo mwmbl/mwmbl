@@ -8,10 +8,13 @@ from logging import getLogger
 from typing import Collection, Iterable, NamedTuple, Optional
 from urllib.parse import unquote
 
+from django.conf import settings
+
 from mwmbl.crawler.batch import HashedBatch
-from mwmbl.indexer.agreement import Agreement, StoredCopy, compare, find_stored_copies
+from mwmbl.indexer.agreement import StoredCopy, compare, find_stored_copies
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
 from mwmbl.indexer.index import prepare_url_for_tokenizing, tokenize_document
+from mwmbl.indexer.index_client import IndexClient, IndexedDocuments, IndexedURLs, get_index_client
 from mwmbl.tinysearchengine.indexer import (
     CURATED_STATES,
     Document,
@@ -71,19 +74,13 @@ def index_batches(batch_data: Collection[HashedBatch], index_path: str) -> Count
     return indexed.new_page_doc_counts
 
 
-class IndexedURLs(NamedTuple):
-    stored: set[str]
-    """URLs of the documents written, now on at least one of their pages."""
-    new: set[str]
-    """Of those, the URLs none of their pages held beforehand."""
-
-
-class IndexedDocuments(NamedTuple):
-    end_time: datetime
-    new_page_doc_counts: Counter
-    agreements: list[Agreement]
-    """One for each submitted URL another crawler's stored copy of was met."""
-    urls: IndexedURLs
+def _server_client(index_path: str) -> IndexClient:
+    """The index server's client, for a write to `index_path`. The server serves only the
+    main index, so a write to any other file while it runs is a mistake."""
+    served_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
+    if index_path != served_path:
+        raise ValueError(f"The index server serves {served_path}, not {index_path}")
+    return get_index_client()
 
 
 def index_documents(documents, index_path) -> IndexedDocuments:
@@ -98,8 +95,14 @@ def index_documents(documents, index_path) -> IndexedDocuments:
     The check reads the published snapshot rather than constructing the remote providers.
     POST /crawler/results calls this from a gunicorn worker, and the providers download
     tens of megabytes and hold ~156 MB of domain strings for the process's life - see
-    blacklist_snapshot."""
-    page_documents = _page_documents(documents, index_path)
+    blacklist_snapshot.
+
+    With RUN_INDEX_SERVER on, the index server does the rest, after the blacklist and the
+    cleaning here: it indexes with no blacklist of its own."""
+    documents = _cleaned_documents(documents)
+    if settings.RUN_INDEX_SERVER:
+        return _server_client(index_path).index_documents(documents)
+    page_documents = preprocess_documents(documents, index_path)
     new_page_doc_counts = Counter()
     copy_pages = Counter()
     copy_last_crawled = {}
@@ -113,7 +116,7 @@ def index_documents(documents, index_path) -> IndexedDocuments:
             copy_pages[stored_copy] += 1
             copy_last_crawled[stored_copy] = _latest(copy_last_crawled.get(stored_copy), last_crawled)
     # A submission can repeat a URL; its last copy is the one compared.
-    submitted_by_url = {document.url: cleaned_document(document) for document in documents}
+    submitted_by_url = {document.url: document for document in documents}
     agreements = [
         compare(submitted_by_url[stored_copy.url], stored_copy, copy_last_crawled[stored_copy])
         for stored_copy in _most_held_copies(copy_pages)
@@ -152,14 +155,13 @@ def index_new_documents(documents, index_path) -> IndexedURLs:
     return index_documents(documents, index_path).urls
 
 
-def _page_documents(documents, index_path) -> dict[int, list[Document]]:
+def _cleaned_documents(documents) -> list[Document]:
     documents = filter_blacklisted_documents(documents)
     # Cleaned here rather than at each of the paths above, for the same reason the
     # blacklist is: every one of them takes its text from somewhere outside, and a title or
     # an extract holding a character that cannot be stored costs the whole page it would be
     # written to - a page that is shared with documents from everywhere else.
-    cleaned_documents = [cleaned_document(document) for document in documents]
-    return preprocess_documents(cleaned_documents, index_path)
+    return [cleaned_document(document) for document in documents]
 
 
 def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
@@ -187,9 +189,11 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
     return kept
 
 
-def index_pages(index_path: str, page_documents: dict[int, list[Document]], mark_synced: bool = False) -> Counter:
+def index_pages(index_path: str, page_documents: dict[int, list[Document]]) -> Counter:
+    if settings.RUN_INDEX_SERVER:
+        return _server_client(index_path).index_pages(page_documents)
     term_new_doc_counts = Counter()
-    for page in _store_pages(index_path, page_documents, mark_synced):
+    for page in _store_pages(index_path, page_documents):
         term_new_doc_counts.update(_new_terms(page.stored))
     return term_new_doc_counts
 
@@ -207,7 +211,7 @@ class StoredPage(NamedTuple):
     """Other crawlers' copies of the incoming documents' URLs it held, with their crawl times."""
 
 
-def _store_pages(index_path: str, page_documents: dict[int, list[Document]], mark_synced: bool = False):
+def _store_pages(index_path: str, page_documents: dict[int, list[Document]]):
     """Merge the documents into their pages, yielding a StoredPage for each page written."""
     with TinyIndex(Document, index_path, "w") as indexer:
         ranker = HeuristicRanker(indexer, None, score_threshold=float("-inf"))
@@ -218,7 +222,7 @@ def _store_pages(index_path: str, page_documents: dict[int, list[Document]], mar
                     # Before combining, which merges the user_ids and crawl times of the copies
                     # of a URL into whichever one it keeps, in place.
                     stored_copies = find_stored_copies(documents, existing_documents)
-                    combined_documents = combine_documents(existing_documents, documents, mark_synced, ranker)
+                    combined_documents = combine_documents(existing_documents, documents, False, ranker)
                     num_stored = page.store(combined_documents)
                     logger.info(
                         f"Storing {num_stored} of {len(combined_documents)} documents for "

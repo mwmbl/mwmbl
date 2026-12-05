@@ -21,6 +21,7 @@ from django.conf import settings
 from django_redis import get_redis_connection
 
 from mwmbl.apps import create_index
+from mwmbl.indexer import index_client
 from mwmbl.main import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 
@@ -84,13 +85,17 @@ def redis_cache(settings):
 
 
 @pytest.fixture
-def index_server(tmp_path, index_server_binary) -> Iterator[tuple[str, str]]:
+def index_server(tmp_path, settings, index_server_binary) -> Iterator[tuple[str, str]]:
     """The socket and index paths of the Rust index server on a new index, started as
-    mwmbl.main starts it."""
+    mwmbl.main starts it, with the settings pointed at it. RUN_INDEX_SERVER is left for the
+    test to turn on."""
     index_path = str(tmp_path / "index.tinysearch")
     socket_path = str(tmp_path / "index.sock")
     TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
+    settings.INDEX_SERVER_SOCKET = socket_path
+    settings.DATA_PATH, settings.INDEX_NAME = os.path.split(index_path)
     server = IndexServer(index_server_binary, socket_path, index_path, 2)
     yield socket_path, index_path
+    index_client._index_client.cache_clear()
     server.stop(10)
     assert server.process.returncode == 0

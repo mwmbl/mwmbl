@@ -111,15 +111,21 @@ Real fixes to Rust indexing, each with a test:
 - Re-storing a widget replaces it in place.
 - Only terms with incoming documents are re-ranked.
 
-## PR 7: Batch indexing through the server
+## PR 7: Batch indexing through the server (Done)
 **Estimated added lines:** ~300
-**Files:** mwmbl/indexer/index_batches.py, mwmbl/crawler/app.py, test/…
+**Files:** mwmbl/indexer/index_batches.py, mwmbl/indexer/index_client.py, mwmbl/crawler/app.py, test/…
 
-`index_documents` and `index_pages` call the client; the blacklist filter and text
-cleaning stay in Python. POST /crawler/results answers 503 when the server is down.
+With `RUN_INDEX_SERVER` on, `index_documents` and `index_pages` call the client; the
+blacklist filter and text cleaning stay in Python. A write to any file but the main index
+fails loudly. Each process has one client, cleared on fork. POST /crawler/results answers
+503 when the server is unavailable.
 
-- A switch-over test indexes the same fixture batches both ways and checks properties:
-  the same URLs are stored, agreement authors match, and blacklisted URLs are dropped.
+- A test indexes fixture batches through the server and checks properties: the expected
+  URLs are stored, blacklisted and domainless URLs are dropped, and agreements name the
+  last author.
+- Known gaps: the volunteer crawler doesn't retry a 503, so it loses that batch's
+  submission during a long deploy handover; and management commands in `dokku run`
+  can't reach the container-local socket, so they fail with the setting on.
 
 ## PR 8: Purge and widgets through the server
 **Estimated added lines:** ~200

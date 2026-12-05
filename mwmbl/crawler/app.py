@@ -38,6 +38,7 @@ from mwmbl.crawler.version import parse_release_version
 from mwmbl.crawler_errors import record_crawler_error
 from mwmbl.devices import HOSTNAME_MAX_LENGTH, get_device_results_since, record_device, record_device_results
 from mwmbl.indexer.index_batches import index_documents
+from mwmbl.indexer.index_client import IndexServerUnavailable
 from mwmbl.models import ApiKey, Device
 from mwmbl.settings import (
     DATE_REGEX,
@@ -198,7 +199,7 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
 
     @r.post(
         "/results",
-        response={200: PostResultsResponse, 400: Error, 401: Error, 426: Error},
+        response={200: PostResultsResponse, 400: Error, 401: Error, 426: Error, 503: Error},
         summary="Submit indexed results",
         description=(
             "Submit a set of pre-indexed search results directly into the Mwmbl index. "
@@ -209,9 +210,13 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
             "Pass `?dry_run=true` to authenticate and validate the request without indexing "
             "or storing anything. Useful for exercising the submission path from CI.\n\n"
             "Returns 426 Upgrade Required when `crawler_version` is below the server's "
-            "`MIN_CRAWLER_VERSION` setting."
+            "`MIN_CRAWLER_VERSION` setting.\n\n"
+            "Returns 503 Service Unavailable when the index can't be written for now, as during a "
+            "deploy; submit the results again later."
         ),
     )
+    # Synchronous, so Django runs it in a thread off uvicorn's event loop, and the index
+    # client blocking on the index server stalls no other request.
     def post_results(request, results: Results, dry_run: bool = False):
         # Prefer X-API-Key header; fall back to deprecated body field
         raw_key = request.headers.get("X-API-Key") or results.api_key
@@ -262,7 +267,11 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
             device = record_device(api_key.user, results.device_name, results.crawler_version)
 
         index_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
-        indexed = index_documents(documents, index_path)
+        try:
+            indexed = index_documents(documents, index_path)
+        except IndexServerUnavailable as error:
+            logger.warning("Could not index results: %s", error)
+            return 503, {"message": "The index is unavailable; submit the results again later."}
         # Without api_key: the bucket is world-readable (get_batch_from_id fetches from it
         # with a plain unauthenticated GET), so uploading the object as submitted would
         # publish the plaintext key of any client still using the deprecated body field.

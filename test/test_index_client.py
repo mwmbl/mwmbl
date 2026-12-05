@@ -1,10 +1,17 @@
-"""IndexClient against the Rust index server."""
+"""IndexClient against the Rust index server, and what its callers do when it is unavailable."""
+
+import os
+from unittest.mock import patch
 
 import httpx
 import pytest
+from allauth.account.models import EmailAddress
+from django.contrib.auth import get_user_model
+from django.test import Client
 
 from mwmbl.indexer import index_client
-from mwmbl.indexer.index_client import IndexClient, IndexServerUnavailable
+from mwmbl.indexer.index_client import IndexClient, IndexServerUnavailable, get_index_client
+from mwmbl.models import ApiKey, generate_api_key
 from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
 
 
@@ -92,3 +99,39 @@ def test_requests_fail_once_the_retries_run_out(tmp_path, monkeypatch):
 
     with pytest.raises(IndexServerUnavailable):
         IndexClient(str(tmp_path / "missing.sock")).retrieve(["rust"])
+
+
+def test_a_forked_process_makes_its_own_client(index_server):
+    parent_client = get_index_client()
+
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0 if get_index_client() is not parent_client else 1)
+    _, status = os.waitpid(pid, 0)
+
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert get_index_client() is parent_client
+
+
+@pytest.mark.django_db
+def test_post_results_answers_503_while_the_index_server_is_unavailable(tmp_path, settings, monkeypatch):
+    settings.RUN_INDEX_SERVER = True
+    settings.INDEX_SERVER_SOCKET = str(tmp_path / "missing.sock")
+    monkeypatch.setattr(index_client, "RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(index_client, "FIRST_BACKOFF_SECONDS", 0.01)
+    user = get_user_model().objects.create_user(username="heron", email="heron@example.com", password="x")
+    EmailAddress.objects.create(user=user, email=user.email, verified=True, primary=True)
+    raw_key, key_hash = generate_api_key()
+    ApiKey.objects.create(user=user, key=key_hash, name="Crawl", scopes=[ApiKey.Scope.CRAWL])
+    results = [{"url": "https://example.com/", "title": "t", "extract": "e", "links": []}]
+
+    with patch("mwmbl.crawler.app.upload_object") as upload_object:
+        response = Client().post(
+            "/api/v1/crawler/results",
+            content_type="application/json",
+            data={"results": results},
+            HTTP_X_API_KEY=raw_key,
+        )
+
+    assert response.status_code == 503, response.content
+    upload_object.assert_not_called()
