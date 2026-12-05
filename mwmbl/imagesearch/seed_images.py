@@ -42,8 +42,8 @@ client = commons.new_client()
 # Image work has threads of its own, so that threads left blocked on Commons or Redis after a missed deadline
 # can never hold up web search's.
 executor = ThreadPoolExecutor(settings.IMAGE_SEARCH_THREADS, thread_name_prefix="seed-images")
-# Apart from the executor above, so that an index write waiting on a page lock can't hold up a search's judge calls, and
-# one thread, so that a burst of searches queues its writes instead of contending with the crawler for page locks.
+# Apart from the executor above, so that an index write waiting on the index server can't hold up a search's judge
+# calls, and one thread, so that a burst of searches queues its writes instead of all waiting on the server at once.
 index_executor = ThreadPoolExecutor(1, thread_name_prefix="seed-images-index")
 # Files nominated for deletion are still on Commons while the community decides.
 DELETION_CATEGORY_PREFIXES = (

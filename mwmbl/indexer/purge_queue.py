@@ -19,7 +19,7 @@ Two properties matter:
 
 The payload carries the four fields tokenize_document() needs to work out which index
 pages a document is filed under, plus the term it was filed under if it has one - see
-purge_blacklisted.pages_for_document. They are read straight out of the index, so the
+purge_blacklisted.terms_for_document. They are read straight out of the index, so the
 serialised JSON is byte-identical between retrievals and SET dedupe works on it.
 
 The same URL under two different terms is two entries, which is correct: they are two

@@ -281,6 +281,120 @@ async fn only_another_crawlers_stored_copy_makes_an_agreement() {
     assert_eq!(own.agreements().len(), 0);
 }
 
+/// The agreements crawler 2 earns by submitting rust-lang.org, when the page already holds
+/// `stored` under "rust".
+async fn agreements_against(stored: Document) -> usize {
+    let scratch = ScratchIndex::new(64);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    index
+        .index_pages(HashMap::from([(page, vec![stored])]), None)
+        .await
+        .unwrap();
+    let no_blacklist = StaticBlacklistProvider::new(std::collections::HashSet::new());
+    let submitted = vec![document("Rust", "https://rust-lang.org/", 2, 2)];
+    let indexed = index
+        .index_documents(submitted, &no_blacklist)
+        .await
+        .unwrap();
+    indexed.agreements().len()
+}
+
+fn stored_copy(user_ids: Vec<i32>, source: Option<DocumentSource>) -> Document {
+    document_with("Rust", "https://rust-lang.org/", 1, user_ids, source)
+}
+
+#[tokio::test]
+async fn another_crawlers_stored_copy_makes_an_agreement() {
+    assert_eq!(agreements_against(stored_copy(vec![1], None)).await, 1);
+}
+
+#[tokio::test]
+async fn a_curated_copy_makes_no_agreement() {
+    let curated = Document::new(
+        "Rust".to_owned(),
+        "https://rust-lang.org/".to_owned(),
+        "rust is a language".to_owned(),
+        None,
+        Some("rust".to_owned()),
+        Some(DocumentState::OrganicApproved),
+        Some(vec![1]),
+        Some(1),
+        None,
+    );
+    assert_eq!(agreements_against(curated).await, 0);
+}
+
+#[tokio::test]
+async fn a_copy_with_a_source_makes_no_agreement() {
+    let staan = stored_copy(vec![1], Some(DocumentSource::Staan));
+    assert_eq!(agreements_against(staan).await, 0);
+}
+
+#[tokio::test]
+async fn an_unattributed_copy_makes_no_agreement() {
+    assert_eq!(agreements_against(stored_copy(vec![], None)).await, 0);
+}
+
+#[tokio::test]
+async fn a_copy_whose_author_is_the_submitter_makes_no_agreement() {
+    // Only the last id, the author of the stored text, decides: crawler 2's id earlier on
+    // the copy does not stop an agreement with crawler 1's text.
+    assert_eq!(agreements_against(stored_copy(vec![1, 2], None)).await, 0);
+    assert_eq!(agreements_against(stored_copy(vec![2, 1], None)).await, 1);
+}
+
+#[tokio::test]
+async fn widgets_are_stored_after_curated_documents_and_before_the_rest() {
+    let scratch = ScratchIndex::new(8);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    let curated = Document::new(
+        "Curated".to_owned(),
+        "https://curated.example/".to_owned(),
+        "rust is a language".to_owned(),
+        None,
+        Some("rust".to_owned()),
+        Some(DocumentState::OrganicApproved),
+        Some(vec![1]),
+        Some(1),
+        None,
+    );
+    let existing = vec![
+        document("Crawled", "https://crawled.example/", 1, 1),
+        curated,
+    ];
+    let incoming = vec![
+        document("New", "https://new.example/", 2, 2),
+        document_with(
+            "Widget",
+            "https://widget.example/",
+            1,
+            vec![1],
+            Some(DocumentSource::Widget),
+        ),
+    ];
+    index
+        .index_pages(HashMap::from([(page, existing)]), None)
+        .await
+        .unwrap();
+
+    index
+        .index_pages(HashMap::from([(page, incoming)]), None)
+        .await
+        .unwrap();
+
+    let titles: Vec<String> = index
+        .retrieve("rust")
+        .await
+        .unwrap()
+        .iter()
+        .map(|doc| doc.title().to_owned())
+        .collect();
+    assert_eq!(&titles[..2], ["Curated", "Widget"]);
+    assert_eq!(titles.len(), 4);
+}
+
 #[tokio::test]
 async fn a_corrupt_page_is_reset_by_the_next_write() {
     let scratch = ScratchIndex::new(4);

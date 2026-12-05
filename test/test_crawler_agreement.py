@@ -1,4 +1,3 @@
-from collections import Counter
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -10,137 +9,27 @@ from django.utils import timezone
 
 from mwmbl.crawler.agreement import AGREEMENT_RETENTION, prune_agreements, record_agreements
 from mwmbl.crawler.worst_agreements import SUBMITTER, UNKNOWN_GAP, read_worst_agreements
-from mwmbl.indexer.agreement import Agreement, StoredCopy, compare, find_stored_copies, trigram_similarity
+from mwmbl.indexer.agreement import Agreement
 from mwmbl.indexer.blacklist_providers import StaticBlacklistProvider
 from mwmbl.indexer.blacklist_snapshot import SnapshotBlacklist
-from mwmbl.indexer.index_batches import _most_held_copies, index_documents
+from mwmbl.indexer.index_batches import index_documents
 from mwmbl.models import ApiKey, CrawlerAgreement, generate_api_key
 from mwmbl.search_callers import window_start
 from mwmbl.settings import NUM_EXTRACT_CHARS, NUM_TITLE_CHARS
-from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, DocumentSource, DocumentState, TinyIndex
+from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
 from mwmbl.utils import utc_today
 
 URL = "https://example.com/page"
 
 
-def test_trigram_similarity_of_identical_text_is_one():
-    assert trigram_similarity("The Python Tutorial", "the  python tutorial") == 1.0
+def trigram_similarity(first: str, second: str) -> float:
+    """What the server computes: the Jaccard similarity of the strings' character trigrams."""
 
+    def trigrams(text: str) -> set[str]:
+        normalised = " ".join(text.lower().split())
+        return {normalised[i : i + 3] for i in range(max(len(normalised) - 2, 1))}
 
-def test_trigram_similarity_of_unrelated_text_is_zero():
-    assert trigram_similarity("abcdef", "uvwxyz") == 0.0
-
-
-def test_trigram_similarity_of_short_text():
-    assert trigram_similarity("", "") == 1.0
-    assert trigram_similarity("a", "b") == 0.0
-
-
-def test_trigram_similarity_of_an_edit_is_between():
-    similarity = trigram_similarity("Python is a programming language", "Python is a great programming language")
-    assert 0.5 < similarity < 1.0
-
-
-def test_find_stored_copies_finds_another_crawlers_copy():
-    existing = [Document("Title", URL, "An extract", term="t", user_ids=[1, 2], last_crawled=1000)]
-    incoming = [Document("Title", URL, "Buy cheap pills", term="t", user_ids=[3])]
-
-    assert find_stored_copies(incoming, existing) == [(StoredCopy(URL, 2, "Title", "An extract"), 1000)]
-
-
-def test_find_stored_copies_skips_the_crawlers_own_copy():
-    existing = [Document("Title", URL, "Old extract", term="t", user_ids=[1, 3])]
-    incoming = [Document("Title", URL, "New extract", term="t", user_ids=[3])]
-
-    assert find_stored_copies(incoming, existing) == []
-
-
-def test_find_stored_copies_finds_another_crawlers_text_the_crawler_is_credited_on():
-    """The crawler is on the stored copy's user_ids, but the text is the last one's."""
-    existing = [Document("Title", URL, "Old extract", term="t", user_ids=[3, 1])]
-    incoming = [Document("Title", URL, "New extract", term="t", user_ids=[3])]
-
-    ((stored_copy, _),) = find_stored_copies(incoming, existing)
-
-    assert stored_copy.author_id == 1
-
-
-def test_find_stored_copies_skips_a_curated_copy():
-    """A curated copy always wins its page and takes on the user_ids of the copies it beat,
-    so its last id is not its author."""
-    existing = [Document("Title", URL, "Curated extract", term="t", state=DocumentState.ORGANIC_APPROVED, user_ids=[1])]
-    incoming = [Document("Title", URL, "Extract", term="t", user_ids=[2])]
-
-    assert find_stored_copies(incoming, existing) == []
-
-
-def test_find_stored_copies_skips_a_copy_of_staans():
-    """Like a curated copy, it has no author of its own but takes on the user_ids of the
-    copies it beats."""
-    existing = [Document("Title", URL, "Staan snippet", term="t", source=DocumentSource.STAAN_INDEXED, user_ids=[1])]
-    incoming = [Document("Title", URL, "Extract", term="t", user_ids=[2])]
-
-    assert find_stored_copies(incoming, existing) == []
-
-
-def test_find_stored_copies_skips_unattributed_documents():
-    """There is no crawler to hold an unattributed copy against, nor one to compare it for."""
-    attributed = Document("Title", URL, "Extract", term="t", user_ids=[1])
-    unattributed = Document("Title", URL, "Extract", term="t")
-
-    assert find_stored_copies([attributed], [unattributed]) == []
-    assert find_stored_copies([unattributed], [attributed]) == []
-
-
-def test_find_stored_copies_skips_other_urls():
-    existing = [Document("Title", "https://example.com/other", "Extract", term="t", user_ids=[1])]
-    incoming = [Document("Title", URL, "Extract", term="t", user_ids=[2])]
-
-    assert find_stored_copies(incoming, existing) == []
-
-
-def test_compare():
-    incoming = Document("Title", URL, "Buy cheap pills", user_ids=[3], last_crawled=1600)
-
-    agreement = compare(incoming, StoredCopy(URL, 2, "Title", "An extract"), stored_last_crawled=1000)
-
-    assert agreement == Agreement(
-        url=URL,
-        existing_user_id=2,
-        title_similarity=1.0,
-        extract_similarity=0.0,
-        extract_empty=False,
-        existing_extract_empty=False,
-        last_crawled_delta=600,
-        title="Title",
-        extract="Buy cheap pills",
-        existing_title="Title",
-        existing_extract="An extract",
-    )
-
-
-@pytest.mark.parametrize(
-    "incoming_extract, stored_extract, extract_empty, existing_extract_empty",
-    [
-        ("", "An extract", True, False),
-        ("An extract", " ", False, True),
-        ("", "", True, True),
-    ],
-)
-def test_compare_records_empty_extracts(incoming_extract, stored_extract, extract_empty, existing_extract_empty):
-    incoming = Document("Title", URL, incoming_extract, user_ids=[3])
-
-    agreement = compare(incoming, StoredCopy(URL, 2, "Title", stored_extract), stored_last_crawled=None)
-
-    assert (agreement.extract_empty, agreement.existing_extract_empty) == (extract_empty, existing_extract_empty)
-
-
-def test_compare_without_crawl_times_has_no_delta():
-    incoming = Document("Title", URL, "Extract", user_ids=[2], last_crawled=1000)
-
-    agreement = compare(incoming, StoredCopy(URL, 1, "Title", "Extract"), stored_last_crawled=None)
-
-    assert agreement.last_crawled_delta is None
+    return len(trigrams(first) & trigrams(second)) / len(trigrams(first) | trigrams(second))
 
 
 @pytest.fixture
@@ -202,8 +91,9 @@ def test_index_documents_reports_the_agreement_whichever_copy_wins(index_path, n
 
     (agreement,) = indexed.agreements
     assert agreement.existing_user_id == 1
-    assert agreement.title_similarity == trigram_similarity(title, "Python tutorial")
-    assert agreement.extract_similarity == trigram_similarity(extract, "Learn python today")
+    # The server computes them in single precision.
+    assert agreement.title_similarity == pytest.approx(trigram_similarity(title, "Python tutorial"), rel=1e-6)
+    assert agreement.extract_similarity == pytest.approx(trigram_similarity(extract, "Learn python today"), rel=1e-6)
 
 
 def test_index_documents_reports_one_agreement_when_stored_copies_differ(index_path, no_blacklist):
@@ -221,16 +111,6 @@ def test_index_documents_reports_one_agreement_when_stored_copies_differ(index_p
     assert agreement.extract_similarity == 1.0
 
 
-def test_most_held_copies_takes_the_copy_most_pages_hold_for_each_url():
-    held_copy = StoredCopy(URL, 1, "Title", "Held extract")
-    other_copy = StoredCopy(URL, 2, "Title", "Other extract")
-    other_url_copy = StoredCopy("https://example.com/other", 3, "Title", "Extract")
-
-    copies = _most_held_copies(Counter({held_copy: 3, other_copy: 2, other_url_copy: 1}))
-
-    assert copies == [held_copy, other_url_copy]
-
-
 def test_index_documents_compares_a_repeated_url_once_against_its_last_copy(index_path, no_blacklist):
     """However the copies of a URL a submission repeats score, they make one agreement."""
     index_documents([Document("Python tutorial", URL, "Learn python today", user_ids=[1])], index_path)
@@ -245,6 +125,48 @@ def test_index_documents_compares_a_repeated_url_once_against_its_last_copy(inde
 
     (agreement,) = indexed.agreements
     assert agreement.extract_similarity == 1.0
+
+
+def test_index_documents_compares_against_the_stored_copy_and_its_crawl_time(index_path, no_blacklist):
+    index_documents([Document("Title", URL, "An extract", user_ids=[2], last_crawled=1000)], index_path)
+
+    indexed = index_documents([Document("Title", URL, "Buy cheap pills", user_ids=[3], last_crawled=1600)], index_path)
+
+    assert indexed.agreements == [
+        Agreement(
+            url=URL,
+            existing_user_id=2,
+            title_similarity=1.0,
+            extract_similarity=pytest.approx(trigram_similarity("Buy cheap pills", "An extract"), rel=1e-6),
+            extract_empty=False,
+            existing_extract_empty=False,
+            last_crawled_delta=600,
+            title="Title",
+            extract="Buy cheap pills",
+            existing_title="Title",
+            existing_extract="An extract",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "incoming_extract, stored_extract, extract_empty, existing_extract_empty",
+    [
+        ("", "An extract", True, False),
+        ("An extract", " ", False, True),
+        ("", "", True, True),
+    ],
+)
+def test_index_documents_records_empty_extracts(
+    index_path, no_blacklist, incoming_extract, stored_extract, extract_empty, existing_extract_empty
+):
+    index_documents([Document("Python tutorial", URL, stored_extract, user_ids=[2])], index_path)
+
+    indexed = index_documents([Document("Python tutorial", URL, incoming_extract, user_ids=[3])], index_path)
+
+    (agreement,) = indexed.agreements
+    assert (agreement.extract_empty, agreement.existing_extract_empty) == (extract_empty, existing_extract_empty)
+    assert agreement.last_crawled_delta is None
 
 
 def test_index_documents_reports_no_agreement_for_a_new_url(index_path, no_blacklist):

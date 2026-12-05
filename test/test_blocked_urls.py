@@ -1,6 +1,7 @@
 """A URL a moderator blocks is dropped by retrieval and indexing, and purged, without blocking its domain."""
 
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 import fakeredis
 import numpy as np
@@ -14,7 +15,8 @@ from mwmbl.imagesearch.types import SourceImage
 from mwmbl.indexer import blacklist_snapshot
 from mwmbl.indexer.blacklist_providers import CombinedBlacklistProvider, StaticBlacklistProvider
 from mwmbl.indexer.blacklist_snapshot import SnapshotBlacklist, build_snapshot, publish_snapshot
-from mwmbl.indexer.index_batches import filter_blacklisted_documents, index_pages, preprocess_documents
+from mwmbl.indexer.index_batches import filter_blacklisted_documents, index_documents
+from mwmbl.indexer.index_client import client_for
 from mwmbl.indexer.purge_blacklisted import purge_documents
 from mwmbl.models import BlockedUrl
 from mwmbl.signals import BLACKLIST_SNAPSHOT_TASK
@@ -188,14 +190,16 @@ def test_purge_removes_a_blocked_url_but_not_its_domain_neighbour(tmp_path):
     TinyIndex.create(item_factory=Document, index_path=index_path, num_pages=PURGE_NUM_PAGES, page_size=PAGE_SIZE)
     blocked = Document("Blocked apples page", PAGE_URL, "apples and oranges", 1.0)
     neighbour = Document("Fine apples page", SAME_DOMAIN_URL, "apples and bananas", 1.0)
-    index_pages(index_path, preprocess_documents([blocked, neighbour], index_path))
+    with patch("mwmbl.indexer.index_batches.get_snapshot_blacklist") as no_blacklist:
+        no_blacklist.return_value.filter_blacklisted.return_value = set()
+        no_blacklist.return_value.filter_blocked_urls.return_value = set()
+        index_documents([blocked, neighbour], index_path)
 
-    with TinyIndex(Document, index_path, "w") as index:
-        removed = purge_documents(index, [blocked], lambda domain: False, lambda url: url == PAGE_URL)
+    removed = purge_documents(client_for(index_path), [blocked], lambda domain: False, lambda url: url == PAGE_URL)
     with TinyIndex(Document, index_path, "r") as index:
         remaining = {d.url for page in range(PURGE_NUM_PAGES) for d in index.get_page(page)}
 
-    assert removed == {"example.com": 1}
+    assert removed == 1
     assert remaining == {SAME_DOMAIN_URL}
 
 

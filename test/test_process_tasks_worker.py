@@ -7,6 +7,8 @@ existed there was no way to deploy one from the app image, and every periodic ta
 production had sat pending, unattempted, for months.
 """
 
+from unittest.mock import MagicMock
+
 import pytest
 from background_task.models import Task
 from background_task.tasks import tasks
@@ -118,6 +120,9 @@ class FakeGunicorn:
 def fake_server(monkeypatch):
     FakeGunicorn.runs = 0
     monkeypatch.setattr(main, "BaseApplication", FakeGunicorn)
+    # Nor a real index server.
+    monkeypatch.setattr(main, "IndexServer", MagicMock())
+    monkeypatch.setattr(main.threading, "Thread", MagicMock())
 
     spawned = []
     monkeypatch.setattr(main.multiprocessing, "get_context", lambda method: _FakeContext(method, spawned))

@@ -1,21 +1,25 @@
 """
-A client of the Rust index server (rust/index_server). It listens on a Unix socket in this
-container - see mwmbl.main.
+A client of the Rust index server (rust/index_server), which is the only writer of an index
+file. The main index's server listens on a Unix socket in this container - see mwmbl.main.
+An offline tool writing a file of its own runs a server on it with `serving`.
 """
 
 import os
+import tempfile
 import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import cache
 from logging import getLogger
-from typing import Any, NamedTuple, Optional
+from typing import Any, Iterator, NamedTuple, Optional
 
 import httpx
 from django.conf import settings
 
 from mwmbl.indexer.agreement import Agreement
+from mwmbl.indexer.index_server import IndexServer
 from mwmbl.tinysearchengine.indexer import Document
 
 logger = getLogger(__name__)
@@ -85,6 +89,9 @@ class IndexClient:
             time.sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
+    def close(self):
+        self.client.close()
+
     def index_documents(self, documents: list[Document]) -> IndexedDocuments:
         result = self._post("/v1/documents", {"documents": [_document_json(document) for document in documents]})
         agreements = [Agreement(**agreement) for agreement in result["agreements"]]
@@ -119,7 +126,45 @@ def _index_client(socket_path: str) -> IndexClient:
 os.register_at_fork(after_in_child=_index_client.cache_clear)
 
 
-def get_index_client() -> IndexClient:
-    """This process's client of the server at INDEX_SERVER_SOCKET. It blocks, so an async
-    caller must run it in a thread."""
+# The clients of the servers `serving` runs, by the absolute path of the file each serves.
+_served: dict[str, IndexClient] = {}
+
+
+def client_for(index_path: str | os.PathLike) -> IndexClient:
+    """The client of the server that writes `index_path`: one `serving` runs on it, or else,
+    for the main index, the one at INDEX_SERVER_SOCKET. It blocks, so an async caller must run
+    it in a thread."""
+    path = os.path.abspath(index_path)
+    try:
+        return _served[path]
+    except KeyError:
+        pass
+    main_index_path = os.path.abspath(os.path.join(settings.DATA_PATH, settings.INDEX_NAME))
+    if path != main_index_path:
+        raise ValueError(f"No index server serves {index_path}")
     return _index_client(settings.INDEX_SERVER_SOCKET)
+
+
+@contextmanager
+def serving(index_path: str | os.PathLike) -> Iterator[IndexClient]:
+    """Run an index server on `index_path` for the length of the block, for an offline tool
+    writing a file of its own. Writes to the file go through it. The server waits for any
+    other process holding the file to let go before it writes."""
+    path = os.path.abspath(index_path)
+    with tempfile.TemporaryDirectory() as socket_dir:
+        socket_path = os.path.join(socket_dir, "index.sock")
+        server = IndexServer(settings.INDEX_SERVER_BINARY, socket_path, path, settings.INDEX_SERVER_THREADS)
+        client = IndexClient(socket_path)
+        _served[path] = client
+        try:
+            yield client
+        except BaseException:
+            # The block's own error says what went wrong, even if the server is why.
+            server.stop(settings.INDEX_SERVER_STOP_SECONDS)
+            raise
+        else:
+            if not server.stop(settings.INDEX_SERVER_STOP_SECONDS):
+                raise IndexServerUnavailable(f"The index server for {path} exited before the block ended")
+        finally:
+            del _served[path]
+            client.close()

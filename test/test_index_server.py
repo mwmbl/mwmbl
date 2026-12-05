@@ -8,8 +8,8 @@ import time
 import httpx
 import pytest
 
-from mwmbl import main
-from mwmbl.main import IndexServer
+from mwmbl.indexer import index_server as index_server_module
+from mwmbl.indexer.index_server import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
 
 
@@ -50,14 +50,13 @@ def test_python_reads_the_pages_the_server_writes(index_server):
     }
 
 
-def test_a_server_that_dies_stops_gunicorn_and_then_exits_with_status_1(tmp_path, monkeypatch, index_server_binary):
+def test_a_server_that_dies_stops_gunicorn_and_says_so_when_stopped(tmp_path, monkeypatch, index_server_binary):
     signals = []
-    monkeypatch.setattr(main.os, "kill", lambda pid, sig: signals.append((pid, sig)))
+    monkeypatch.setattr(index_server_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
     server = IndexServer(index_server_binary, str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2)
 
     server.watch()
-    with pytest.raises(SystemExit) as stopped:
-        server.stop(1)
+    stopped = server.stop(1)
 
     assert signals == [(os.getpid(), signal.SIGTERM)]
-    assert stopped.value.code == 1
+    assert stopped is False

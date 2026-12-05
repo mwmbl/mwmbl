@@ -8,10 +8,11 @@ it once the upload has finished records its size and SHA-256. An object with no 
 is an upload that did not finish.
 
 The file is written to in place all the time, and a page caught half-written will never
-decode again, so it is read in chunks under a shared lock on each chunk's byte range.
-Writers take an exclusive lock on the page they change (TinyIndex.page), so every page in
-the dump is one that some writer actually stored. Pages are independent, so consistency
-across the file is not needed.
+decode again. It is read in chunks under a shared lock on each chunk's byte range, which
+excludes Python writers (TinyIndex.page, now only the external cache). The index server
+does not take page locks, so a page it is writing as the chunk is read can be torn in the
+dump and fail to decode there, as it would after a crash mid-write. Pages are
+independent, so consistency across the file is not needed.
 """
 
 import fcntl
@@ -82,7 +83,8 @@ def dump_settings_from_environment(client_config: Config = TRANSFER_CLIENT_CONFI
 
 
 class LockedIndexReader:
-    """A file-like view of the index, read a chunk at a time under a shared page lock.
+    """A file-like view of the index, read a chunk at a time under a shared page lock (see the
+    module docstring for what that lock does and does not exclude).
 
     It also hashes what it reads, so the manifest describes exactly the bytes uploaded.
     """

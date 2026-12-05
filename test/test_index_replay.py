@@ -18,6 +18,7 @@ from mwmbl.crawler import bucket
 from mwmbl.indexer import index_batches, replay
 from mwmbl.indexer.dump import dump_index
 from mwmbl.indexer.index_batches import index_documents
+from mwmbl.indexer.index_client import serving
 from mwmbl.indexer.staan_copies import COMBINED_SEARCH_FOLDER, STAAN_RESULTS
 from mwmbl.models import SEED_CRAWLER_USERNAME, ApiKey, MwmblUser, generate_api_key
 from mwmbl.settings import NUM_TITLE_CHARS
@@ -25,6 +26,11 @@ from mwmbl.tinysearchengine.indexer import Document, DocumentSource, TinyIndex
 
 DUMP_STARTED = datetime(2024, 5, 6, 12, 0, 0, tzinfo=timezone.utc)
 NUM_PAGES = 256
+
+
+@pytest.fixture(autouse=True)
+def replay_runs_its_own_server(only_the_main_index_served):
+    pass
 
 
 def create_index(path) -> str:
@@ -124,6 +130,7 @@ def test_replay_indexes_what_the_endpoint_indexed(crawl_bucket, crawler, tmp_pat
         {"url": "https://old/", "title": "Old", "extract": "Crawled earlier.", "last_crawled": 1_700_000_000},
     ]
     with (
+        serving(live_path),
         patch("mwmbl.crawler.app.index_documents", lambda documents, path: index_documents(documents, live_path)),
         patch("mwmbl.crawler.app.stats_manager"),
         patch("mwmbl.crawler.app.record_agreements"),
