@@ -111,7 +111,12 @@ fn compress(contents: &[u8]) -> Result<Vec<u8>, PageIoError> {
 }
 
 /// The contents of the zstd frame at the start of `page`, ignoring the padding after it.
-fn decompress_page(page: &[u8]) -> Result<Vec<u8>, PageIoError> {
+///
+/// # Errors
+///
+/// Fails with `Unreadable` if the page won't decompress, and with `Io` if zstd could not make
+/// a context.
+pub fn decompress_page(page: &[u8]) -> Result<Vec<u8>, PageIoError> {
     let frame_size = zstd_safe::find_frame_compressed_size(page).map_err(zstd_error)?;
     let Some(frame) = page.get(..frame_size) else {
         return Err(PageIoError::unreadable("Invalid frame size"));
