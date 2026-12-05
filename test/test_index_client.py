@@ -10,15 +10,14 @@ from django.contrib.auth import get_user_model
 from django.test import Client
 
 from mwmbl.indexer import index_client
-from mwmbl.indexer.index_client import IndexClient, IndexServerUnavailable, get_index_client
+from mwmbl.indexer.index_client import IndexClient, IndexServerUnavailable, client_for, serving
 from mwmbl.models import ApiKey, generate_api_key
 from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
 
 
 @pytest.fixture
 def client(index_server):
-    socket_path, _ = index_server
-    return IndexClient(socket_path)
+    return client_for(index_server)
 
 
 def test_indexed_documents_are_stored_once_and_retrieved(client):
@@ -36,7 +35,7 @@ def test_indexed_documents_are_stored_once_and_retrieved(client):
 
 
 def test_index_pages_marks_the_term_synced(client, index_server):
-    _, index_path = index_server
+    index_path = index_server
     with TinyIndex(Document, index_path) as index:
         page = index.get_key_page_index("rust")
     document = Document("Rust", "https://rust-lang.org/", "rust", term="rust")
@@ -101,21 +100,44 @@ def test_requests_fail_once_the_retries_run_out(tmp_path, monkeypatch):
         IndexClient(str(tmp_path / "missing.sock")).retrieve(["rust"])
 
 
-def test_a_forked_process_makes_its_own_client(index_server):
-    parent_client = get_index_client()
+def test_a_forked_process_makes_its_own_client(index_server, monkeypatch):
+    monkeypatch.setattr(index_client, "_served", {})
+    parent_client = client_for(index_server)
 
     pid = os.fork()
     if pid == 0:
-        os._exit(0 if get_index_client() is not parent_client else 1)
+        os._exit(0 if client_for(index_server) is not parent_client else 1)
     _, status = os.waitpid(pid, 0)
 
     assert os.waitstatus_to_exitcode(status) == 0
-    assert get_index_client() is parent_client
+    assert client_for(index_server) is parent_client
+
+
+def test_an_index_no_server_serves_cannot_be_written(index_server, tmp_path, monkeypatch):
+    monkeypatch.setattr(index_client, "_served", {})
+
+    with pytest.raises(ValueError, match="No index server serves"):
+        client_for(tmp_path / "other.tinysearch")
+
+
+def test_serving_runs_a_server_on_the_file_for_the_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(index_client, "_served", {})
+    index_path = tmp_path / "offline.tinysearch"
+    TinyIndex.create(Document, str(index_path), num_pages=64, page_size=4096)
+
+    with serving(index_path) as served_client:
+        assert client_for(index_path) is served_client
+        served_client.index_documents([Document("Rust", "https://rust-lang.org/", "rust is a language")])
+
+    with pytest.raises(ValueError, match="No index server serves"):
+        client_for(index_path)
+    with TinyIndex(Document, str(index_path)) as index:
+        assert [document.url for document in index.retrieve("rust")] == ["https://rust-lang.org/"]
 
 
 @pytest.mark.django_db
 def test_post_results_answers_503_while_the_index_server_is_unavailable(tmp_path, settings, monkeypatch):
-    settings.RUN_INDEX_SERVER = True
+    monkeypatch.setattr(index_client, "_served", {})
     settings.INDEX_SERVER_SOCKET = str(tmp_path / "missing.sock")
     monkeypatch.setattr(index_client, "RETRY_SECONDS", 0.1)
     monkeypatch.setattr(index_client, "FIRST_BACKOFF_SECONDS", 0.01)

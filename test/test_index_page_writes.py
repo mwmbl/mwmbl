@@ -1,8 +1,11 @@
-"""Changing an index page is read -> merge -> write, and has to be atomic.
+"""Changing an index page from Python is read -> merge -> write, and has to be atomic.
 
-_write_page writes ~4 KB over the page, and a reader catching it half-written gets a page
-that will not decompress. Every read-modify-write goes through TinyIndex.page(), which
-holds the page's lock for the whole block, so no caller has to know locking exists.
+Only the external cache does it now; the index server writes the main index. _write_page
+writes ~4 KB over the page, and a reader catching it half-written gets a page that will
+not decompress. Every read-modify-write goes through TinyIndex.page(), which holds the
+page's lock for the whole block, so no caller has to know locking exists.
+
+The tests of how the server meets an unreadable page write through index_pages.
 """
 
 import errno
@@ -18,7 +21,8 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from mwmbl.indexer.index_batches import index_pages, index_results_against_query
+from mwmbl.indexer.index_batches import index_pages
+from mwmbl.indexer.index_client import client_for
 from mwmbl.indexer.purge_blacklisted import purge_documents
 from mwmbl.tinysearchengine.indexer import METADATA_SIZE, Document, DocumentState, PageError, TinyIndex
 from mwmbl_rank import read_index_page, write_index_page
@@ -148,8 +152,10 @@ def _fail_to_lock(monkeypatch, err: OSError):
 
 
 def _store_one(index_path: str) -> Document:
-    document = Document("Zebra", "https://en.wikipedia.org/wiki/Zebra", "", 3.0, None)
-    assert index_results_against_query([document], "zebra", index_path) == 1
+    document = Document("Zebra", "https://en.wikipedia.org/wiki/Zebra", "", 3.0, "zebra")
+    with TinyIndex(Document, index_path, "w") as indexer:
+        with indexer.page(indexer.get_key_page_index("zebra")) as page:
+            page.store([document])
 
     with TinyIndex(Document, index_path, "r") as indexer:
         assert {d.url for d in indexer.retrieve("zebra")} == {document.url}
@@ -159,8 +165,8 @@ def _store_one(index_path: str) -> Document:
 def test_writes_continue_when_page_locking_is_unsupported(index_path, monkeypatch):
     """A filesystem without record locks must not break indexing.
 
-    Every path through index_pages ran with no lock at all before this existed, so an
-    environment that cannot lock should degrade to that, not fail.
+    Every Python writer ran with no lock at all before this existed, so an environment
+    that cannot lock should degrade to that, not fail.
     """
     indexer_module = _fail_to_lock(monkeypatch, OSError(errno.ENOLCK, "no locks available"))
 
@@ -183,14 +189,13 @@ def test_a_one_off_lock_failure_does_not_disable_locking(index_path, monkeypatch
 
 
 def _store_repeatedly(index_path: str, term: str, url_prefix: str, count: int):
-    """Child-process worker: store documents under `term`, over and over."""
-    for i in range(count):
-        # The title has to contain the term, or the containment rule stores nothing.
-        index_results_against_query(
-            [Document(f"Zebra {url_prefix} {i}", f"https://example.com/{url_prefix}/{i}", "", 3.0, None)],
-            term,
-            index_path,
-        )
+    """Child-process worker: add documents under `term`, over and over."""
+    with TinyIndex(Document, index_path, "w") as indexer:
+        page_index = indexer.get_key_page_index(term)
+        for i in range(count):
+            document = Document(f"Zebra {url_prefix} {i}", f"https://example.com/{url_prefix}/{i}", "", 3.0, term)
+            with indexer.page(page_index) as page:
+                page.store([document] + page.documents)
 
 
 def test_concurrent_writers_leave_the_page_readable(index_path):
@@ -238,11 +243,8 @@ def _corrupt(index_path: str, page_index: int):
 
 
 def test_one_unreadable_page_does_not_abandon_the_rest_of_the_batch(index_path):
-    """index_pages runs inside POST /crawler/results and the batch indexer.
-
-    Letting a single page propagate would 500 the submission, or leave a batch unmarked
-    and retried forever, and would skip every page after it in the same call.
-    """
+    """index_pages runs inside POST /crawler/results and the batch indexer, so one bad page
+    must not cost the others."""
     _corrupt(index_path, 3)
 
     counts = index_pages(index_path, {3: [_doc(1, "a")], 4: [_doc(2, "b")], 5: [_doc(3, "c")]})
@@ -253,10 +255,9 @@ def test_one_unreadable_page_does_not_abandon_the_rest_of_the_batch(index_path):
     assert counts["b"] == 1 and counts["c"] == 1
 
 
-def test_a_corrupt_page_is_reset_by_a_writer_holding_its_lock(index_path):
-    """Holding the page's exclusive lock, no other locked writer can be mid-write on it,
-    so an unreadable page is real damage rather than a torn read - and nothing else will
-    ever repair it, since readers treat it as empty and writers refuse it."""
+def test_the_index_server_resets_a_corrupt_page(index_path):
+    """The server is the only writer of its index, so an unreadable page is real damage
+    rather than a torn read - and nothing else will ever repair it."""
     _corrupt(index_path, 3)
 
     index_pages(index_path, {3: [_doc(1, "a")]})
@@ -265,17 +266,33 @@ def test_a_corrupt_page_is_reset_by_a_writer_holding_its_lock(index_path):
         assert [d.url for d in indexer.get_page(3)] == ["https://example.com/1"]
 
 
+def test_a_corrupt_page_is_reset_by_a_writer_holding_its_lock(index_path):
+    """Holding the page's exclusive lock, no other locked writer can be mid-write on it,
+    so an unreadable page is real damage rather than a torn read."""
+    _corrupt(index_path, 3)
+
+    with TinyIndex(Document, index_path, "w") as indexer:
+        with indexer.page(3) as page:
+            assert page.documents == []
+            page.store([_doc(1, "a")])
+
+    with TinyIndex(Document, index_path, "r") as indexer:
+        assert [d.url for d in indexer.get_page(3)] == ["https://example.com/1"]
+
+
 def test_an_unlocked_writer_refuses_a_page_it_could_not_read(index_path, monkeypatch):
     """Without the lock, a page that will not decode is just as likely to be another
     writer's pwrite in progress, and resetting it would store over what they are writing.
-    Skip it - and leave it for a writer that can take the lock."""
+    Refuse it - and leave it for a writer that can take the lock."""
     _corrupt(index_path, 3)
     _fail_to_lock(monkeypatch, OSError(errno.ENOLCK, "no locks available"))
 
-    index_pages(index_path, {3: [_doc(1, "a")], 4: [_doc(2, "b")]})
+    with TinyIndex(Document, index_path, "w") as indexer:
+        with pytest.raises(PageError):
+            with indexer.page(3) as page:
+                page.store([_doc(1, "a")])
 
     with TinyIndex(Document, index_path, "r") as indexer:
-        assert len(indexer.get_page(4)) == 1, "a later page was skipped"
         with pytest.raises(PageError):
             indexer.get_page(3)  # left alone, not reset and not merged onto
 
@@ -293,10 +310,9 @@ def test_purging_skips_a_page_it_cannot_read(index_path):
             indexer.store_in_page(page_index, [blacklisted])
     _corrupt(index_path, sorted(pages)[0])
 
-    with TinyIndex(Document, index_path, "w") as indexer:
-        removed = purge_documents(indexer, [blacklisted], lambda domain: True)
+    removed = purge_documents(client_for(index_path), [blacklisted], lambda domain: True)
 
-    assert removed == {"spam.example.com": 1}, "the readable pages were not purged"
+    assert removed == 1, "the readable pages were not purged"
 
 
 def test_damage_that_gets_past_zstd_still_degrades_to_no_results(index_path):
@@ -327,21 +343,16 @@ def test_damage_that_gets_past_zstd_still_degrades_to_no_results(index_path):
         pytest.param(Document("Title \ud800", "https://example.com", "extract", 1.0, "a"), id="lone-surrogate"),
     ],
 )
-def test_a_document_that_cannot_be_written_costs_its_page_and_no_more(index_path, document):
+def test_a_document_that_cannot_be_written_is_a_page_error(index_path, document):
     """json.dumps wrote both of these - NaN as a bare word no other reader accepts, and an
-    unpaired surrogate as an escape - so either can reach a write today. They are refused
-    now, and the refusal has to be a PageError: index_pages catches that and skips the one
-    page, where anything else aborts the run and 500s POST /crawler/results."""
+    unpaired surrogate as an escape. They are refused, and the refusal has to be a
+    PageError, which the external cache's writer catches."""
     with TinyIndex(Document, index_path, "w") as indexer:
         with pytest.raises(PageError):
             indexer.store_in_page(3, [document])
 
-    counts = index_pages(index_path, {3: [document], 4: [_doc(2, "b")]})
-
     with TinyIndex(Document, index_path, "r") as indexer:
         assert indexer.get_page(3) == [], "the page was written with a document it cannot hold"
-        assert len(indexer.get_page(4)) == 1, "a later page was skipped"
-    assert counts["b"] == 1
 
 
 def test_a_page_outside_the_index_is_a_page_error(index_path):

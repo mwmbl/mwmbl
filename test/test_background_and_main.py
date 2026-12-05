@@ -146,7 +146,7 @@ def test_an_unknown_app_is_an_error(monkeypatch, run_environment):
 
 
 @pytest.mark.parametrize("run_background_tasks", [True, False])
-def test_the_server_app_starts_helper_processes_only_when_asked(
+def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_asked(
     monkeypatch, settings, run_environment, run_background_tasks
 ):
     monkeypatch.setenv("MWMBL_APP", "server")
@@ -168,9 +168,20 @@ def test_the_server_app_starts_helper_processes_only_when_asked(
             self.load_config()
 
     monkeypatch.setattr(main, "BaseApplication", FakeBaseApplication)
+    index_server = MagicMock()
+    monkeypatch.setattr(main, "IndexServer", index_server)
+    monkeypatch.setattr(main.threading, "Thread", MagicMock())
 
     main.run()
 
+    index_server.assert_called_once_with(
+        settings.INDEX_SERVER_BINARY,
+        settings.INDEX_SERVER_SOCKET,
+        f"{settings.DATA_PATH}/{settings.INDEX_NAME}",
+        settings.INDEX_SERVER_THREADS,
+    )
+    gunicorn_settings["on_exit"](None)
+    index_server.return_value.stop.assert_called_once_with(settings.INDEX_SERVER_STOP_SECONDS)
     assert gunicorn_settings["bind"] == "0.0.0.0:5000"
     assert gunicorn_settings["worker_class"] == "uvicorn.workers.UvicornWorker"
     expected_processes = 2 if run_background_tasks else 0

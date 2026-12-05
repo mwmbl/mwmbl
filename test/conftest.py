@@ -13,6 +13,7 @@ accidental sync calls leaking into async paths.
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Iterator
 
@@ -22,7 +23,7 @@ from django_redis import get_redis_connection
 
 from mwmbl.apps import create_index
 from mwmbl.indexer import index_client
-from mwmbl.main import IndexServer
+from mwmbl.indexer.index_server import IndexServer
 from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 
 
@@ -84,18 +85,50 @@ def redis_cache(settings):
     connection.flushdb()
 
 
+class _ServersOnDemand(dict):
+    """index_client._served for the tests: a server is started for any index file the
+    first time a test writes it, as mwmbl.main or `serving` would run one in production."""
+
+    def __init__(self, binary: str, socket_dir: Path):
+        super().__init__()
+        self.binary = binary
+        self.socket_dir = socket_dir
+        self.servers: list[tuple[IndexServer, index_client.IndexClient]] = []
+
+    def __missing__(self, index_path: str) -> index_client.IndexClient:
+        if not os.path.exists(index_path):
+            raise KeyError(index_path)
+        socket_path = str(self.socket_dir / f"{len(self.servers)}.sock")
+        server = IndexServer(self.binary, socket_path, index_path, 2)
+        client = index_client.IndexClient(socket_path)
+        self.servers.append((server, client))
+        self[index_path] = client
+        return client
+
+    def stop(self):
+        for server, client in self.servers:
+            client.close()
+            server.stop(10)
+            assert server.process.returncode == 0
+
+
+@pytest.fixture(autouse=True)
+def index_servers(index_server_binary, settings, monkeypatch) -> Iterator[_ServersOnDemand]:
+    """Every index write goes through an index server, so each test gets one on demand for
+    each file it writes, stopped when the test ends."""
+    settings.INDEX_SERVER_BINARY = index_server_binary
+    with tempfile.TemporaryDirectory() as socket_dir:
+        servers = _ServersOnDemand(index_server_binary, Path(socket_dir))
+        monkeypatch.setattr(index_client, "_served", servers)
+        yield servers
+        servers.stop()
+
+
 @pytest.fixture
-def index_server(tmp_path, settings, index_server_binary) -> Iterator[tuple[str, str]]:
-    """The socket and index paths of the Rust index server on a new index, started as
-    mwmbl.main starts it, with the settings pointed at it. RUN_INDEX_SERVER is left for the
-    test to turn on."""
+def index_server(tmp_path, settings) -> str:
+    """A new, empty main index, with the settings pointed at it. Its server starts on the
+    first write."""
     index_path = str(tmp_path / "index.tinysearch")
-    socket_path = str(tmp_path / "index.sock")
     TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
-    settings.INDEX_SERVER_SOCKET = socket_path
     settings.DATA_PATH, settings.INDEX_NAME = os.path.split(index_path)
-    server = IndexServer(index_server_binary, socket_path, index_path, 2)
-    yield socket_path, index_path
-    index_client._index_client.cache_clear()
-    server.stop(10)
-    assert server.process.returncode == 0
+    return index_path

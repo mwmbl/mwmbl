@@ -5,47 +5,28 @@ Write crawled documents into the index.
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Collection, Iterable, NamedTuple, Optional
+from typing import Collection, Iterable
 from urllib.parse import unquote
 
-from django.conf import settings
-
 from mwmbl.crawler.batch import HashedBatch
-from mwmbl.indexer.agreement import StoredCopy, compare, find_stored_copies
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
-from mwmbl.indexer.index import prepare_url_for_tokenizing, tokenize_document
-from mwmbl.indexer.index_client import IndexClient, IndexedDocuments, IndexedURLs, get_index_client
+from mwmbl.indexer.index import prepare_url_for_tokenizing
+from mwmbl.indexer.index_client import IndexedDocuments, IndexedURLs, client_for
 from mwmbl.tinysearchengine.indexer import (
-    CURATED_STATES,
     Document,
     DocumentSource,
-    DocumentState,
     PageError,
     TinyIndex,
     cleaned_document,
 )
-from mwmbl.tinysearchengine.rank import HeuristicRanker
 from mwmbl.tokenizer import get_bigrams, tokenize
 from mwmbl.utils import get_domain
 
 logger = getLogger(__name__)
 
-MAX_USER_IDS = 2
-
 # What an external result's source becomes in the search index. Only Staan's results are
 # kept with one, under a source of their own - see DocumentSource.STAAN_INDEXED.
 INDEXED_SOURCES = {DocumentSource.STAAN: DocumentSource.STAAN_INDEXED}
-
-
-def _merge_user_ids(existing: Optional[list[int]], incoming: Optional[list[int]]) -> Optional[list[int]]:
-    """The incoming ids go last, moved there if already present, and the oldest are dropped
-    past MAX_USER_IDS."""
-    combined = list(existing or [])
-    for uid in incoming or []:
-        if uid in combined:
-            combined.remove(uid)
-        combined.append(uid)
-    return combined[-MAX_USER_IDS:] or None
 
 
 def get_documents_from_batches(batches: Collection[HashedBatch]) -> Iterable[Document]:
@@ -74,15 +55,6 @@ def index_batches(batch_data: Collection[HashedBatch], index_path: str) -> Count
     return indexed.new_page_doc_counts
 
 
-def server_client(index_path: str) -> IndexClient:
-    """The index server's client, for a write to `index_path`. The server serves only the
-    main index, so a write to any other file while it runs is a mistake."""
-    served_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
-    if index_path != served_path:
-        raise ValueError(f"The index server serves {served_path}, not {index_path}")
-    return get_index_client()
-
-
 def index_documents(documents, index_path) -> IndexedDocuments:
     """The common choke point every indexing path (the trusted-crawler POST /results
     endpoint, the standalone crawl tool) goes through, so
@@ -97,51 +69,9 @@ def index_documents(documents, index_path) -> IndexedDocuments:
     tens of megabytes and hold ~156 MB of domain strings for the process's life - see
     blacklist_snapshot.
 
-    With RUN_INDEX_SERVER on, the index server does the rest, after the blacklist and the
-    cleaning here: it indexes with no blacklist of its own."""
-    documents = _cleaned_documents(documents)
-    if settings.RUN_INDEX_SERVER:
-        return server_client(index_path).index_documents(documents)
-    page_documents = preprocess_documents(documents, index_path)
-    new_page_doc_counts = Counter()
-    copy_pages = Counter()
-    copy_last_crawled = {}
-    stored_urls = set()
-    held_urls = set()
-    for page in _store_pages(index_path, page_documents):
-        new_page_doc_counts.update(_new_terms(page.stored))
-        stored_urls |= {document.url for document in page.stored}
-        held_urls |= {document.url for document in page.existing}
-        for stored_copy, last_crawled in page.stored_copies:
-            copy_pages[stored_copy] += 1
-            copy_last_crawled[stored_copy] = _latest(copy_last_crawled.get(stored_copy), last_crawled)
-    # A submission can repeat a URL; its last copy is the one compared.
-    submitted_by_url = {document.url: document for document in documents}
-    agreements = [
-        compare(submitted_by_url[stored_copy.url], stored_copy, copy_last_crawled[stored_copy])
-        for stored_copy in _most_held_copies(copy_pages)
-    ]
-    incoming_urls = {document.url for documents in page_documents.values() for document in documents}
-    written_urls = stored_urls & incoming_urls
-    urls = IndexedURLs(stored=written_urls, new=written_urls - held_urls)
-    end_time = datetime.now(timezone.utc)
-    return IndexedDocuments(end_time, new_page_doc_counts, agreements, urls)
-
-
-def _most_held_copies(copy_pages: Counter) -> list[StoredCopy]:
-    """For each URL, the stored copy most of its pages hold. The URL is on the page of each
-    of its terms, and the pages need not all hold the same copy: two crawlers' versions have
-    different terms, and which one a shared term's page keeps depends on rank. Taking one
-    copy gives one agreement per submitted URL, so a URL with divergent copies is not
-    counted several times over."""
-    copies_by_url = {}
-    for stored_copy, _ in copy_pages.most_common():
-        copies_by_url.setdefault(stored_copy.url, stored_copy)
-    return list(copies_by_url.values())
-
-
-def _latest(first: Optional[int], second: Optional[int]) -> Optional[int]:
-    return max((time for time in (first, second) if time is not None), default=None)
+    The index server does the rest, after the blacklist and the cleaning here: it indexes
+    with no blacklist of its own."""
+    return client_for(index_path).index_documents(_cleaned_documents(documents))
 
 
 def index_new_documents(documents, index_path) -> IndexedURLs:
@@ -149,8 +79,8 @@ def index_new_documents(documents, index_path) -> IndexedURLs:
 
     A URL counts as new when none of the pages it is written to held it beforehand. Those
     are the pages its tokens hash to, so an earlier copy of the same page lives there too.
-    Both are read under the page locks the write takes, so a document the store trimmed, or
-    one the blacklist dropped, is in neither.
+    The server reads both as it writes, so a document the store trimmed, or one the
+    blacklist dropped, is in neither.
     """
     return index_documents(documents, index_path).urls
 
@@ -190,53 +120,9 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
 
 
 def index_pages(index_path: str, page_documents: dict[int, list[Document]]) -> Counter:
-    if settings.RUN_INDEX_SERVER:
-        return server_client(index_path).index_pages(page_documents)
-    term_new_doc_counts = Counter()
-    for page in _store_pages(index_path, page_documents):
-        term_new_doc_counts.update(_new_terms(page.stored))
-    return term_new_doc_counts
-
-
-def _new_terms(stored_documents: list[Document]) -> Iterable[str | None]:
-    return (document.term for document in stored_documents if document.state != DocumentState.SYNCED_WITH_MAIN_INDEX)
-
-
-class StoredPage(NamedTuple):
-    stored: list[Document]
-    """What the page now stores."""
-    existing: list[Document]
-    """What it held before."""
-    stored_copies: list[tuple[StoredCopy, Optional[int]]]
-    """Other crawlers' copies of the incoming documents' URLs it held, with their crawl times."""
-
-
-def _store_pages(index_path: str, page_documents: dict[int, list[Document]]):
-    """Merge the documents into their pages, yielding a StoredPage for each page written."""
-    with TinyIndex(Document, index_path, "w") as indexer:
-        ranker = HeuristicRanker(indexer, None, score_threshold=float("-inf"))
-        for page_index, documents in page_documents.items():
-            try:
-                with indexer.page(page_index) as page:
-                    existing_documents = page.documents
-                    # Before combining, which merges the user_ids and crawl times of the copies
-                    # of a URL into whichever one it keeps, in place.
-                    stored_copies = find_stored_copies(documents, existing_documents)
-                    combined_documents = combine_documents(existing_documents, documents, False, ranker)
-                    num_stored = page.store(combined_documents)
-                    logger.info(
-                        f"Storing {num_stored} of {len(combined_documents)} documents for "
-                        f"page {page_index}, originally {len(existing_documents)}"
-                    )
-            except PageError:
-                # One page we cannot safely write costs the documents bound for it, not the
-                # rest of the batch. Letting it propagate would abort every remaining page,
-                # and this runs inside POST /crawler/results and the standalone crawler's
-                # indexing loop, where that means a 500 or a batch lost wholesale.
-                logger.exception("Skipping index page %d", page_index)
-                continue
-
-            yield StoredPage(combined_documents[:num_stored], existing_documents, stored_copies)
+    """Merge each page's documents into it, as filed: unlike index_documents, they are
+    already under their terms, and the blacklist is not applied."""
+    return client_for(index_path).index_pages(page_documents)
 
 
 def _document_token_set(doc: Document) -> set[str]:
@@ -255,8 +141,7 @@ def index_new_results_against_query(documents: list[Document], query: str, index
 
     A query term matches a document when all of the term's words are present in
     the document's token set (unigram: the token; bigram: both words, in any
-    order). Matching docs are stored against that term via index_pages(), which
-    applies the normal combine/prioritise path. Returns the distinct URLs newly
+    order). Matching docs are stored against that term via index_pages(). Returns the distinct URLs newly
     added to the index.
 
     The count is computed in the read pass, before combine/store, so a candidate
@@ -301,9 +186,8 @@ def index_new_results_against_query(documents: list[Document], query: str, index
                     try:
                         existing_keys[page] = {(d.term, d.url) for d in indexer.get_page(page)}
                     except PageError:
-                        # An unlocked read, so most likely another writer mid-store. It only
-                        # decides whether a URL counts as new; the write below takes the
-                        # page's lock and reads it properly.
+                        # It only decides whether a URL counts as new; the server reads the
+                        # page itself when it writes.
                         logger.warning("Could not read index page %d while counting new URLs", page)
                         existing_keys[page] = set()
                 if (term, doc.url) not in existing_keys[page]:
@@ -312,81 +196,6 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     if page_documents:
         index_pages(index_path, page_documents)  # reuse the existing write path
     return new_urls
-
-
-def combine_documents(existing_documents, documents, mark_synced, ranker):
-    sorted_documents = sort_documents(documents, existing_documents, ranker)
-
-    url_user_ids = {}
-    url_last_crawled = {}
-    for doc in sorted_documents:
-        url_user_ids[doc.url] = _merge_user_ids(url_user_ids.get(doc.url), doc.user_ids)
-        if doc.last_crawled is not None:
-            url_last_crawled[doc.url] = max(url_last_crawled.get(doc.url, 0), doc.last_crawled)
-
-    seen_urls = set()
-    seen_titles = set()
-    combined_documents = []
-    for document in sorted_documents:
-        if document.title in seen_titles or document.url in seen_urls:
-            continue
-        if mark_synced:
-            document.state = DocumentState.SYNCED_WITH_MAIN_INDEX
-        # The kept copy's ids merged last, so the last id is always the crawler whose text the
-        # page holds - see mwmbl.indexer.agreement. Its own last id is its author by the same
-        # rule, and a fresh submission carries only its submitter's. Only that last id is
-        # meaningful: once the kept copy holds two, those of the copies it beats are dropped.
-        document.user_ids = _merge_user_ids(url_user_ids.get(document.url), document.user_ids)
-        document.last_crawled = url_last_crawled.get(document.url)
-        combined_documents.append(document)
-        seen_urls.add(document.url)
-        seen_titles.add(document.title)
-    return combined_documents
-
-
-def _widgets_first(existing_widgets: list[Document], incoming_widgets: list[Document]) -> list[Document]:
-    """The page's widget documents in the order they were first stored, which is the order of
-    preference (places are stored most populous first). A document stored again replaces its
-    old copy where it was; new ones go last."""
-    incoming_by_url = {doc.url: doc for doc in incoming_widgets}
-    kept = [incoming_by_url.pop(doc.url, doc) for doc in existing_widgets]
-    return kept + list(incoming_by_url.values())
-
-
-def sort_documents(documents, all_existing_documents, ranker):
-    curated_documents = [doc for doc in all_existing_documents if doc.state in CURATED_STATES]
-    uncurated_documents = [doc for doc in all_existing_documents if doc.state not in CURATED_STATES]
-    # They are not ranked, and they come before every other document so that the trim of a full
-    # page, which shares it with ordinary terms by hash, takes the ordinary ones.
-    existing_widgets = [doc for doc in uncurated_documents if doc.source == DocumentSource.WIDGET]
-    existing_documents = [doc for doc in uncurated_documents if doc.source != DocumentSource.WIDGET]
-    widget_documents = _widgets_first(
-        existing_widgets, [doc for doc in documents if doc.source == DocumentSource.WIDGET]
-    )
-    documents = [doc for doc in documents if doc.source != DocumentSource.WIDGET]
-
-    term_documents = defaultdict(list)
-
-    for document in documents:
-        if document.term is not None:
-            term_documents[document.term].append(document)
-
-    ordered_term_docs = defaultdict(list)
-    for term, docs in term_documents.items():
-        docs += [doc for doc in existing_documents if doc.term == term]
-        ordered_docs = ranker.order_results(term.split(), docs, True)
-        ordered_term_docs[term] = ordered_docs
-
-    # Existing docs are already ordered
-    other_terms = {doc.term for doc in existing_documents if doc.term not in ordered_term_docs}
-    for doc in existing_documents:
-        if doc.term in other_terms:
-            ordered_term_docs[doc.term].append(doc)
-
-    numbered_docs = [enumerate(docs) for docs in ordered_term_docs.values()]
-    combined_docs = [doc for docs in numbered_docs for doc in docs]
-    sorted_documents = [doc for _, doc in sorted(combined_docs, key=lambda x: x[0])]
-    return curated_documents + widget_documents + sorted_documents
 
 
 def index_widget_documents(documents_with_keys: Iterable[tuple[Document, str]], index_path: str) -> Counter:
@@ -405,28 +214,3 @@ def index_widget_documents(documents_with_keys: Iterable[tuple[Document, str]], 
             )
             page_documents[indexer.get_key_page_index(key)].append(widget_document)
     return index_pages(index_path, page_documents)
-
-
-def preprocess_documents(documents, index_path):
-    page_documents = defaultdict(list)
-    with TinyIndex(Document, index_path, "r") as indexer:
-        for i, document in enumerate(documents):
-            if i % 1000 == 0:
-                logger.info(f"Preprocessing document {i} of {len(documents)}")
-
-            tokenized = tokenize_document(document.url, document.title, document.extract, document.score)
-            for token in tokenized.tokens:
-                page = indexer.get_key_page_index(token)
-                term_document = Document(
-                    document.title,
-                    document.url,
-                    document.extract,
-                    term=token,
-                    user_ids=document.user_ids,
-                    last_crawled=document.last_crawled,
-                    # Carries what the document is from, such as a Commons file's licence.
-                    source=document.source,
-                )
-                page_documents[page].append(term_document)
-    print(f"Preprocessed for {len(page_documents)} pages")
-    return page_documents
