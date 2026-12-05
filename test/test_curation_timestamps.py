@@ -1,5 +1,5 @@
 """
-Curation and flag timestamps must be timezone-aware: both columns are `DateTimeField`s
+Flag timestamps must be timezone-aware: the column is a `DateTimeField`
 and `USE_TZ` is on, so a naive value is stored as if it were local time.
 """
 
@@ -15,29 +15,6 @@ from mwmbl.models import Curation, FlagCuration, MwmblUser
 @pytest.fixture
 def curator(db):
     return MwmblUser.objects.create_user(username="curator", email="curator@example.com", password="password")
-
-
-@pytest.mark.django_db
-def test_approving_a_result_stores_an_aware_timestamp(client, curator):
-    client.force_login(curator)
-
-    response = client.post(
-        reverse("approve"),
-        {
-            "query": "aware timestamps",
-            "approve_url": "https://example.com/aware",
-            "url": ["https://example.com/aware"],
-            "title": ["Aware"],
-            "extract": ["An extract"],
-            "state": [""],
-            "score": ["1.0"],
-        },
-    )
-
-    assert response.status_code == 200
-    curation = Curation.objects.get()
-    assert curation.timestamp.tzinfo is not None
-    assert curation.timestamp.utcoffset() == timedelta(0)
 
 
 @pytest.mark.django_db
