@@ -52,7 +52,7 @@ the whole-file `flock` in `from_file` for `WRITE` mode. Raise the crawler versio
 - Concurrent `index_documents` calls on overlapping pages lose no documents.
 - A second `WRITE` open of the same file fails while the first is alive.
 
-## PR 2: Write index pages in Python's array format
+## PR 2: Write index pages in Python's array format (Done)
 **Estimated added lines:** ~200
 **Files:** rust/mwmbl_core/src/indexer.rs, test/…
 

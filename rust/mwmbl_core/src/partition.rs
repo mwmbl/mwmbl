@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use crate::{
     constants::METADATA_SIZE,
     index::{PageIoError, pack_page, read_index_page},
-    indexer::{Document, StoredPage, combine_documents, find_stored_copies},
+    indexer::{Document, PageItem, StoredPage, combine_documents, find_stored_copies},
     rank::HeuristicRanker,
 };
 
@@ -165,7 +165,8 @@ impl Owner {
         let ranker = HeuristicRanker::new(f32::NEG_INFINITY);
         let stored_copies = find_stored_copies(docs, &existing);
         let mut stored = combine_documents(&existing, docs, mark_term_synced, &ranker);
-        let (bytes, num_stored) = match pack_page(self.page_size, &stored) {
+        let items: Vec<PageItem> = stored.iter().map(PageItem).collect();
+        let (bytes, num_stored) = match pack_page(self.page_size, &items) {
             Ok(page_bytes) => page_bytes,
             Err(error) => {
                 eprintln!("Skipping a merge into index page {page}: {error}");

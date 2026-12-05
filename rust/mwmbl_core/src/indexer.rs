@@ -13,7 +13,7 @@ use anyhow::{Context, bail};
 use futures_util::future::join_all;
 use itertools::Itertools;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -602,6 +602,32 @@ impl IndexedDocuments {
     }
 }
 
+/// A document as a page holds it: the array Python's `Document.as_tuple` makes, in the same
+/// field order with the trailing Nones cut off, so Python reads the pages Rust writes. Field
+/// names would also cost page bytes, so a page would hold fewer documents.
+pub struct PageItem<'a>(pub &'a Document);
+
+impl Serialize for PageItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let document = self.0;
+        let mut items = vec![
+            Value::from(document.title.as_str()),
+            Value::from(document.url.as_str()),
+            Value::from(document.extract.as_str()),
+            Value::from(document.score),
+            Value::from(document.term.as_deref()),
+            Value::from(document.state.clone().map(i64::from)),
+            Value::from(document.user_ids.clone()),
+            Value::from(document.last_crawled),
+            Value::from(document.source.clone().map(i64::from)),
+        ];
+        while items.last().is_some_and(Value::is_null) {
+            items.pop();
+        }
+        items.serialize(serializer)
+    }
+}
+
 #[derive(Default)]
 pub struct StoredPage {
     pub(crate) stored: Vec<Document>,
@@ -614,22 +640,27 @@ where
     I: IntoIterator<Item = &'b Document>,
     J: IntoIterator<Item = &'a Document>,
 {
-    let submitters_by_url = incoming
-        .into_iter()
-        .filter_map(|v| v.user_ids.clone().map(|user_ids| (v.url.clone(), user_ids)))
-        .flat_map(|(url, user_ids)| user_ids.into_iter().map(move |id| (url.clone(), id)))
-        .collect::<HashSet<_>>();
+    let mut submitters_by_url: HashMap<&str, HashSet<i32>> = HashMap::new();
+    for document in incoming {
+        let submitters = submitters_by_url.entry(&document.url).or_default();
+        submitters.extend(document.user_ids.iter().flatten());
+    }
     let mut stored_copies = Vec::new();
     for document in existing {
-        let attributed: bool = !document
+        // A curated copy or a copy of Staan's has no author of its own, yet takes on the
+        // user_ids of the copies it beats, so its last id names one of them.
+        let attributed = !document
             .state
             .as_ref()
             .is_some_and(DocumentState::is_curated)
             && document.source.is_none();
+        // Another crawler's copy: the stored text may be this crawler's own, from an earlier
+        // submission, and comparing that with itself says nothing.
         if attributed
-            && let Some(author_ids) = &document.user_ids
-            && let Some(author_id) = author_ids.last()
-            && submitters_by_url.contains(&(document.url.clone(), *author_id))
+            && let Some(&author_id) = document.user_ids.iter().flatten().last()
+            && let Some(submitters) = submitters_by_url.get(document.url.as_str())
+            && !submitters.is_empty()
+            && !submitters.contains(&author_id)
         {
             stored_copies.push(document.clone());
         }
