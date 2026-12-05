@@ -3,12 +3,14 @@ Authentication for the search API using the X-API-Key header.
 """
 
 import hashlib
+import hmac
 from datetime import datetime, timezone
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.core.cache import cache
 from ninja.errors import HttpError
-from ninja.security import APIKeyHeader
+from ninja.security import APIKeyHeader, HttpBearer
 
 from mwmbl.models import ApiKey, MwmblUser
 
@@ -75,6 +77,18 @@ class CrawlApiKeyAuth(APIKeyHeader):
         if api_key is not None:
             ApiKey.objects.filter(pk=api_key.pk).update(last_used=datetime.now(timezone.utc))
         return api_key
+
+
+class DumpTokenAuth(HttpBearer):
+    """The shared secret the dump cron reads the index with, as a bearer token: Sentry
+    scrubs the Authorization header from the events it sends. With INDEX_DUMP_READ_TOKEN
+    unset, nothing passes."""
+
+    def authenticate(self, request, token: str):
+        expected = settings.INDEX_DUMP_READ_TOKEN
+        if not token or expected is None:
+            return None
+        return hmac.compare_digest(token.encode(), expected.encode()) or None
 
 
 class AccountApiKeyAuth(APIKeyHeader):

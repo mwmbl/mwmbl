@@ -527,3 +527,43 @@ async fn removing_what_is_not_there_changes_nothing() {
     assert_eq!(num_removed, 0);
     assert_eq!(index.retrieve("rust").await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn read_pages_gives_the_pages_as_they_are_in_the_file() {
+    let scratch = ScratchIndex::new(4);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 3).unwrap();
+    let page = index.get_key_page_index("rust");
+    let doc = document("Rust", "https://rust-lang.org/", 1, 1);
+    index
+        .index_pages(HashMap::from([(page, vec![doc])]), None)
+        .await
+        .unwrap();
+
+    let read = index.read_pages(1, 3).await.unwrap();
+
+    let file = std::fs::read(&scratch.path).unwrap();
+    assert_eq!(read, file[4096 * 2..]);
+    let past_the_end = index.read_pages(2, 3).await.unwrap_err();
+    assert!(past_the_end.to_string().contains("index of 4 pages"));
+}
+
+#[tokio::test]
+async fn a_read_sees_the_write_queued_before_it() {
+    let scratch = ScratchIndex::new(4);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    let doc = document("Rust", "https://rust-lang.org/", 1, 1);
+
+    // join! polls the write first, so it is queued on the page's owner before the read.
+    let (written, read) = tokio::join!(
+        index.index_pages(HashMap::from([(page, vec![doc])]), None),
+        index.read_pages(page, 1)
+    );
+
+    written.unwrap();
+    let file = std::fs::read(&scratch.path).unwrap();
+    let offset = 4096 * (page + 1);
+    assert_eq!(read.unwrap(), file[offset..offset + 4096]);
+    let empty = pack_page::<PageItem>(4096, &[]).unwrap().0;
+    assert_ne!(file[offset..offset + 4096], empty[..]);
+}

@@ -38,6 +38,11 @@ pub(crate) enum PageRequest {
         removals: Vec<Removal>,
         reply: oneshot::Sender<Vec<String>>,
     },
+    /// Replies with the page's bytes as they are in the file.
+    Read {
+        page: usize,
+        reply: oneshot::Sender<std::io::Result<Vec<u8>>>,
+    },
 }
 
 impl PageRequest {
@@ -45,7 +50,8 @@ impl PageRequest {
         match self {
             PageRequest::Retrieve { page, .. }
             | PageRequest::Merge { page, .. }
-            | PageRequest::Remove { page, .. } => *page,
+            | PageRequest::Remove { page, .. }
+            | PageRequest::Read { page, .. } => *page,
         }
     }
 }
@@ -149,6 +155,14 @@ impl Owner {
                     if let Some(removed) = self.remove(page, &removals) {
                         respond(reply, removed);
                     }
+                }
+                PageRequest::Read { page, reply } => {
+                    let mut bytes = vec![0; self.page_size];
+                    let read = self
+                        .file
+                        .read_exact_at(&mut bytes, self.offset(page))
+                        .map(|()| bytes);
+                    respond(reply, read);
                 }
             }
         }

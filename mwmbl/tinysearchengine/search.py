@@ -2,16 +2,19 @@ import dataclasses
 import time
 from datetime import datetime
 from logging import getLogger
+from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 from django.conf import settings
+from django.http import HttpResponse
 from ninja import Field, NinjaAPI, Router, Schema
 from ninja.errors import HttpError
 
 from mwmbl import pricing
 from mwmbl.format import format_result, format_result_v2
 from mwmbl.imagesearch.display import ImageResult, build_image_strip
-from mwmbl.indexer.dump import get_cached_dumps
+from mwmbl.indexer.dump import PAGES_PER_REQUEST, get_cached_dumps
+from mwmbl.indexer.index_client import IndexServerUnavailable, client_for
 from mwmbl.models import MwmblUser
 from mwmbl.quota import (
     check_rate_limit,
@@ -19,8 +22,8 @@ from mwmbl.quota import (
     get_monthly_count,
     increment_monthly,
 )
-from mwmbl.search_auth import SearchApiKeyAuth
-from mwmbl.tinysearchengine.indexer import TinyIndex
+from mwmbl.search_auth import DumpTokenAuth, SearchApiKeyAuth
+from mwmbl.tinysearchengine.indexer import Document, TinyIndex
 from mwmbl.tinysearchengine.rank import HeuristicRanker
 from mwmbl.widgets.arithmetic import calculate
 from mwmbl.widgets.lookup import WidgetStub, default_finder
@@ -578,6 +581,24 @@ def _register_dumps_route(r: Router | NinjaAPI):
     )
     def dumps(request):
         return get_cached_dumps()
+
+    @r.get("/dumps/pages", auth=DumpTokenAuth(), include_in_schema=False)
+    def dump_pages(request, start: int, count: int):
+        """The bytes of `count` pages from `start` on, for the dump (see mwmbl.indexer.dump)."""
+        index_path = Path(settings.DATA_PATH) / settings.INDEX_NAME
+        with TinyIndex(Document, index_path) as index:
+            num_pages = index.num_pages
+        if start < 0 or not 0 < count <= PAGES_PER_REQUEST or start + count > num_pages:
+            raise HttpError(404, f"Ask for 1 to {PAGES_PER_REQUEST} pages, all in an index of {num_pages} pages")
+        try:
+            pages = client_for(index_path).read_pages(start, count)
+        except IndexServerUnavailable as e:
+            raise HttpError(503, "The index server is unavailable") from e
+        response = HttpResponse(pages, content_type="application/octet-stream")
+        # Never cached by anything between the dump and the app, which would key on the
+        # query string alone.
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 def create_router(ranker: HeuristicRanker, version: str) -> NinjaAPI:
