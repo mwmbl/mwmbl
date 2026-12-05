@@ -164,6 +164,4 @@ def purge_documents_through_server(
     }
     if not removals:
         return 0
-    num_removed = client.remove(sorted(removals))
-    logger.info("Purged %d documents through the index server", num_removed)
-    return num_removed
+    return client.remove(sorted(removals))

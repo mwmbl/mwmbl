@@ -90,8 +90,10 @@ def remove_stale_widgets(index: TinyIndex, keys: set[str], wanted: set[tuple[str
 
 def remove_stale_widgets_through_server(client: IndexClient, keys: set[str], wanted: set[tuple[str, str]]):
     """remove_stale_widgets for the index server. It reads the widget documents under the keys
-    and removes each unwanted one by its key and URL, which leaves a crawled document filed
-    under the key alone, since its URL is not a widget's."""
+    and removes each unwanted one by its key and URL. A crawled document filed under the key
+    is left alone unless it has the widget's URL and no term: the server removes a URL from
+    every document a term retrieves, and a document with no term belongs to every term on
+    its page."""
     retrieved = client.retrieve(sorted(keys))
     stale = [
         (key, document.url)

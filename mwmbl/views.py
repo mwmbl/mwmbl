@@ -16,67 +16,13 @@ from django.views.decorators.http import require_http_methods
 from django.views.generic import DetailView, ListView
 
 from mwmbl.crawler.app import stats_manager
-from mwmbl.justext.core import (
-    DEFAULT_ENC_ERRORS,
-    DEFAULT_ENCODING,
-    LENGTH_HIGH_DEFAULT,
-    LENGTH_LOW_DEFAULT,
-    MAX_HEADING_DISTANCE_DEFAULT,
-    MAX_LINK_DENSITY_DEFAULT,
-    NO_HEADINGS_DEFAULT,
-    STOPWORDS_HIGH_DEFAULT,
-    STOPWORDS_LOW_DEFAULT,
-    ParagraphMaker,
-    classify_paragraphs,
-    html_to_dom,
-    preprocessor,
-    revise_paragraph_classification,
-)
 from mwmbl.models import Curation, DomainSubmission, FlagCuration
 from mwmbl.search_setup import ranker
 from mwmbl.tinysearchengine.indexer import Document, DocumentState
 from mwmbl.tokenizer import tokenize
 from mwmbl.utils import normalize_domain, parse_url, validate_domain
 
-MAX_CURATED_SCORE = 1_111_111.0
-
-
 logger = getLogger(__name__)
-
-
-def justext_with_dom(
-    html_text,
-    stoplist,
-    length_low=LENGTH_LOW_DEFAULT,
-    length_high=LENGTH_HIGH_DEFAULT,
-    stopwords_low=STOPWORDS_LOW_DEFAULT,
-    stopwords_high=STOPWORDS_HIGH_DEFAULT,
-    max_link_density=MAX_LINK_DENSITY_DEFAULT,
-    max_heading_distance=MAX_HEADING_DISTANCE_DEFAULT,
-    no_headings=NO_HEADINGS_DEFAULT,
-    encoding=None,
-    default_encoding=DEFAULT_ENCODING,
-    enc_errors=DEFAULT_ENC_ERRORS,
-):
-    """
-    Converts an HTML page into a list of classified paragraphs. Each paragraph
-    is represented as instance of class ˙˙justext.paragraph.Paragraph˙˙.
-    """
-    dom = html_to_dom(html_text, default_encoding, encoding, enc_errors)
-
-    titles = dom.xpath("//title")
-    title = titles[0].text if len(titles) > 0 else None
-
-    dom = preprocessor(dom)
-
-    paragraphs = ParagraphMaker.make_paragraphs(dom)
-
-    classify_paragraphs(
-        paragraphs, stoplist, length_low, length_high, stopwords_low, stopwords_high, max_link_density, no_headings
-    )
-    revise_paragraph_classification(paragraphs, max_heading_distance)
-
-    return paragraphs, title
 
 
 def _prepare_results(results: Optional[list[Document]]) -> Optional[dict[str, list[Document]]]:

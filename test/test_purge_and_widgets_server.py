@@ -10,10 +10,10 @@ from mwmbl.indexer.blacklist_providers import StaticBlacklistProvider
 from mwmbl.indexer.blacklist_snapshot import SnapshotBlacklist
 from mwmbl.indexer.index import tokenize_document
 from mwmbl.indexer.index_batches import (
+    index_documents,
     index_pages,
     index_results_against_query,
     index_widget_documents,
-    preprocess_documents,
 )
 from mwmbl.indexer.index_client import get_index_client
 from mwmbl.indexer.purge_blacklisted import purge_documents_through_server
@@ -50,7 +50,11 @@ def urls_in_index(index_path) -> set[str]:
 
 def test_purge_removes_every_copy_and_leaves_other_documents(server_on):
     index_path = server_on
-    index_pages(index_path, preprocess_documents([BAD, GOOD], index_path))
+    # Filed by the server, under its own tokenizer, as crawled pages are.
+    with patch("mwmbl.indexer.index_batches.get_snapshot_blacklist") as no_blacklist:
+        no_blacklist.return_value.filter_blacklisted.return_value = set()
+        no_blacklist.return_value.filter_blocked_urls.return_value = set()
+        index_documents([BAD, GOOD], index_path)
     # A query term the document's own tokens don't include.
     assert "bananas apples" not in tokenize_document(BAD.url, BAD.title, BAD.extract, BAD.score).tokens
     index_results_against_query([BAD], "bananas apples", index_path)
