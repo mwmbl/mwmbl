@@ -107,6 +107,16 @@ fn a_state_or_source_added_since_reads_as_none() {
 }
 
 fn document(title: &str, url: &str, last_crawled: i64, user_id: i32) -> Document {
+    document_with(title, url, last_crawled, vec![user_id], None)
+}
+
+fn document_with(
+    title: &str,
+    url: &str,
+    last_crawled: i64,
+    user_ids: Vec<i32>,
+    source: Option<DocumentSource>,
+) -> Document {
     Document::new(
         title.to_owned(),
         url.to_owned(),
@@ -114,9 +124,9 @@ fn document(title: &str, url: &str, last_crawled: i64, user_id: i32) -> Document
         None,
         Some("rust".to_owned()),
         None,
-        Some(vec![user_id]),
+        Some(user_ids),
         Some(last_crawled),
-        None,
+        source,
     )
 }
 
@@ -148,14 +158,12 @@ impl Drop for ScratchIndex {
 }
 
 #[tokio::test]
-async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
+async fn the_kept_copys_author_is_last_and_a_later_title_is_dropped() {
     let scratch = ScratchIndex::new(8);
     let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
     let page = index.get_key_page_index("rust");
-    let existing = vec![
-        document("Rust", "https://rust-lang.org/", 10, 1),
-        document("Other", "https://other.example/rust", 5, 4),
-    ];
+    let held = document_with("Rust", "https://rust-lang.org/", 10, vec![5, 1], None);
+    let existing = vec![held, document("Other", "https://other.example/rust", 5, 4)];
     let incoming = vec![
         document("Rust", "https://rust-lang.org/", 20, 2),
         document("Rust", "https://copy.example/rust", 30, 3),
@@ -172,23 +180,56 @@ async fn copies_of_a_url_merge_their_history_and_a_title_is_kept_once() {
     let combined = index.retrieve("rust").await.unwrap();
 
     let urls: Vec<&str> = combined.iter().map(Document::url).collect();
-    assert_eq!(urls.len(), 2, "{urls:?}");
-    assert!(urls.contains(&"https://other.example/rust"), "{urls:?}");
-    // Which URL keeps the title depends on hash order, but either way it carries the
-    // history of all three copies, oldest crawl first.
-    let rust = combined.iter().find(|doc| doc.title() == "Rust").unwrap();
-    assert_eq!(rust.last_crawled(), Some(30));
-    assert_eq!(rust.user_ids(), Some(&vec![1, 2, 3]));
+    assert_eq!(
+        urls,
+        ["https://rust-lang.org/", "https://other.example/rust"]
+    );
+    // The incoming copy ranks first, so its author goes last, and two ids at most are
+    // kept. The copy with the same title at another URL is dropped, its ids with it.
+    let rust = combined.first().unwrap();
+    assert_eq!(rust.last_crawled(), Some(20));
+    assert_eq!(rust.user_ids(), Some(&vec![1, 2]));
     assert!(
         combined
             .iter()
             .all(|doc| matches!(doc.state(), Some(DocumentState::SyncedWithMainIndex)))
     );
-    let other = combined.iter().find(|doc| doc.title() == "Other").unwrap();
+    let other = combined.get(1).unwrap();
     assert_eq!(
         (other.last_crawled(), other.user_ids()),
         (Some(5), Some(&vec![4]))
     );
+}
+
+#[tokio::test]
+async fn a_widget_stored_again_replaces_its_old_copy_where_it_was() {
+    let scratch = ScratchIndex::new(8);
+    let index = TinyIndex::from_file(&scratch.path, IndexMode::WRITE, 2).unwrap();
+    let page = index.get_key_page_index("rust");
+    let widget = |title: &str, url: &str| {
+        document_with(title, url, 1, vec![1], Some(DocumentSource::Widget))
+    };
+    let existing = vec![
+        widget("X", "https://x.example/"),
+        widget("Y", "https://y.example/"),
+    ];
+    let incoming = vec![
+        widget("Z", "https://z.example/"),
+        widget("Y2", "https://y.example/"),
+    ];
+    index
+        .index_pages(HashMap::from([(page, existing)]), None)
+        .await
+        .unwrap();
+
+    index
+        .index_pages(HashMap::from([(page, incoming)]), None)
+        .await
+        .unwrap();
+    let combined = index.retrieve("rust").await.unwrap();
+
+    let titles: Vec<&str> = combined.iter().map(Document::title).collect();
+    assert_eq!(titles, ["X", "Y2", "Z"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

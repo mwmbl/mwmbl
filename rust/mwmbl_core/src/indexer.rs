@@ -1,5 +1,4 @@
 use std::{
-    cmp::max,
     collections::{HashMap, HashSet},
     fs::{self, File, TryLockError},
     io::{Read, Write},
@@ -20,7 +19,9 @@ use tokio::sync::oneshot;
 use crate::{
     agreement::Agreement,
     blacklist_providers::BlacklistProvider,
-    constants::{INDEX_VERSION, ITEM_FACTORY, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE},
+    constants::{
+        INDEX_VERSION, ITEM_FACTORY, MAX_USER_IDS, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE,
+    },
     index::{PageIoError, pack_page, tokenize_document},
     partition::{PageRequest, Partitions},
     rank::Ranker,
@@ -763,9 +764,14 @@ impl DocumentState {
     }
 }
 
-/// Ranks and deduplicates a page's documents. Everything up to the end works on borrowed
-/// documents, so each document that is kept is cloned once, and only a document merged
-/// from several copies is built anew.
+/// Ranks and deduplicates a page's documents, keeping the first copy of each URL and then
+/// the first document of each title. A document dropped for its title is dropped whole, its
+/// user ids with it, since it is another URL's.
+///
+/// The kept copy of a URL takes the latest crawl time of all its copies, and their user ids
+/// with its own last. Only that last id is ever used: it is the author of the text the page
+/// holds, whom agreements credit (see `existing_user_id` in
+/// `mwmbl/crawler/agreement_rollups.py`). The ids before it are never read.
 pub(crate) fn combine_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
@@ -777,57 +783,47 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let sorted = sort_documents(existing_documents, documents, ranker);
-    let mut values: Vec<(usize, Document)> = sorted
+    let copies_by_url = sorted.iter().copied().into_group_map_by(|doc| doc.url());
+    let mut seen_titles = HashSet::new();
+    sorted
         .into_iter()
-        .cloned()
-        .enumerate()
-        .map(|(order, doc)| (doc.url.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .map(|(order, doc)| (doc.title.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .collect();
-    values.sort_by_key(|v| v.0);
-    values
-        .into_iter()
-        .map(|v| {
-            let mut doc = v.1;
+        .unique_by(|doc| doc.url())
+        .filter(|doc| seen_titles.insert(doc.title()))
+        .map(|doc| {
+            let copies = copies_by_url.get(doc.url()).map_or(&[][..], Vec::as_slice);
+            let mut kept = doc.clone();
+            kept.last_crawled = copies.iter().filter_map(|copy| copy.last_crawled).max();
+            kept.user_ids = user_ids_author_last(copies);
             if mark_term_synced.is_some()
-                && doc.state.is_none()
-                && doc.term.as_ref() == mark_term_synced
+                && kept.state.is_none()
+                && kept.term.as_ref() == mark_term_synced
             {
-                doc.state = Some(DocumentState::SyncedWithMainIndex);
+                kept.state = Some(DocumentState::SyncedWithMainIndex);
             }
-            doc
+            kept
         })
         .collect()
 }
 
-/// The first document, with the history of all of them: the latest crawl, and every
-/// user id, latest crawl last. A document with no other copies is returned as it is.
-fn merge_user_ids_last_crawled(mut docs: Vec<(usize, Document)>) -> Option<(usize, Document)> {
-    if docs.len() <= 1 {
-        return docs.pop();
-    }
-    let (idx, mut best_doc) = docs
-        .first()
-        .map(|(idx, best_doc)| (*idx, best_doc.to_owned()))?;
-    docs.sort_by_key(|(_, doc)| doc.last_crawled.unwrap_or(i64::MIN));
+/// The user ids of a URL's copies, the first copy's last, keeping the last `MAX_USER_IDS`.
+fn user_ids_author_last(copies: &[&Document]) -> Option<Vec<i32>> {
+    let (kept, others) = copies.split_first()?;
     let mut user_ids: Vec<i32> = Vec::new();
-    for (_, doc) in docs {
-        best_doc.last_crawled = max(best_doc.last_crawled, doc.last_crawled);
-        for &id in doc.user_ids.iter().flatten() {
-            user_ids.retain(|v| *v != id);
-            user_ids.push(id);
-        }
+    for &id in others
+        .iter()
+        .chain([kept])
+        .flat_map(|copy| copy.user_ids.iter().flatten())
+    {
+        user_ids.retain(|&other| other != id);
+        user_ids.push(id);
     }
-    best_doc.user_ids = Some(user_ids);
-    Some((idx, best_doc))
+    let excess = user_ids.len().saturating_sub(MAX_USER_IDS);
+    user_ids.drain(..excess);
+    (!user_ids.is_empty()).then_some(user_ids)
 }
 
+/// Curated documents first, then widgets, then the rest by rank within their term. Only
+/// terms with incoming documents are ranked again; the rest keep the page's order.
 fn sort_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
@@ -838,51 +834,68 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let mut curated = Vec::new();
-    let mut widgets = Vec::new();
-    let mut widgets_urls = HashSet::new();
+    let mut existing_widgets = Vec::new();
     let mut existing_other = Vec::new();
-
     for doc in existing_documents {
         if doc.state.as_ref().is_some_and(DocumentState::is_curated) {
             curated.push(doc);
-        } else if matches!(&doc.source, Some(DocumentSource::Widget)) {
-            widgets_urls.insert(doc.url.clone());
-            widgets.push(doc);
+        } else if is_widget(doc) {
+            existing_widgets.push(doc);
         } else {
             existing_other.push(doc);
         }
     }
+    let (incoming_widgets, incoming_other): (Vec<_>, Vec<_>) =
+        documents.into_iter().partition(|doc| is_widget(doc));
 
-    let mut other_documents = Vec::new();
-
-    for doc in documents {
-        if matches!(doc.source, Some(DocumentSource::Widget)) {
-            if !widgets_urls.contains(&doc.url) {
-                widgets.push(doc);
-            }
-        } else {
-            other_documents.push(doc);
-        }
-    }
-
-    let mut sorted_documents: Vec<_> = other_documents
+    let incoming_terms: HashSet<&str> = incoming_other
+        .iter()
+        .filter_map(|doc| doc.term.as_deref())
+        .collect();
+    let mut by_rank: Vec<(usize, &Document)> = incoming_other
         .into_iter()
         .chain(existing_other)
         .filter_map(|doc| Some((doc.term.as_deref()?, doc)))
         .into_group_map()
         .into_iter()
         .flat_map(|(term, docs)| {
-            ranker
-                .order_results(&term.split_whitespace().collect::<Vec<&str>>(), &docs, true)
-                .into_iter()
-                .enumerate()
+            let ordered = if incoming_terms.contains(term) {
+                let terms: Vec<&str> = term.split_whitespace().collect();
+                ranker.order_results(&terms, &docs, true)
+            } else {
+                docs
+            };
+            ordered.into_iter().enumerate()
         })
         .collect();
-    sorted_documents.sort_by_key(|v| v.0);
+    by_rank.sort_by_key(|(position, _)| *position);
 
     curated
         .into_iter()
-        .chain(widgets)
-        .chain(sorted_documents.into_iter().map(|v| v.1))
+        .chain(replace_widgets(existing_widgets, &incoming_widgets))
+        .chain(by_rank.into_iter().map(|(_, doc)| doc))
         .collect()
+}
+
+fn is_widget(doc: &Document) -> bool {
+    matches!(doc.source, Some(DocumentSource::Widget))
+}
+
+/// The page's widgets, each one stored again replaced where it was, then the new ones.
+fn replace_widgets<'a>(
+    existing: Vec<&'a Document>,
+    incoming: &[&'a Document],
+) -> Vec<&'a Document> {
+    let mut replacements: HashMap<&str, &Document> =
+        incoming.iter().map(|doc| (doc.url(), *doc)).collect();
+    let mut widgets: Vec<&Document> = existing
+        .into_iter()
+        .map(|old| replacements.remove(old.url()).unwrap_or(old))
+        .collect();
+    widgets.extend(
+        incoming
+            .iter()
+            .filter_map(|doc| replacements.remove(doc.url())),
+    );
+    widgets
 }

@@ -100,9 +100,9 @@ container restarts. It defaults off and stays off in production until PR 8: unti
 Python still writes the same file under OFD locks the owner threads don't take. A pytest
 fixture starts the server as `main.py` does.
 
-## PR 6: Indexing fixes
-**Estimated added lines:** ~300
-**Files:** rust/mwmbl_core/src/indexer.rs, …
+## PR 6: Indexing fixes (Done)
+**Estimated added lines:** ~200
+**Files:** rust/mwmbl_core/src/indexer.rs, rust/mwmbl_core/src/agreement.rs, rust/mwmbl_core/src/constants.rs, rust/mwmbl_core/tests/…
 
 Real fixes to Rust indexing, each with a test:
 - The kept copy's author is last in `user_ids` (agreements rely on it; `MAX_USER_IDS=2`).

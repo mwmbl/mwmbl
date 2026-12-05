@@ -1,4 +1,4 @@
-use std::{collections::HashSet, iter::zip};
+use std::collections::HashSet;
 
 use itertools::Itertools;
 use serde::Serialize;
@@ -55,30 +55,30 @@ impl Agreement {
     }
 }
 
-/// Jaccard similarity of the two strings' character trigrams
+/// Jaccard similarity of the two strings' character trigrams.
 #[allow(clippy::cast_precision_loss)]
 fn trigram_similarity(first: &str, second: &str) -> f32 {
     let first_trigrams = trigrams(first);
     let second_trigrams = trigrams(second);
-    first_trigrams
-        .intersection(&second_trigrams)
-        .collect::<HashSet<_>>()
-        .len() as f32
-        / first_trigrams
-            .union(&second_trigrams)
-            .collect::<HashSet<_>>()
-            .len() as f32
+    let shared = first_trigrams.intersection(&second_trigrams).count();
+    let all = first_trigrams.union(&second_trigrams).count();
+    shared as f32 / all as f32
 }
 
+/// A string shorter than a trigram is its own only gram, so "" matches "" and "a" doesn't
+/// match "b".
 fn trigrams(text: &str) -> HashSet<String> {
-    let normalised = text.to_lowercase().split_whitespace().join(" ");
-    zip(
-        normalised.chars().take(normalised.len() - 2),
-        zip(
-            normalised.chars().skip(1).take(normalised.len() - 2),
-            normalised.chars().skip(2).take(normalised.len() - 2),
-        ),
-    )
-    .map(|(a, (b, c))| format!("{a}{b}{c}"))
-    .collect()
+    let normalised: Vec<char> = text
+        .to_lowercase()
+        .split_whitespace()
+        .join(" ")
+        .chars()
+        .collect();
+    if normalised.len() < 3 {
+        return HashSet::from([normalised.into_iter().collect()]);
+    }
+    normalised
+        .windows(3)
+        .map(|trigram| trigram.iter().collect())
+        .collect()
 }
