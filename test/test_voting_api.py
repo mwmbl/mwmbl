@@ -72,7 +72,7 @@ def sample_vote_data():
         "url": "https://example.com/test-page",
         "query": "test search query",
         "title": "Test Page",
-        "description": "A test page description",
+        "extract": "A test page extract",
         "vote_type": "upvote",
     }
 
@@ -98,6 +98,61 @@ def test_vote_on_search_result_success(client, verified_user, access_token, samp
         user=verified_user, url=sample_vote_data["url"], query=sample_vote_data["query"]
     )
     assert vote.vote_type == "upvote"
+
+
+@pytest.mark.django_db
+def test_vote_stores_search_results_for_ltr(client, verified_user, access_token, sample_vote_data):
+    """Voting also stores the other results shown for the query, for LTR/eval use"""
+    vote_data = sample_vote_data.copy()
+    vote_data["search_results"] = [
+        {
+            "url": "https://example.com/test-page",
+            "title": "Test Page",
+            "extract": "A test page extract",
+            "source": "mwmbl",
+        },
+        {
+            "url": "https://example.com/other-page",
+            "title": "Other Page",
+            "extract": "Another extract",
+            "source": "wikipedia",
+        },
+    ]
+
+    response = client.post(
+        "/api/v1/platform/search-results/vote",
+        data=json.dumps(vote_data),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {access_token}",
+    )
+
+    assert response.status_code == 200
+
+    vote = SearchResultVote.objects.get(user=verified_user, url=vote_data["url"], query=vote_data["query"])
+    assert vote.search_results == vote_data["search_results"]
+
+
+@pytest.mark.django_db
+def test_vote_caps_search_results_at_ten(client, verified_user, access_token, sample_vote_data):
+    """Only the top ten results are kept, even if the client sends more"""
+    vote_data = sample_vote_data.copy()
+    vote_data["search_results"] = [
+        {"url": f"https://example.com/page{i}", "title": f"Page {i}", "extract": "", "source": "mwmbl"}
+        for i in range(15)
+    ]
+
+    response = client.post(
+        "/api/v1/platform/search-results/vote",
+        data=json.dumps(vote_data),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {access_token}",
+    )
+
+    assert response.status_code == 200
+
+    vote = SearchResultVote.objects.get(user=verified_user, url=vote_data["url"], query=vote_data["query"])
+    assert len(vote.search_results) == 10
+    assert vote.search_results == vote_data["search_results"][:10]
 
 
 @pytest.mark.django_db
@@ -316,21 +371,21 @@ def test_get_user_vote_history(client, verified_user, access_token):
             "query": "query1",
             "vote_type": "upvote",
             "title": "Page 1",
-            "description": "First page",
+            "extract": "First page",
         },
         {
             "url": "https://example.com/page2",
             "query": "query2",
             "vote_type": "downvote",
             "title": "Page 2",
-            "description": "Second page",
+            "extract": "Second page",
         },
         {
             "url": "https://example.com/page3",
             "query": "query3",
             "vote_type": "upvote",
             "title": "Page 3",
-            "description": "Third page",
+            "extract": "Third page",
         },
     ]
 
@@ -351,7 +406,7 @@ def test_get_user_vote_history(client, verified_user, access_token):
         assert vote["query"] == votes_data[2 - i]["query"]
         assert vote["vote_type"] == votes_data[2 - i]["vote_type"]
         assert vote["title"] == votes_data[2 - i]["title"]
-        assert vote["description"] == votes_data[2 - i]["description"]
+        assert vote["extract"] == votes_data[2 - i]["extract"]
 
 
 @pytest.mark.django_db

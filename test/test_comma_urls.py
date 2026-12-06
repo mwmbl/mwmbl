@@ -145,7 +145,7 @@ def test_voting_on_url_with_commas(client, verified_user, access_token):
         "url": url_with_comma,
         "query": query,
         "title": "Hello, World! program",
-        "description": "A Wikipedia article about the classic first program.",
+        "extract": "A Wikipedia article about the classic first program.",
         "vote_type": "upvote",
     }
 

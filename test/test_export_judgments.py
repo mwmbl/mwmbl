@@ -64,7 +64,18 @@ def test_export_writes_sanitized_records(tmp_path, user, flagger, curation):
         curation_type="curate_delete",
         curation={"delete_index": 0},
     )
-    SearchResultVote.objects.create(user=user, url="https://a.com", query="test query", vote_type="upvote")
+    SearchResultVote.objects.create(
+        user=user,
+        url="https://a.com",
+        query="test query",
+        vote_type="upvote",
+        title="Page A",
+        extract="An extract for page A",
+        search_results=[
+            {"url": "https://a.com", "title": "Page A", "extract": "An extract for page A", "source": "mwmbl"},
+            {"url": "https://b.com", "title": "Page B", "extract": "An extract for page B", "source": "wikipedia"},
+        ],
+    )
     DomainSubmission.objects.create(
         name="spammy.example.com",
         submitted_by=user,
@@ -101,6 +112,12 @@ def test_export_writes_sanitized_records(tmp_path, user, flagger, curation):
     [vote] = records["votes"]
     assert vote["vote_type"] == "upvote"
     assert vote["user"] == exported["user"]
+    assert vote["title"] == "Page A"
+    assert vote["extract"] == "An extract for page A"
+    assert vote["search_results"] == [
+        {"url": "https://a.com", "title": "Page A", "extract": "An extract for page A", "source": "mwmbl"},
+        {"url": "https://b.com", "title": "Page B", "extract": "An extract for page B", "source": "wikipedia"},
+    ]
 
     [domain] = records["domains"]
     assert domain["domain"] == "spammy.example.com"

@@ -431,9 +431,16 @@ class SearchResultVote(models.Model):
     timestamp = models.DateTimeField(auto_now_add=True)
 
     # We keep these because they are extremely useful for users to remember what they voted on.
-    # They also might change over time as the website itself changes.
+    # They also might change over time as the website itself changes. `extract` matches the
+    # name search results use for this (see `SearchResult.extract` in tinysearchengine/search.py).
     title = models.CharField(max_length=300, blank=True, default="")
-    description = models.CharField(max_length=300, blank=True, default="")
+    extract = models.CharField(max_length=300, blank=True, default="")
+
+    # The full set of results shown for this query when the vote was cast (up to the top ten),
+    # in display order, not just the one that got a vote - the same thing Curation keeps in
+    # `original_results` for its own query. Gives LTR training and evaluation the whole candidate
+    # list and ranking, with the vote as the relevance signal.
+    search_results = models.JSONField(default=list, blank=True)
 
     domain = models.CharField(max_length=300, blank=True)
 
