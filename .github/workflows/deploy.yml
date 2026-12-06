@@ -25,6 +25,8 @@ jobs:
   deploy:
     name: Deploy api.mwmbl.org
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # to look up main's head
     # The build also runs for pull requests, including those from a fork's main branch, which
     # the branches filter alone lets through. Deploy only successful builds of pushes to main.
     if: >-
@@ -50,6 +52,17 @@ jobs:
         env:
           SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
           IMAGE: ghcr.io/${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a full commit SHA: $SHA"; exit 1; }
+          # Builds on main run in parallel and finish in any order, so a build of an older
+          # commit can finish after a newer one's. Deploy only main's head: a newer commit's
+          # own build deploys it. A manual run deploys whatever it is given, to roll back.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            if [[ "$head" != "$SHA" ]]; then
+              echo "Skipping $SHA: main has moved on to $head, whose build deploys it."
+              exit 0
+            fi
+          fi
           ssh dokku@mwmbl.org "git:from-image api.mwmbl.org $IMAGE:sha-$SHA"
