@@ -2,33 +2,54 @@
 
 name: Deploy to Dokku
 
+# Deploys the image "Build and Push to GHCR" built for a push to main, rather than pushing
+# the source to Dokku to build on the server. The server-side build took ~13 minutes and
+# competed with the web workers for the server's memory.
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: ["Build and Push to GHCR"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: # Redeploy any commit's image, e.g. to roll back
+    inputs:
+      sha:
+        description: "Full commit SHA whose image to deploy (tagged sha-<SHA>)"
+        required: true
+
+# One deploy at a time, in order: a later deploy waits for the one in progress.
+concurrency:
+  group: deploy-api-mwmbl-org
+  cancel-in-progress: false
 
 jobs:
   deploy:
-    name: Deploy to Dokku
+    name: Deploy api.mwmbl.org
     runs-on: ubuntu-latest
+    # The build also runs for pull requests, including those from a fork's main branch, which
+    # the branches filter alone lets through. Deploy only successful builds of pushes to main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Don't do a shallow clone (which happens by default)
-
       - name: Set up SSH
-        uses: webfactory/ssh-agent@v0.8.0
+        uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
 
       - name: Add Dokku server to known_hosts
         run: |
           mkdir -p ~/.ssh
-          ssh-keyscan mwmbl.org >> ~/.ssh/known_hosts
+          ssh-keyscan -H mwmbl.org >> ~/.ssh/known_hosts
 
-      - name: Deploy api.mwmbl.org
+      # Dokku decides whether an image deploy changed anything by the image's name, so a
+      # moving tag like `main` is skipped once deployed. Each commit's sha- tag is a new name.
+      - name: Deploy the image
+        env:
+          SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+          IMAGE: ghcr.io/${{ github.repository }}
         run: |
-          git remote add dokku-api-mwmbl-org dokku@mwmbl.org:api.mwmbl.org
-          git push dokku-api-mwmbl-org main --force
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a full commit SHA: $SHA"; exit 1; }
+          ssh dokku@mwmbl.org "git:from-image api.mwmbl.org $IMAGE:sha-$SHA"
