@@ -17,10 +17,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # This helper action automatically generates tags like 'pr-12', 'beta', and 'sha-xxxx'
+      # Tags each image with its branch (`main`) or pull request (`pr-12`), and its commit
+      # (`sha-<full SHA>`), which the deploy workflows use.
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
+        env:
+          # A pull request's sha- tag names its head commit, the SHA people can see, rather
+          # than the merge commit GitHub builds it as.
+          DOCKER_METADATA_PR_HEAD_SHA: true
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |

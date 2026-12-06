@@ -2,14 +2,15 @@ name: Deploy Beta
 on:
   workflow_dispatch: # Manual button trigger
     inputs:
-      tag:
-        description: 'Image tag to deploy (e.g., beta, pr-42, or a commit SHA)'
-        required: true
-        default: 'beta'
+      sha:
+        description: "Full SHA of a commit on main or of a pull request's head (blank for main's head)"
+        required: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # to look up main's head
     steps:
       - name: Set up SSH Agent
         uses: webfactory/ssh-agent@v0.9.0
@@ -21,8 +22,16 @@ jobs:
           mkdir -p ~/.ssh
           ssh-keyscan -H mwmbl.org >> ~/.ssh/known_hosts
 
+      # Dokku skips an image deploy whose image name it has already deployed, so a moving tag
+      # like `main` or `pr-42` deploys once and never again. Each commit's sha- tag is a new name.
       - name: Deploy Beta via SSH
+        env:
+          SHA: ${{ inputs.sha }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Use the standard ssh command. 
-          # The agent will automatically provide the key.
-          ssh dokku@mwmbl.org "git:from-image beta.mwmbl.org ghcr.io/${{ github.repository }}:${{ github.event.inputs.tag }}"
+          if [[ -z "$SHA" ]]; then
+            SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          fi
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a full commit SHA: $SHA"; exit 1; }
+          ssh dokku@mwmbl.org "git:from-image beta.mwmbl.org $IMAGE:sha-$SHA"
