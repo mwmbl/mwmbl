@@ -1,0 +1,15 @@
+{
+  "healthchecks": {
+    "web": [
+      {
+        "type": "startup",
+        "name": "search answers",
+        "path": "/api/v1/search/?s=rydnik",
+        "initialDelay": 30,
+        "attempts": 20,
+        "wait": 10,
+        "timeout": 10
+      }
+    ]
+  }
+}
