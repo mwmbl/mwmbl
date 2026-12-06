@@ -8,7 +8,10 @@ Dumps three gzipped JSONL files plus a stats summary to an output directory:
   preference pairs.
 - ``user_curations.jsonl.gz`` one record per UserCuration action event (old
   interface): move/delete/add/validate with the result list at that point.
-- ``votes.jsonl.gz``         one record per SearchResultVote (query, url, ±).
+- ``votes.jsonl.gz``         one record per SearchResultVote (query, url, ±),
+  with the title/extract of the voted result and the rest of the top ten
+  results shown for that query, so LTR/eval have the full candidate list and
+  ranking behind each vote, not just the one result that got a signal.
 - ``domains.jsonl.gz``       one record per DomainSubmission: a human label at
   domain granularity (REJECTED/SPAM = junk domain, APPROVED = acceptable).
 - ``stats.json``             counts and distributions, also printed, so a
@@ -16,8 +19,8 @@ Dumps three gzipped JSONL files plus a stats summary to an output directory:
 
 Sanitization: user accounts are replaced by opaque per-export indices (stable
 across the three files so per-user noise filtering still works downstream), and
-result documents keep only url/title/extract/score/state — ``user_ids`` and
-``term`` are dropped.
+result documents keep only url/title/extract/score/state (or url/title/extract/source
+for a vote's `search_results`) — ``user_ids`` and ``term`` are dropped.
 """
 
 import gzip
@@ -32,6 +35,7 @@ from django.utils.dateparse import parse_date
 from mwmbl.models import Curation, DomainSubmission, FlagCuration, SearchResultVote, UserCuration
 
 DOCUMENT_FIELDS = ("url", "title", "extract", "score", "state")
+VOTE_RESULT_FIELDS = ("url", "title", "extract", "source")
 
 
 def sanitize_results(results) -> list[dict]:
@@ -39,6 +43,13 @@ def sanitize_results(results) -> list[dict]:
     if not isinstance(results, list):
         return []
     return [{field: doc.get(field) for field in DOCUMENT_FIELDS} for doc in results if isinstance(doc, dict)]
+
+
+def sanitize_vote_results(results) -> list[dict]:
+    """Keep only the fields of a vote's `search_results` safe and useful for training."""
+    if not isinstance(results, list):
+        return []
+    return [{field: doc.get(field) for field in VOTE_RESULT_FIELDS} for doc in results if isinstance(doc, dict)]
 
 
 def query_from_results_url(url: str) -> str | None:
@@ -223,7 +234,10 @@ class Command(BaseCommand):
                 "timestamp": vote.timestamp.isoformat() if vote.timestamp else None,
                 "query": vote.query,
                 "url": vote.url,
+                "title": vote.title,
+                "extract": vote.extract,
                 "vote_type": vote.vote_type,
+                "search_results": sanitize_vote_results(vote.search_results),
             }
             if writer:
                 writer.write(json.dumps(record) + "\n")

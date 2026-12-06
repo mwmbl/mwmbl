@@ -141,7 +141,13 @@ def test_voting_on_url_with_commas(client, verified_user, access_token):
     url_with_comma = 'https://en.wikipedia.org/wiki/"Hello,_World!"_program'
     query = "hello world"
 
-    vote_data = {"url": url_with_comma, "query": query, "vote_type": "upvote"}
+    vote_data = {
+        "url": url_with_comma,
+        "query": query,
+        "title": "Hello, World! program",
+        "extract": "A Wikipedia article about the classic first program.",
+        "vote_type": "upvote",
+    }
 
     # Test voting
     response = client.post(

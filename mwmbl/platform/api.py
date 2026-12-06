@@ -120,6 +120,9 @@ logger = logging.getLogger(__name__)
 
 router = Router(tags=["Platform"])
 
+# How many results from a query's display order get stored alongside a vote, for LTR/eval.
+MAX_STORED_SEARCH_RESULTS = 10
+
 
 def _refuse_email_like_username(username: str) -> None:
     # Usernames are public - on leaderboards and in upload paths - so an email address there
@@ -765,11 +768,20 @@ def vote_on_search_result(request, vote_request: VoteRequest):
     if vote_request.vote_type not in SearchResultVote.VOTE_TYPES:
         raise InvalidRequest("Invalid vote type. Must be 'upvote' or 'downvote'.", status=400)
 
+    # Capped here too, not just trusted from the client, so a vote can never store more than
+    # the top ten results LTR/eval actually want.
+    search_results = [item.model_dump() for item in vote_request.search_results[:MAX_STORED_SEARCH_RESULTS]]
+
     vote, created = SearchResultVote.objects.update_or_create(
         user=request.user,
         url=vote_request.url,
         query=vote_request.query,
-        defaults={"vote_type": vote_request.vote_type},
+        defaults={
+            "vote_type": vote_request.vote_type,
+            "title": vote_request.title,
+            "extract": vote_request.extract,
+            "search_results": search_results,
+        },
     )
 
     action = "created" if created else "updated"

@@ -570,11 +570,38 @@ class ModerationHistory(Schema):
     count: int
 
 
+class VoteSearchResultItem(Schema):
+    """One result from the set shown for a query, captured alongside a vote for LTR/eval use."""
+
+    url: str = Field(description="The URL of this result", example="https://example.com/article")
+    title: str = Field(description="The title of this result", example="Mwmbl Search Engine")
+    extract: str = Field(description="The extract/snippet shown for this result", example="An example extract.")
+    source: str = Field(
+        description="Where this result originated, e.g. `mwmbl`, `wikipedia`, `google`, `user`", example="mwmbl"
+    )
+
+
 class VoteRequest(Schema):
     """Request schema for voting on search results."""
 
     url: str = Field(description="The URL of the search result being voted on", example="https://example.com/article")
     query: str = Field(description="The search query that returned this result", example="python tutorial")
+    title: str = Field(
+        description="The title of the page voted on at the time the user voted", example="Mwmbl Search Engine"
+    )
+    extract: str = Field(
+        description="The extract of the page voted on at the time the user voted",
+        example="This is an example extract.",
+    )
+    search_results: list[VoteSearchResultItem] = Field(
+        default=[],
+        description=(
+            "The full set of results shown for this query at the time of the vote (up to the "
+            "top ten), in display order. Stored for LTR training and evaluation, which need the "
+            "whole candidate list and ranking, not just the result that got a vote."
+        ),
+    )
+
     vote_type: Literal["upvote", "downvote"] = Field(
         description="Type of vote - either 'upvote' for positive feedback or 'downvote' for negative feedback",
         example="upvote",
@@ -629,6 +656,11 @@ class UserVoteHistory(Schema):
         description="The URL of the search result that was voted on", example="https://example.com/article"
     )
     query: str = Field(description="The search query that returned this result", example="python tutorial")
+    title: str = Field(description="The title of the page at the time the user voted", example="Mwmbl Search Engine")
+    extract: str = Field(
+        description="The extract of the page at the time the user voted",
+        example="This is an example extract.",
+    )
     vote_type: Literal["upvote", "downvote"] = Field(description="The type of vote cast by the user", example="upvote")
     timestamp: datetime = Field(description="When the vote was cast", example="2024-01-15T10:30:00Z")
 

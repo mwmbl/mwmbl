@@ -425,13 +425,23 @@ class SearchResultVote(models.Model):
     }
 
     user = models.ForeignKey(MwmblUser, on_delete=models.CASCADE)
-    url = models.URLField(max_length=500)  # The URL of the search result
-    query = models.CharField(max_length=300)  # The search query context
+    url = models.URLField(max_length=500)
+    query = models.CharField(max_length=300)
     vote_type = models.CharField(max_length=10, choices=[(k, v) for k, v in VOTE_TYPES.items()])
     timestamp = models.DateTimeField(auto_now_add=True)
-    # The host the URL belongs to, derived on save. Denormalised because the moderation queue
-    # rolls votes up per domain, and it orders and paginates thousands of pending domains on
-    # the result - which has to happen in the database, and cannot parse a URLField there.
+
+    # We keep these because they are extremely useful for users to remember what they voted on.
+    # They also might change over time as the website itself changes. `extract` matches the
+    # name search results use for this (see `SearchResult.extract` in tinysearchengine/search.py).
+    title = models.CharField(max_length=300, blank=True, default="")
+    extract = models.CharField(max_length=300, blank=True, default="")
+
+    # The full set of results shown for this query when the vote was cast (up to the top ten),
+    # in display order, not just the one that got a vote - the same thing Curation keeps in
+    # `original_results` for its own query. Gives LTR training and evaluation the whole candidate
+    # list and ranking, with the vote as the relevance signal.
+    search_results = models.JSONField(default=list, blank=True)
+
     domain = models.CharField(max_length=300, blank=True)
 
     def save(self, *args, **kwargs):
@@ -439,12 +449,10 @@ class SearchResultVote(models.Model):
         super().save(*args, **kwargs)
 
     class Meta:
-        unique_together = ["user", "url", "query"]  # One vote per user per result per query
+        unique_together = ["user", "url", "query"]
         indexes = [
             models.Index(fields=["url", "query"]),
             models.Index(fields=["timestamp"]),
-            # The per-domain rollup the moderation queue reads: count this domain's upvotes,
-            # count its downvotes. See mwmbl.moderation.suggest.annotate_votes.
             models.Index(fields=["domain", "vote_type"]),
         ]
 
