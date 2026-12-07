@@ -68,7 +68,11 @@ ADD nginx.conf.sigil /app
 COPY manage.py /app
 # The development index, which beta serves - see settings_beta.
 COPY devdata/index-v2.tinysearch /app/devdata/
-# ADD app.json /app
+# Dokku reads app.json (cron, healthchecks, predeploy) from the image when it deploys one
+# with git:from-image, as production and beta both do. Beta reads app.beta.json instead
+# (`dokku app-json:set beta.mwmbl.org appjson-path app.beta.json`), which has no crons:
+# beta must not upload Staan copies or dump its development index.
+COPY app.json app.beta.json /app/
 
 # Set up a volume where the data will live
 VOLUME ["/data"]
