@@ -27,13 +27,16 @@ classification runs in a background task and never on a request.
 - `record_blocks` stores a classifier's verdicts as BlockedUrls without touching any URL
   that already has one, so an overridden block is never re-created.
 
-## PR 2: Classify what is indexed, in the background
+## PR 2: Classify what is indexed, in the background (Done)
 **Estimated added lines:** ~300
 **Files:** mwmbl/indexer/classify_queue.py, mwmbl/indexer/index_batches.py, mwmbl/background.py, mwmbl/apps.py, mwmbl/settings_common.py, test/test_classify_queue.py
 
 Indexing queues the documents it writes on a Redis set, as retrieval queues documents for
-the purge. A repeating task drains it, classifies each batch, records the blocks, removes
-the blocked documents from the index and schedules a snapshot rebuild.
+the purge. A repeating task drains it and classifies each batch. A submitted document is
+only what its submitter claims, so the server fetches each flagged page itself (a capped
+number per run, deferring the rest) and only a page whose fetched copy is flagged too is
+removed from the index and blocked: a forged submission must not be able to take someone
+else's page out of search. Pages a moderator has decided about are not fetched.
 
 - Queueing never raises and never touches a search or `/results` response.
 - A blocked page is gone from the index after the next run, and from every other copy's
