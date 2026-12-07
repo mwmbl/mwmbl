@@ -28,4 +28,8 @@ def url_block_key(url: str) -> str:
 
 
 def url_hash_input(url: str) -> str:
-    return URL_HASH_PREFIX + url_block_key(url)
+    return key_hash_input(url_block_key(url))
+
+
+def key_hash_input(key: str) -> str:
+    return URL_HASH_PREFIX + key
