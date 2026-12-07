@@ -37,6 +37,7 @@ from mwmbl.crawler.stats import MwmblStats, StatsManager
 from mwmbl.crawler.version import parse_release_version
 from mwmbl.crawler_errors import record_crawler_error
 from mwmbl.devices import HOSTNAME_MAX_LENGTH, get_device_results_since, record_device, record_device_results
+from mwmbl.indexer.blacklist_snapshot import get_published_blocked_url_hashes
 from mwmbl.indexer.index_batches import index_documents
 from mwmbl.models import ApiKey, Device
 from mwmbl.settings import (
@@ -195,6 +196,23 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         from mwmbl.curated_domains import get_curated_domains
 
         return CuratedDomainsResponse(domains=[CuratedDomain(name=d) for d in sorted(get_curated_domains())])
+
+    class BlockedUrlsResponse(Schema):
+        hashes: list[str]
+
+    @r.get(
+        "/blocked-urls",
+        summary="Get the pages blocked from crawling and indexing",
+        description=(
+            "Retrieve the pages that a moderator or the page classifier has blocked, as sorted 64-bit hashes in hex. "
+            "A URL's hash is the first 64 bits of MurmurHash3 x64_128 (seed 0) of `url:` followed by its key: the "
+            "URL without its fragment, or for a Wikimedia Commons file, the canonical URL of its file page. "
+            "Crawlers should neither fetch nor index a URL whose hash is listed. "
+            "Results are cached server-side for 5 minutes."
+        ),
+    )
+    def get_blocked_urls_endpoint(request) -> BlockedUrlsResponse:
+        return BlockedUrlsResponse(hashes=get_published_blocked_url_hashes())
 
     @r.post(
         "/results",
