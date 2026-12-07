@@ -1,13 +1,13 @@
 use chrono::Utc;
 use dom_query::Document;
 use itertools::Itertools;
-use kreuzberg::{ExtractionConfig, OutputFormat, core::mime, extract_bytes};
 use rand::seq::IndexedRandom;
 use readabilityrs::ReadabilityOptions;
 #[cfg(feature = "servo")]
 use std::str::FromStr;
-use std::{cmp::max, collections::HashSet, panic};
+use std::{cmp::max, collections::HashSet};
 use tokio::task::spawn_blocking;
+use xberg::{ExtractInput, ExtractionConfig, OutputFormat, core::mime, extract};
 
 #[cfg(feature = "servo")]
 use crate::constants::READ_TIMEOUT;
@@ -210,8 +210,11 @@ async fn fetch_default(
         let mut config = ExtractionConfig::default();
         config.output_format = OutputFormat::Html;
         config.use_cache = false;
-        let result = extract_bytes(&data, &mime, &config).await?;
-        return Ok((result.content, status, resolved_url));
+        let result = extract(ExtractInput::from_bytes(data, &mime, None), &config).await?;
+        let Some(result) = result.results.first() else {
+            bail!("Failed to extract non-html content");
+        };
+        return Ok((result.content.clone(), status, resolved_url));
     }
     bail!("Robots.txt unallowed or missing on resolved domain");
 }
@@ -312,33 +315,22 @@ pub async fn crawl(
     }
 
     let owned_url = url.clone();
-    let crawl_result = match spawn_blocking(move || {
-        panic::catch_unwind(move || sanitize(&html, resolved_url, status, timestamp, owned_url))
-    })
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => {
-            return (
-                claimed_url,
-                CrawlResult::AbortError {
-                    timestamp,
-                    url,
-                    _err: anyhow::anyhow!("Caught panic"),
-                },
-            );
-        }
-        Err(err) => {
-            return (
-                claimed_url,
-                CrawlResult::AbortError {
-                    timestamp,
-                    url,
-                    _err: err.into(),
-                },
-            );
-        }
-    };
+    let crawl_result =
+        match spawn_blocking(move || sanitize(&html, resolved_url, status, timestamp, owned_url))
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    claimed_url,
+                    CrawlResult::AbortError {
+                        timestamp,
+                        url,
+                        _err: err.into(),
+                    },
+                );
+            }
+        };
 
     (claimed_url, crawl_result)
 }
@@ -632,6 +624,8 @@ mod tests {
             RobotCache::new(),
             client(),
             &no_blacklist(),
+            #[cfg(feature = "servo")]
+            "servo-user-agent".to_owned(),
         )
         .await;
 
@@ -657,6 +651,8 @@ mod tests {
             RobotCache::new(),
             client(),
             &no_blacklist(),
+            #[cfg(feature = "servo")]
+            "servo-user-agent".to_owned(),
         )
         .await;
         assert!(
@@ -678,6 +674,8 @@ mod tests {
             RobotCache::new(),
             client(),
             &no_blacklist(),
+            #[cfg(feature = "servo")]
+            "servo-user-agent".to_owned(),
         )
         .await;
         assert!(
@@ -699,6 +697,8 @@ mod tests {
             RobotCache::new(),
             client(),
             &no_blacklist(),
+            #[cfg(feature = "servo")]
+            "servo-user-agent".to_owned(),
         )
         .await;
         let CrawlResult::NoResponseTextError { status, .. } = result else {
@@ -715,6 +715,8 @@ mod tests {
             RobotCache::new(),
             client(),
             &no_blacklist(),
+            #[cfg(feature = "servo")]
+            "servo-user-agent".to_owned(),
         )
         .await;
         assert!(
