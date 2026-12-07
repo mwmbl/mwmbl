@@ -59,6 +59,16 @@ def run_seed_crawls():
         sleep(TASK_QUEUE_RESTART_SECONDS)
 
 
+def post_fork(arbiter, worker):
+    """Runs in each gunicorn worker as it starts.
+
+    A worker inherits multiprocessing's record of the master's children, and its exit
+    handler terminates the daemon ones: without this, any worker exiting would stop the
+    task queue and the seed crawls.
+    """
+    multiprocessing.process._children.clear()  # ty: ignore[unresolved-attribute]
+
+
 def run():
     django.setup()
 
@@ -114,6 +124,7 @@ def run():
                 self.cfg.set("worker_class", "uvicorn.workers.UvicornWorker")
                 self.cfg.set("loglevel", "warning")
                 self.cfg.set("timeout", 120)
+                self.cfg.set("post_fork", post_fork)
 
             def load(self):
                 from mwmbl.asgi import application

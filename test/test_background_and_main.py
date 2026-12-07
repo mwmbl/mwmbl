@@ -3,6 +3,10 @@ The long-running loops and process entry points in mwmbl.background and mwmbl.ma
 they restart on, what they run, and how the server app is assembled.
 """
 
+import multiprocessing
+import multiprocessing.util
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -173,5 +177,23 @@ def test_the_server_app_starts_helper_processes_only_when_asked(
 
     assert gunicorn_settings["bind"] == "0.0.0.0:5000"
     assert gunicorn_settings["worker_class"] == "uvicorn.workers.UvicornWorker"
+    assert gunicorn_settings["post_fork"] is main.post_fork
     expected_processes = 2 if run_background_tasks else 0
     assert context.Process.return_value.start.call_count == expected_processes
+
+
+def test_a_gunicorn_worker_exiting_leaves_the_masters_daemons_running():
+    daemon = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(60,), daemon=True)
+    daemon.start()
+
+    worker_pid = os.fork()
+    if worker_pid == 0:
+        main.post_fork(None, None)
+        # What a worker's interpreter runs as it exits.
+        multiprocessing.util._exit_function()
+        os._exit(0)
+    os.waitpid(worker_pid, 0)
+
+    assert daemon.is_alive()
+    daemon.terminate()
+    daemon.join()
