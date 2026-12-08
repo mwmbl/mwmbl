@@ -1,8 +1,7 @@
 # Mwmbl crawler
 
-The crawler volunteers run to build Mwmbl's index. It crawls the web, keeps a local index of
-what it finds, and submits the results worth having to the Mwmbl API, which merges them into
-the main index. Run it with the `docker-compose.yml` at the root of the repository; the image
+The crawler volunteers run to build Mwmbl's index. It crawls the web and submits each page it
+crawls to the Mwmbl API, which indexes it into the main index. Run it with the `docker-compose.yml` at the root of the repository; the image
 is `mwmbl/crawler:stable` and is built by `Dockerfile.crawler`.
 
 ## Configuration
@@ -22,14 +21,13 @@ Optional:
 - `CRAWL_MAX_TASKS` (default 64) - pages fetched at once.
 - `CRAWL_THREADS` (default 32) - threads running the crawl.
 - `BLOCKING_THREADS` (default 8) - threads parsing pages.
-- `INDEX_THREADS` (default 2) - threads reading and writing the local index, each owning a
-  share of its pages.
 - `SUBMIT_MAX_TASKS` (default 16) - batches of results submitted at once.
 - `CRAWL_DELAY_SECONDS` (default 0) - seconds between starting one fetch and the next, with
   10% random fuzz.
 
-Data lives in `~/.mwmbl`: the local index (`crawl-index.tinysearch`, about 400MB), the bloom
-filter of URLs seen and domain links (`crawl-bloom`) and the device name.
+Data lives in `~/.mwmbl`: the bloom filter of URLs seen and domain links (`crawl-bloom`) and
+the device name. Earlier versions kept a local index there too (`crawl-index.tinysearch`,
+about 400MB), which the crawler deletes on startup.
 
 ## Politeness
 
@@ -54,14 +52,14 @@ checked is the one connected to. The API in `MWMBL_REMOTE_SERVER` is exempt. The
 
 ## What it submits
 
-Every 100 pages crawled, the crawler indexes them locally, and for the 100 terms with the most
-new documents it submits what its index holds for each term that is not already from the main
-index (`POST /api/v1/crawler/results`). The server answers with the main index's results for
-those terms, which the crawler merges into its own index, marked as synced, so they are not
-submitted back.
+Every 500 pages crawled, the crawler submits them, each page once
+(`POST /api/v1/crawler/results`). Up to 2,000 pages wait to be submitted; when more are
+crawled than can be sent, the oldest are dropped and the count is logged. A server that
+answers 503 is given a minute's rest and then sent the same pages again; one that answers 426
+is given an hour, for an updater to replace the crawler.
 
-The request and response formats are pinned in `fixtures/`, which both the crawler's tests and
-the server's (`test/test_rust_crawler_contract.py`) check.
+The request format is pinned in `fixtures/`, which both the crawler's tests and the
+server's (`test/test_rust_crawler_contract.py`) check.
 
 ## Development
 
@@ -70,8 +68,7 @@ make rust-core   # fmt, clippy and the tests of this crate and mwmbl_core
 ```
 
 The tests crawl a local HTTP server only. `.github/workflows/crawler-smoke.yml` builds the
-image and runs it against the live web and a stand-in API until it has submitted and synced a
-batch.
+image and runs it against the live web and a stand-in API until it has submitted a batch.
 
 ## Releases
 

@@ -1,9 +1,8 @@
 """A stand-in for the Mwmbl API, for the crawler smoke run (.github/workflows/crawler-smoke.yml).
 
 Serves the endpoints the crawler calls, checks the first batch of results it submits has the
-shape the real API takes, and answers with a curated result for one of its terms, so the run
-also covers the crawler reading the response and merging it into its index. It exits once
-it has answered, non-zero if the batch was malformed.
+shape the real API takes and asks for no new items, and accepts it. It exits once it has
+answered, non-zero if the batch was malformed.
 
 Standard library only, so the workflow can run it with the runner's python3.
 """
@@ -15,14 +14,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 PORT = int(sys.argv[1])
 RESULT_FIELDS = {"url", "title", "extract", "score", "term", "state", "last_crawled"}
 REQUEST_FIELDS = {"results", "crawler_version", "device_name", "include_new_items"}
-# A document as the API's new_items carries it: curated, so state is an integer.
-CURATED_STATE = 7
 
 
 def check_results(body: dict) -> list[str]:
     problems = []
     if set(body) != REQUEST_FIELDS:
         problems.append(f"request fields {sorted(body)}")
+    if body.get("include_new_items") is not False:
+        problems.append(f"include_new_items {body.get('include_new_items')}")
     if not body.get("results"):
         problems.append("no results")
     for result in body.get("results", []):
@@ -59,19 +58,7 @@ class Handler(BaseHTTPRequestHandler):
         # .get, so a batch without results is reported as malformed rather than raising
         # before the exit code is set, which would leave the workflow to time out instead.
         results = body.get("results", [])
-        terms = [result["term"] for result in results if result.get("term")]
-        new_item = {
-            "title": "Smoke test",
-            "url": "https://example.com/smoke",
-            "extract": "A curated result from the smoke test's stand-in API.",
-            "score": 1.0,
-            "term": terms[0] if terms else None,
-            "state": CURATED_STATE,
-            "user_ids": None,
-            "last_crawled": None,
-            "source": None,
-        }
-        self._send_json({"status": "ok", "url": None, "new_items": [new_item]})
+        self._send_json({"status": "ok", "url": None})
         print(f"Received {len(results)} results from crawler {body.get('crawler_version')}", flush=True)
         for problem in problems:
             print(f"::error::Malformed results: {problem}", flush=True)

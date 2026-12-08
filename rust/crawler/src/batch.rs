@@ -50,30 +50,16 @@ impl SendResults {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct PostResultsResponse {
-    status: String,
-    url: Option<String>,
-    new_items: Option<Vec<Document>>,
-}
-
-impl PostResultsResponse {
-    pub fn new_items(&self) -> Option<&Vec<Document>> {
-        self.new_items.as_ref()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use mwmbl_core::indexer::{Document, DocumentState};
     use serde_json::Value;
 
-    use super::{PostResultsResponse, SendResult, SendResults};
+    use super::{SendResult, SendResults};
 
-    // The server's side of these is test/test_rust_crawler_contract.py, which checks the
-    // same files against the API's schemas.
+    // The server's side of this is test/test_rust_crawler_contract.py, which checks the
+    // same file against the API's schema.
     const REQUEST: &str = include_str!("../fixtures/results_request.json");
-    const RESPONSE: &str = include_str!("../fixtures/results_response.json");
 
     #[test]
     fn results_are_sent_in_the_shape_the_server_takes() {
@@ -98,14 +84,5 @@ mod tests {
         let sent = serde_json::to_value(&results).unwrap();
         let expected: Value = serde_json::from_str(REQUEST).unwrap();
         assert_eq!(sent, expected);
-    }
-
-    #[test]
-    fn the_server_response_is_read_with_its_curated_states() {
-        let response: PostResultsResponse = serde_json::from_str(RESPONSE).unwrap();
-        let new_items = response.new_items().unwrap();
-        assert_eq!(new_items.len(), 1);
-        assert_eq!(new_items[0].state(), Some(&DocumentState::OrganicApproved));
-        assert_eq!(new_items[0].user_ids(), Some(&vec![3, 5]));
     }
 }

@@ -7,8 +7,8 @@ name: Crawler smoke
 #
 # The crawler runs against a stand-in for the Mwmbl API (.github/scripts/crawler_smoke_server.py),
 # so nothing reaches the production index: it crawls the web until it submits its first
-# batch, the stand-in checks the batch and answers with a curated result, and the run passes
-# once the crawler has merged that answer into its index. The crawler never exits by itself,
+# batch, the stand-in checks the batch and accepts it, and the run passes once the crawler
+# has logged the batch as sent. The crawler never exits by itself,
 # so the run is bounded by time instead.
 #
 # The schedule matters as much as the pull request trigger: the bullseye expiry broke the
@@ -56,7 +56,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Crawl until the first batch is submitted and synced
+      - name: Crawl until the first batch is submitted
         run: |
           python3 .github/scripts/crawler_smoke_server.py 8765 > stand-in.log 2>&1 &
           docker run -d --name crawler --network host \
@@ -80,6 +80,6 @@ jobs:
             exit 1
           fi
           if [ "$synced" != true ]; then
-            echo "::error::The crawler did not submit and sync a batch within ten minutes"
+            echo "::error::The crawler did not submit a batch within ten minutes"
             exit 1
           fi

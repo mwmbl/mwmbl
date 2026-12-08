@@ -1,5 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
+use anyhow::Context;
 use rand::Rng;
 use tokio::{
     fs::File,
@@ -14,10 +18,32 @@ fn data_path(home: &Path) -> PathBuf {
     path
 }
 
-pub fn index_path(home: &Path) -> PathBuf {
+fn index_path(home: &Path) -> PathBuf {
     let mut path = data_path(home);
     path.push(INDEX_NAME);
     path
+}
+
+/// Deletes the local index earlier versions kept, which is no longer used.
+///
+/// # Errors
+///
+/// Fails if the index is there but can't be deleted.
+pub fn remove_old_index(home: &Path) -> anyhow::Result<()> {
+    let path = index_path(home);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            println!(
+                "Deleted the local index at {}, no longer used.",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("Could not delete the old index {}", path.display()))
+        }
+    }
 }
 
 pub fn bloom_path(home: &Path) -> PathBuf {
@@ -73,8 +99,19 @@ pub async fn healthcheck(home: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{data_path, get_device_name, healthcheck, index_path};
+    use super::{data_path, get_device_name, healthcheck, index_path, remove_old_index};
     use crate::{constants::HEALTH_FILE_NAME, test_support::scratch_home};
+
+    #[test]
+    fn the_old_index_is_deleted_and_its_absence_is_fine() {
+        let home = scratch_home("old-index");
+        std::fs::create_dir_all(data_path(&home)).unwrap();
+        std::fs::write(index_path(&home), b"index").unwrap();
+
+        remove_old_index(&home).unwrap();
+        assert!(!index_path(&home).exists());
+        remove_old_index(&home).unwrap();
+    }
 
     #[tokio::test]
     async fn a_stale_health_file_is_brought_up_to_date() {

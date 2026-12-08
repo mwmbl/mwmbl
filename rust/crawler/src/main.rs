@@ -28,11 +28,9 @@ mod url_queue;
 
 use std::path::PathBuf;
 
+use crate::{crawler::Crawler, path_creation::remove_old_index};
 use anyhow::Ok;
 use clap::{Args, Parser};
-use mwmbl_core::indexer::create_index;
-
-use crate::{constants::NUM_PAGES, crawler::Crawler, path_creation::index_path};
 
 #[derive(Debug, Parser)] // requires `derive` feature
 #[command(name = "crawler")]
@@ -80,9 +78,6 @@ pub struct CrawlerParams {
     /// maximum amount of simultaneous crawling task that can run at any point.
     #[arg(env = "CRAWL_MAX_TASKS", long, default_value = "16")]
     max_crawl_task: usize,
-    /// number of threads that read and write the local index, each owning a share of its pages.
-    #[arg(env = "INDEX_THREADS", long, default_value = "2")]
-    index_threads: usize,
     /// user home directory, used to derive data path
     #[arg(env = "HOME", long)]
     home: PathBuf,
@@ -100,7 +95,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn tokio_main(args: Cli) -> anyhow::Result<()> {
-    create_index(&index_path(&args.crawler_params.home), NUM_PAGES, false)?;
+    remove_old_index(&args.crawler_params.home)?;
 
     let mut crawler = Crawler::new(args.crawler_params).await?;
     crawler.run().await?;

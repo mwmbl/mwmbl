@@ -1,14 +1,11 @@
 use anyhow::bail;
-use mwmbl_core::{
-    blacklist_providers::BlacklistProvider,
-    indexer::{Document, DocumentState, IndexMode, TinyIndex},
-};
+use mwmbl_core::{blacklist_providers::BlacklistProvider, indexer::Document};
 use rand::RngExt;
 use reqwest::{Client, header, redirect::Policy};
 use serde_json::Value;
 use std::{
-    cmp::{Reverse, max, min},
-    collections::{HashMap, VecDeque},
+    cmp::{max, min},
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -23,14 +20,14 @@ use tokio::{
 
 use crate::{
     CrawlerParams,
-    batch::{PostResultsResponse, SendResult, SendResults},
+    batch::{SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
         API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
-        SEND_TIMEOUT, SUBMIT_BATCH_SIZE, SUBMIT_TOP_N, UPGRADE_REQUIRED_WAIT,
+        SEND_TIMEOUT, SERVER_UNAVAILABLE_WAIT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
-    path_creation::{get_device_name, healthcheck, index_path},
+    path_creation::{get_device_name, healthcheck},
     retrieve::{CrawlResult, crawl},
     robots::RobotCache,
     ssrf::PublicAddressResolver,
@@ -50,15 +47,24 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     to_submit: Arc<RwLock<VecDeque<Document>>>,
     submit_paused_until: Arc<RwLock<Option<Instant>>>,
     count: Arc<AtomicUsize>,
-    index: TinyIndex,
+    dropped: Arc<AtomicUsize>,
     device_name: String,
 }
 
 #[derive(Debug)]
 enum Submission {
-    Accepted(PostResultsResponse),
+    Accepted,
     /// The server's explanation of why it wants a newer crawler.
     UpgradeRequired(String),
+    /// The server can't index results for now, and asks for them again later.
+    Unavailable,
+}
+
+/// Drops the oldest documents beyond `MAX_SUBMIT_QUEUE_SIZE`, returning how many it dropped.
+fn drop_oldest(queue: &mut VecDeque<Document>) -> usize {
+    let excess = queue.len().saturating_sub(MAX_SUBMIT_QUEUE_SIZE);
+    queue.drain(..excess);
+    excess
 }
 
 async fn post_results(
@@ -79,13 +85,13 @@ async fn post_results(
     if code == 426 {
         return Ok(Submission::UpgradeRequired(response.text().await?));
     }
-    let Ok(response) = response.error_for_status() else {
+    if code == 503 {
+        return Ok(Submission::Unavailable);
+    }
+    if response.error_for_status().is_err() {
         bail!("Error in sending result, error code: {code}");
-    };
-    let Ok(response) = response.json::<PostResultsResponse>().await else {
-        bail!("Error in parsing PostResultsResponse");
-    };
-    Ok(Submission::Accepted(response))
+    }
+    Ok(Submission::Accepted)
 }
 
 impl Crawler {
@@ -95,8 +101,6 @@ impl Crawler {
         let blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
         let domainlinkdb = BloomDatabase::new(&params.home).await?;
-        let index_path = index_path(&params.home);
-        let index = TinyIndex::from_file(&index_path, IndexMode::WRITE, params.index_threads)?;
         let device_name = get_device_name(&params.home, params.device_name.clone()).await;
 
         Ok(Crawler {
@@ -109,9 +113,9 @@ impl Crawler {
             params: Arc::new(params),
             domainlinkdb,
             count: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicUsize::new(0)),
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
-            index,
             device_name,
         })
     }
@@ -134,7 +138,7 @@ impl Crawler {
         let client = self.get_client()?;
         let start = Instant::now();
 
-        self.index().await?;
+        self.submit_results().await?;
 
         loop {
             let permit = self.crawl_semaphore.clone().acquire_owned().await?;
@@ -147,6 +151,7 @@ impl Crawler {
             let db = self.domainlinkdb.clone();
             let to_submit = self.to_submit.clone();
             let count = self.count.clone();
+            let dropped = self.dropped.clone();
 
             spawn(async move {
                 let url = url_queue.get_url().await;
@@ -192,9 +197,7 @@ impl Crawler {
                         result.url.as_str(),
                     );
                     lock.push_back(result.to_document());
-                    if lock.len() > MAX_SUBMIT_QUEUE_SIZE {
-                        lock.pop_front();
-                    }
+                    dropped.fetch_add(drop_oldest(&mut lock), Ordering::SeqCst);
                     drop(lock);
                 }
             });
@@ -224,22 +227,28 @@ impl Crawler {
         format!("{API_PRODUCT} ({identity})")
     }
 
-    pub async fn index(&self) -> anyhow::Result<()> {
+    pub async fn submit_results(&self) -> anyhow::Result<()> {
         let clone = self.clone();
         let semaphore = self.submit_semaphore.clone();
         let to_submit = self.to_submit.clone();
         let submit_paused_until = self.submit_paused_until.clone();
+        let dropped = self.dropped.clone();
 
         let client = clone.get_send_client().await?;
         spawn(async move {
             loop {
+                let dropped = dropped.swap(0, Ordering::SeqCst);
+                if dropped > 0 {
+                    eprintln!("The submission queue is full: dropped the oldest {dropped} pages.");
+                }
                 // Documents keep queueing (up to MAX_SUBMIT_QUEUE_SIZE) while paused, so the
                 // newest are sent once the pause is over rather than drained into rejections.
+                // The pause is slept in steps so pages dropped meanwhile are reported.
                 let paused_until = *submit_paused_until.read().await;
                 if let Some(paused_until) = paused_until
                     && paused_until > Instant::now()
                 {
-                    sleep_until(paused_until).await;
+                    sleep_until(min(paused_until, Instant::now() + SERVER_UNAVAILABLE_WAIT)).await;
                     continue;
                 }
                 let mut lock = to_submit.write().await;
@@ -248,15 +257,15 @@ impl Crawler {
                     drop(lock);
 
                     let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                        eprintln!("Could not aquire permit for indexing");
+                        eprintln!("Could not aquire permit for submitting");
                         continue;
                     };
                     let clone = clone.clone();
                     let client = client.clone();
                     spawn(async move {
                         println!("Sending results.");
-                        if let Err(err) = clone.index_batch(docs, client).await {
-                            eprintln!("Error during indexing : {err}");
+                        if let Err(err) = clone.submit_batch(docs, client).await {
+                            eprintln!("Error during submission : {err}");
                         }
                         drop(permit);
                     });
@@ -269,74 +278,57 @@ impl Crawler {
         Ok(())
     }
 
-    async fn index_batch(&self, docs: Vec<Document>, client: Client) -> anyhow::Result<()> {
-        let indexed_documents = self.index.index_documents(docs, &self.blacklist).await?;
-
-        let mut term_new_doc_count: Vec<(&String, &usize)> =
-            indexed_documents.new_page_doc_counts().iter().collect();
-        term_new_doc_count.sort_by_key(|v| Reverse(v.1));
-
-        let mut terms: Vec<String> = Vec::new();
-        let mut result_items: Vec<SendResult> = Vec::new();
-
-        for (term, _) in term_new_doc_count.into_iter().take(SUBMIT_TOP_N) {
-            let Ok(docs) = self.index.retrieve(term).await else {
-                continue;
-            };
-            let mut items: Vec<SendResult> = docs
-                .into_iter()
-                .filter_map(|doc| {
-                    if matches!(doc.state(), Some(DocumentState::SyncedWithMainIndex)) {
-                        None
-                    } else {
-                        Some(SendResult::new(&doc))
-                    }
-                })
-                .collect();
-
-            terms.push(term.to_owned());
-            result_items.append(&mut items);
-        }
-
+    async fn submit_batch(&self, docs: Vec<Document>, client: Client) -> anyhow::Result<()> {
         let results = SendResults::new(
-            result_items,
+            docs.iter().map(SendResult::new).collect(),
             Some(env!("CARGO_PKG_VERSION").to_owned()),
             Some(self.device_name.clone()),
-            Some(true),
+            Some(false),
         );
-        let response = match post_results(&client, &self.params.remote_server, &results).await? {
-            Submission::Accepted(response) => response,
+        match post_results(&client, &self.params.remote_server, &results).await? {
+            Submission::Accepted => {}
             Submission::UpgradeRequired(message) => {
                 // Waiting gives an external updater (compose timer, systemd timer) time to
                 // replace this crawler, where retrying every batch would hammer the server.
-                *self.submit_paused_until.write().await =
-                    Some(Instant::now() + UPGRADE_REQUIRED_WAIT);
+                self.pause_submission(UPGRADE_REQUIRED_WAIT).await;
                 bail!(
                     "The server requires a newer crawler: {message} Pausing submission for {} \
                      seconds instead of sending results the server would reject.",
                     UPGRADE_REQUIRED_WAIT.as_secs()
                 );
             }
-        };
-        let Some(new_items) = response.new_items() else {
-            bail!("Missing new_items from reponse");
-        };
-
-        for term in terms {
-            let page_index = self.index.get_key_page_index(&term);
-            let new_term_remote_items: Vec<Document> = new_items
-                .iter()
-                .filter(|doc| doc.term() == Some(&term))
-                .cloned()
-                .collect();
-            let pagedocs = HashMap::from([(page_index, new_term_remote_items)]);
-            self.index.index_pages(pagedocs, Some(&term)).await?;
+            Submission::Unavailable => {
+                self.pause_submission(SERVER_UNAVAILABLE_WAIT).await;
+                self.requeue(docs).await;
+                bail!(
+                    "The server can't index results for now. Pausing submission for {} seconds \
+                     and sending these results again after.",
+                    SERVER_UNAVAILABLE_WAIT.as_secs()
+                );
+            }
         }
         if healthcheck(&self.params.home).await.is_err() {
             eprintln!("Failed to update healthfile");
         }
         println!("Results sendt.");
         Ok(())
+    }
+
+    /// Pauses submission for `wait`, unless it is already paused for longer.
+    async fn pause_submission(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut paused_until = self.submit_paused_until.write().await;
+        *paused_until = Some(paused_until.map_or(until, |paused| max(paused, until)));
+    }
+
+    /// Puts documents the server didn't take back at the front of the queue, as its oldest.
+    async fn requeue(&self, docs: Vec<Document>) {
+        let mut queue = self.to_submit.write().await;
+        for doc in docs.into_iter().rev() {
+            queue.push_front(doc);
+        }
+        self.dropped
+            .fetch_add(drop_oldest(&mut queue), Ordering::SeqCst);
     }
 
     async fn get_send_client(&self) -> anyhow::Result<reqwest::Client> {
@@ -398,11 +390,65 @@ impl Crawler {
 
 #[cfg(test)]
 mod tests {
-    use super::{Crawler, Submission, post_results};
+    use std::collections::VecDeque;
+
+    use mwmbl_core::indexer::Document;
+
+    use super::{Crawler, Submission, drop_oldest, post_results};
     use crate::{
         batch::SendResults,
+        constants::MAX_SUBMIT_QUEUE_SIZE,
         test_support::{TestServer, client, text},
     };
+
+    fn document(url: &str) -> Document {
+        Document::new(
+            "A page".to_owned(),
+            url.to_owned(),
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_service_unavailable_response_asks_for_the_results_again_later() {
+        let server = TestServer::start(vec![(
+            "/api/v1/crawler/results",
+            text(
+                503,
+                "The index is unavailable; submit the results again later.",
+            ),
+        )])
+        .await;
+        let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
+        let results = SendResults::new(Vec::new(), None, None, Some(false));
+
+        let submission = post_results(&client(), &remote_server, &results)
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(submission, Submission::Unavailable),
+            "{submission:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_its_oldest_documents_and_counts_them() {
+        let mut queue: VecDeque<Document> = (0..MAX_SUBMIT_QUEUE_SIZE + 3)
+            .map(|i| document(&format!("https://example.com/{i}")))
+            .collect();
+
+        assert_eq!(drop_oldest(&mut queue), 3);
+        assert_eq!(queue.len(), MAX_SUBMIT_QUEUE_SIZE);
+        assert_eq!(queue.front().unwrap().url(), "https://example.com/3");
+        assert_eq!(drop_oldest(&mut queue), 0);
+    }
 
     #[tokio::test]
     async fn an_upgrade_required_response_is_reported_with_the_servers_message() {
