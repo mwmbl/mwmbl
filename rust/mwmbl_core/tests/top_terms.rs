@@ -120,3 +120,75 @@ fn term_hashes_are_stable() {
     assert_eq!(term_hash("rust"), 0x48f4_cd76_f75c_3646);
     assert_eq!(term_hash("of the"), 0x1ec7_9b3c_1d81_58fb);
 }
+
+#[test]
+fn a_table_survives_a_round_trip_through_bytes() {
+    let idf = table(&[("rust", 2.5), ("of the", 0.1), ("tokio", 13.37)], 17.0);
+
+    let loaded = TermIdf::from_bytes(&idf.to_bytes().unwrap()).unwrap();
+
+    assert_eq!(loaded, idf);
+    assert_eq!(loaded.len(), 3);
+    for (term, expected) in [
+        ("rust", 2.5),
+        ("of the", 0.1),
+        ("tokio", 13.37),
+        ("x", 17.0),
+    ] {
+        assert!(
+            (loaded.idf(term) - expected).abs() <= 0.5 / 1024.0,
+            "{term}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_table_does_not_load() {
+    let bytes = table(&[("rust", 2.5), ("tokio", 3.0)], 17.0)
+        .to_bytes()
+        .unwrap();
+    let damaged = |damage: &dyn Fn(&mut Vec<u8>)| {
+        let mut damaged = bytes.clone();
+        damage(&mut damaged);
+        damaged
+    };
+    let cases = [
+        ("magic", damaged(&|bytes| bytes[0] = b'X')),
+        ("version", damaged(&|bytes| bytes[8] = 2)),
+        ("padding", damaged(&|bytes| bytes[14] = 1)),
+        (
+            "truncated",
+            damaged(&|bytes| bytes.truncate(bytes.len() - 1)),
+        ),
+        ("one byte extra", damaged(&|bytes| bytes.push(0))),
+        (
+            "count of u64::MAX",
+            damaged(&|bytes| bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes())),
+        ),
+        ("unsorted", damaged(&|bytes| bytes[24..40].rotate_left(8))),
+        (
+            "equal hashes",
+            damaged(&|bytes| bytes.copy_within(24..32, 32)),
+        ),
+        ("empty", Vec::new()),
+    ];
+
+    for (case, bytes) in cases {
+        assert!(TermIdf::from_bytes(&bytes).is_err(), "{case}");
+    }
+}
+
+#[test]
+fn loading_checks_the_length_before_reading_the_table() {
+    let path = std::env::temp_dir().join(format!("mwmbl_term_idf_{}.bin", std::process::id()));
+    let mut bytes = table(&[("rust", 2.5)], 17.0).to_bytes().unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(TermIdf::load(&path).is_ok());
+    bytes.extend_from_slice(&[0; 4096]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let loaded = TermIdf::load(&path);
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(loaded.is_err());
+}
