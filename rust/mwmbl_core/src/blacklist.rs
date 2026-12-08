@@ -58,5 +58,21 @@ pub fn domain_and_parents(domain: &str) -> Vec<String> {
 
 #[must_use]
 pub fn domain_no_www(domain: &str) -> String {
-    domain.strip_prefix("domain").unwrap_or(domain).to_string()
+    domain.strip_prefix("www.").unwrap_or(domain).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::domain_no_www;
+
+    #[test]
+    fn only_a_leading_www_label_is_stripped() {
+        assert_eq!(domain_no_www("www.example.com"), "example.com");
+        assert_eq!(domain_no_www("example.com"), "example.com");
+        assert_eq!(domain_no_www("wwwexample.com"), "wwwexample.com");
+        assert_eq!(
+            domain_no_www("blog.www.example.com"),
+            "blog.www.example.com"
+        );
+    }
 }
