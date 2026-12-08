@@ -1,14 +1,10 @@
 use anyhow::bail;
-use mwmbl_core::{
-    blacklist_providers::BlacklistProvider,
-    indexer::{Document, DocumentState, IndexMode, TinyIndex},
-};
-use rand::RngExt;
+use mwmbl_core::blacklist_providers::BlacklistProvider;
 use reqwest::{Client, header, redirect::Policy};
 use serde_json::Value;
 use std::{
-    cmp::{Reverse, max, min},
-    collections::{HashMap, VecDeque},
+    cmp::{max, min},
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -27,10 +23,10 @@ use crate::{
     bloomdb::BloomDatabase,
     constants::{
         API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
-        SEND_TIMEOUT, SUBMIT_BATCH_SIZE, SUBMIT_TOP_N, UPGRADE_REQUIRED_WAIT,
+        SEND_TIMEOUT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
-    path_creation::{get_device_name, healthcheck, index_path},
+    path_creation::{get_device_name, healthcheck},
     retrieve::{CrawlResult, crawl},
     robots::RobotCache,
     ssrf::PublicAddressResolver,
@@ -47,10 +43,9 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     domainlinkdb: Arc<BloomDatabase>,
     crawl_semaphore: Arc<Semaphore>,
     submit_semaphore: Arc<Semaphore>,
-    to_submit: Arc<RwLock<VecDeque<Document>>>,
+    to_submit: Arc<RwLock<VecDeque<SendResult>>>,
     submit_paused_until: Arc<RwLock<Option<Instant>>>,
     count: Arc<AtomicUsize>,
-    index: TinyIndex,
     device_name: String,
 }
 
@@ -95,8 +90,6 @@ impl Crawler {
         let blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
         let domainlinkdb = BloomDatabase::new(&params.home).await?;
-        let index_path = index_path(&params.home);
-        let index = TinyIndex::from_file(&index_path, IndexMode::WRITE, params.index_threads)?;
         let device_name = get_device_name(&params.home, params.device_name.clone()).await;
 
         Ok(Crawler {
@@ -111,7 +104,6 @@ impl Crawler {
             count: Arc::new(AtomicUsize::new(0)),
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
-            index,
             device_name,
         })
     }
@@ -133,10 +125,12 @@ impl Crawler {
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let client = self.get_client()?;
         let start = Instant::now();
+        let delay = Duration::from_secs_f32(self.params.crawl_delay_seconds);
 
-        self.index().await?;
+        self.send_to_remote().await?;
 
         loop {
+            let loop_start = Instant::now();
             let permit = self.crawl_semaphore.clone().acquire_owned().await?;
             let cache = self.robots_cache.clone();
             let crawl_client = client.clone();
@@ -191,19 +185,15 @@ impl Crawler {
                         lock.len(),
                         result.url.as_str(),
                     );
-                    lock.push_back(result.to_document());
+                    lock.push_back(result.to_send_result());
                     if lock.len() > MAX_SUBMIT_QUEUE_SIZE {
                         lock.pop_front();
                     }
                     drop(lock);
                 }
             });
-
-            if self.params.crawl_delay_seconds > 0.0 {
-                let random_time = rand::rng().random_range(
-                    0.9 * self.params.crawl_delay_seconds..1.1 * self.params.crawl_delay_seconds,
-                );
-                sleep(Duration::from_secs_f32(random_time)).await;
+            if let Some(delay_left) = delay.checked_sub(loop_start.elapsed()) {
+                sleep(delay_left).await;
             }
         }
     }
@@ -224,7 +214,7 @@ impl Crawler {
         format!("{API_PRODUCT} ({identity})")
     }
 
-    pub async fn index(&self) -> anyhow::Result<()> {
+    pub async fn send_to_remote(&self) -> anyhow::Result<()> {
         let clone = self.clone();
         let semaphore = self.submit_semaphore.clone();
         let to_submit = self.to_submit.clone();
@@ -244,7 +234,7 @@ impl Crawler {
                 }
                 let mut lock = to_submit.write().await;
                 if lock.len() >= SUBMIT_BATCH_SIZE {
-                    let docs: Vec<Document> = lock.drain(0..SUBMIT_BATCH_SIZE).collect();
+                    let docs: Vec<SendResult> = lock.drain(0..SUBMIT_BATCH_SIZE).collect();
                     drop(lock);
 
                     let Ok(permit) = semaphore.clone().acquire_owned().await else {
@@ -255,7 +245,7 @@ impl Crawler {
                     let client = client.clone();
                     spawn(async move {
                         println!("Sending results.");
-                        if let Err(err) = clone.index_batch(docs, client).await {
+                        if let Err(err) = clone.send_to_remote_batch(docs, client).await {
                             eprintln!("Error during indexing : {err}");
                         }
                         drop(permit);
@@ -269,42 +259,18 @@ impl Crawler {
         Ok(())
     }
 
-    async fn index_batch(&self, docs: Vec<Document>, client: Client) -> anyhow::Result<()> {
-        let indexed_documents = self.index.index_documents(docs, &self.blacklist).await?;
-
-        let mut term_new_doc_count: Vec<(&String, &usize)> =
-            indexed_documents.new_page_doc_counts().iter().collect();
-        term_new_doc_count.sort_by_key(|v| Reverse(v.1));
-
-        let mut terms: Vec<String> = Vec::new();
-        let mut result_items: Vec<SendResult> = Vec::new();
-
-        for (term, _) in term_new_doc_count.into_iter().take(SUBMIT_TOP_N) {
-            let Ok(docs) = self.index.retrieve(term).await else {
-                continue;
-            };
-            let mut items: Vec<SendResult> = docs
-                .into_iter()
-                .filter_map(|doc| {
-                    if matches!(doc.state(), Some(DocumentState::SyncedWithMainIndex)) {
-                        None
-                    } else {
-                        Some(SendResult::new(&doc))
-                    }
-                })
-                .collect();
-
-            terms.push(term.to_owned());
-            result_items.append(&mut items);
-        }
-
+    async fn send_to_remote_batch(
+        &self,
+        docs: Vec<SendResult>,
+        client: Client,
+    ) -> anyhow::Result<()> {
         let results = SendResults::new(
-            result_items,
+            docs,
             Some(env!("CARGO_PKG_VERSION").to_owned()),
             Some(self.device_name.clone()),
             Some(true),
         );
-        let response = match post_results(&client, &self.params.remote_server, &results).await? {
+        let _ = match post_results(&client, &self.params.remote_server, &results).await? {
             Submission::Accepted(response) => response,
             Submission::UpgradeRequired(message) => {
                 // Waiting gives an external updater (compose timer, systemd timer) time to
@@ -318,20 +284,6 @@ impl Crawler {
                 );
             }
         };
-        let Some(new_items) = response.new_items() else {
-            bail!("Missing new_items from reponse");
-        };
-
-        for term in terms {
-            let page_index = self.index.get_key_page_index(&term);
-            let new_term_remote_items: Vec<Document> = new_items
-                .iter()
-                .filter(|doc| doc.term() == Some(&term))
-                .cloned()
-                .collect();
-            let pagedocs = HashMap::from([(page_index, new_term_remote_items)]);
-            self.index.index_pages(pagedocs, Some(&term)).await?;
-        }
         if healthcheck(&self.params.home).await.is_err() {
             eprintln!("Failed to update healthfile");
         }
@@ -412,7 +364,7 @@ mod tests {
         )])
         .await;
         let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
-        let results = SendResults::new(Vec::new(), None, None, Some(true));
+        let results = SendResults::new(Vec::new(), None, None, Some(false));
 
         let submission = post_results(&client(), &remote_server, &results)
             .await

@@ -3,10 +3,8 @@ use std::{cmp::Reverse, sync::LazyLock, time::Duration};
 use mwmbl_core::hn_top_domains_filtered::DOMAINS;
 use ordered_float::OrderedFloat;
 
-pub static INDEX_NAME: &str = "crawl-index.tinysearch";
 pub static BLOOM_NAME: &str = "crawl-bloom-v2";
 pub static HEALTH_FILE_NAME: &str = "indexing.health";
-pub static NUM_PAGES: usize = 100_000;
 pub static DATA_DIR: &str = ".mwmbl";
 
 pub static PROJECT_URL: &str = "https://github.com/mwmbl/mwmbl";
@@ -60,7 +58,6 @@ pub static SCORE_TIME_CONSTANT: Duration = Duration::from_hours(24 * 30 * 10);
 
 pub static NUM_URLS_TAKENS: usize = 50;
 
-pub static SUBMIT_BATCH_SIZE: usize = 500;
-pub static SUBMIT_TOP_N: usize = 50;
+pub static SUBMIT_BATCH_SIZE: usize = 50;
 pub static MAX_SUBMIT_QUEUE_SIZE: usize = 2000;
 pub static DEVICE_NAME_FILE: &str = "device-name";
