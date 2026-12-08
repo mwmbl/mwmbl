@@ -56,9 +56,10 @@ pub fn domain_and_parents(domain: &str) -> Vec<String> {
     res
 }
 
+/// The domain without a leading `www.` label.
 #[must_use]
-pub fn domain_no_www(domain: &str) -> String {
-    domain.strip_prefix("www.").unwrap_or(domain).to_owned()
+pub fn domain_no_www(domain: &str) -> &str {
+    domain.strip_prefix("www.").unwrap_or(domain)
 }
 
 #[cfg(test)]
