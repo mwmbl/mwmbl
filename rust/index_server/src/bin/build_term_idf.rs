@@ -35,7 +35,10 @@ use index_server::term_idf::TermCounts;
 struct Cli {
     /// Where to write the table
     output: PathBuf,
-    /// Count one URL in this many
+    /// Count one URL in this many. Counting takes memory in proportion to the URLs
+    /// counted: about 3.5 GB at 1 in 50 over production's index, and five times that at 1 in
+    /// 10. The sample also sets the IDF of terms left out of the table, ln(URLs counted /
+    /// min count), so it changes which terms are chosen, not just how precisely.
     #[arg(long, default_value_t = 50)]
     sample_one_in: u64,
     /// Keep the terms in at least this many of the URLs counted
@@ -54,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         counts.num_terms()
     );
     let table = counts.into_table(cli.min_count)?;
-    let bytes = table.to_bytes();
+    let bytes = table.to_bytes()?;
     std::fs::write(&cli.output, &bytes)
         .with_context(|| format!("Could not write {}", cli.output.display()))?;
     eprintln!(
