@@ -98,6 +98,7 @@ appropriate:
  - Holistic review that answers these questions:
    - Does it move the project goals forward?
    - Is it consistent with our values?
+ - Rust style review (Rust code only): is the style spec in rust/AGENTS.md respected?
  
 Fix and push changes for any issues that can be fixed straightforwardly, and
 raise other issues with the user.
