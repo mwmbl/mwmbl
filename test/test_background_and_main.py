@@ -179,6 +179,8 @@ def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_a
         settings.INDEX_SERVER_SOCKET,
         f"{settings.DATA_PATH}/{settings.INDEX_NAME}",
         settings.INDEX_SERVER_THREADS,
+        settings.INDEX_TERM_IDF_PATH,
+        settings.INDEX_NUM_TERMS,
     )
     gunicorn_settings["on_exit"](None)
     index_server.return_value.stop.assert_called_once_with(settings.INDEX_SERVER_STOP_SECONDS)
