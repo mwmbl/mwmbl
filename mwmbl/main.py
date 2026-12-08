@@ -82,6 +82,12 @@ def run_gunicorn(on_exit: Callable[[object], None]):
             self.cfg.set("on_exit", on_exit)
 
         def load(self):
+            # Runs in each worker after the fork. Django imports the URLconf lazily, on the
+            # first request, and that import builds the search stack (mwmbl.search_setup):
+            # the index, the ranking models and the blacklist snapshot. Workers are recycled
+            # every few thousand requests, so import it here, before the worker accepts
+            # connections, rather than make a user's request wait for it.
+            from mwmbl import urls  # noqa: F401
             from mwmbl.asgi import application
 
             return application

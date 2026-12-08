@@ -235,7 +235,7 @@ WEB_WORKERS = int(os.environ.get("WEB_WORKERS", "9"))
 # finishing what it is serving first. The jitter spreads the restarts out, so the workers
 # that start together don't all restart at the same moment.
 WEB_WORKER_MAX_REQUESTS = 2000
-WEB_WORKER_MAX_REQUESTS_JITTER = 200
+WEB_WORKER_MAX_REQUESTS_JITTER = 500
 # The secret the dump cron sends to read the index's pages through the web app (see
 # mwmbl.indexer.dump). The cron runs in another container, which can't reach the index
 # server's socket. Unset, nothing can read them.
