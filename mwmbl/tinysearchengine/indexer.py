@@ -362,10 +362,12 @@ class TinyIndex(Generic[T]):
         pay a syscall per retrieve on the hot path, and a torn read costs a reader only one
         query's results for one term, which the next read fixes.
 
-        If the lock cannot be taken, carry on without one. Every indexing path here - batch
-        indexing, curation, POST /crawler/results, copy_index, purge - ran with no lock at
-        all before this existed, so turning a failure to lock into a hard failure of all of
-        them would be a much worse regression than the race it is guarding. An errno that
+        Only the external cache writes pages from Python now: the index server is the only
+        writer of the main index, and takes no page locks of its own (see rust/mwmbl_core).
+
+        If the lock cannot be taken, carry on without one. Every Python writer ran with no
+        lock at all before this existed, so turning a failure to lock into a hard failure
+        would be a much worse regression than the race it is guarding. An errno that
         means this environment does not support the lock at all latches
         _page_locking_supported off, so the warning is said once rather than per page;
         anything else is treated as a one-off and locking is tried again next time.

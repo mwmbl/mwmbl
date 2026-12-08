@@ -128,10 +128,3 @@ def request_cache(expire_after: Optional[timedelta] = None) -> CachedSession:
     staleness it can live with.
     """
     return CachedSession(expire_after=expire_after, backend="filesystem", cache_name=settings.REQUEST_CACHE_PATH)
-
-
-def float_or_none(s: str) -> Optional[float]:
-    try:
-        return float(s)
-    except ValueError:
-        return None

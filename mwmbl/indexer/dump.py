@@ -8,13 +8,14 @@ it once the upload has finished records its size and SHA-256. An object with no 
 is an upload that did not finish.
 
 The file is written to in place all the time, and a page caught half-written will never
-decode again, so it is read in chunks under a shared lock on each chunk's byte range.
-Writers take an exclusive lock on the page they change (TinyIndex.page), so every page in
-the dump is one that some writer actually stored. Pages are independent, so consistency
-across the file is not needed.
+decode again. So the pages are not read from the file but fetched from the web app's
+/dumps/pages endpoint, a chunk at a time. It has the index server read each page with its
+owner thread, after any write to it queued before, so no page is torn. The dump runs in a
+container of its own, which can't reach the index server's socket, hence the endpoint. A
+chunk that fails, as it will while a deploy replaces the web container, is retried. Pages
+are independent, so consistency across the file is not needed.
 """
 
-import fcntl
 import hashlib
 import json
 import math
@@ -25,19 +26,28 @@ from logging import getLogger
 from pathlib import Path
 
 import boto3
+import httpx
 import zstandard
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, IncompleteReadError
 from django.core.cache import cache
 
-from mwmbl.tinysearchengine.indexer import METADATA_SIZE, Document, TinyIndex, _set_page_lock
+from mwmbl.tinysearchengine.indexer import METADATA_SIZE, Document, TinyIndex
 
 logger = getLogger(__name__)
 
-# Small, because writers to any page in a chunk wait while it is read: 256 KB is one quick
-# pread, even at the low I/O priority the cron runs at.
-PAGES_PER_CHUNK = 64
+# 1 MB a request. The index server's owner threads take a request's page reads in turn with
+# the writes sent to them, so a write can wait behind a whole request's reads, and on a cold
+# 400 GB file those go to disk. Kept small so that wait stays short. The reads are the
+# server's, at its I/O priority: the dump's ionice covers only its own container.
+PAGES_PER_REQUEST = 256
+# A request that fails is retried, backing off to READ_MAX_RETRY_SECONDS, for long enough
+# to outlast a deploy replacing the web container. A refusal (4xx) is not retried.
+READ_ATTEMPTS = 10
+READ_RETRY_SECONDS = 2
+READ_MAX_RETRY_SECONDS = 60
+READ_TIMEOUT_SECONDS = 60
 # S3 allows at most 10,000 parts in a multipart upload. The part size is chosen from the
 # file size so a full index stays well inside that, with headroom for an index that grows.
 MAX_PARTS = 9000
@@ -81,36 +91,86 @@ def dump_settings_from_environment(client_config: Config = TRANSFER_CLIENT_CONFI
     return client, os.environ["MWMBL_DUMP_BUCKET"]
 
 
-class LockedIndexReader:
-    """A file-like view of the index, read a chunk at a time under a shared page lock.
+def pages_source_from_environment() -> "IndexPagesSource":
+    """Where the dump reads the index's pages: the web app at MWMBL_DUMP_SOURCE_URL, with
+    the token its /dumps/pages endpoint checks."""
+    http = httpx.Client(
+        base_url=os.environ["MWMBL_DUMP_SOURCE_URL"],
+        headers={"Authorization": f"Bearer {os.environ['MWMBL_DUMP_READ_TOKEN']}"},
+        timeout=READ_TIMEOUT_SECONDS,
+    )
+    return IndexPagesSource(http)
 
-    It also hashes what it reads, so the manifest describes exactly the bytes uploaded.
-    """
 
-    def __init__(self, index_path: Path):
+class ShortRead(Exception):
+    """The endpoint answered with fewer bytes than the pages asked for."""
+
+
+def _retryable(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.is_server_error
+    return True
+
+
+class IndexPagesSource:
+    """Reads runs of the index's pages from the web app's /dumps/pages endpoint."""
+
+    def __init__(self, http: httpx.Client):
+        self._http = http
+
+    def read_pages(self, start_page: int, num_pages: int, page_size: int) -> bytes:
+        params = {"start": start_page, "count": num_pages}
+        attempt = 1
+        backoff = READ_RETRY_SECONDS
+        while True:
+            try:
+                return self._get(params, num_pages * page_size)
+            except (httpx.HTTPError, ShortRead) as e:
+                if attempt == READ_ATTEMPTS or not _retryable(e):
+                    raise
+                logger.warning(f"Reading {num_pages} pages from {start_page} failed ({e!r}); retrying")
+            time.sleep(backoff)
+            attempt += 1
+            backoff = min(backoff * 2, READ_MAX_RETRY_SECONDS)
+
+    def _get(self, params: dict[str, int], expected_size: int) -> bytes:
+        response = self._http.get("/api/v1/search/dumps/pages", params=params)
+        response.raise_for_status()
+        if len(response.content) != expected_size:
+            raise ShortRead(f"Got {len(response.content)} bytes of pages, expected {expected_size}")
+        return response.content
+
+
+class ServedIndexReader:
+    """A file-like view of the index, its pages read through `pages` (see the module
+    docstring). It also hashes what it reads, so the manifest describes exactly the bytes
+    uploaded."""
+
+    def __init__(self, index_path: Path, pages: IndexPagesSource):
         index = TinyIndex(item_factory=Document, index_path=index_path)
         self.page_size = index.page_size
         self.num_pages = index.num_pages
         self.size = METADATA_SIZE + self.num_pages * self.page_size
         self.sha256 = hashlib.sha256()
-        self._file = open(index_path, "rb")
-        self._position = 0
+        # The metadata is written once, when the index is created, so it is read from the file.
+        with open(index_path, "rb") as index_file:
+            self._metadata = index_file.read(METADATA_SIZE)
+        self._pages = pages
+        self._next_page = 0
         self._chunk = b""
         self._chunk_offset = 0
 
-    def close(self):
-        self._file.close()
-
     def read(self, size: int = -1) -> bytes:
-        # zstd asks for ~128 KB at a time out of 4 MB chunks, so slice the chunk at an
+        # zstd asks for ~128 KB at a time out of 1 MB chunks, so slice the chunk at an
         # offset rather than re-copying what is left of it on every read.
         parts = []
         remaining = self.size if size < 0 else size
         while remaining > 0:
             if self._chunk_offset == len(self._chunk):
-                if self._position == self.size:
+                chunk = self._read_next_chunk()
+                if chunk is None:
                     break
-                self._chunk = self._read_next_chunk()
+                self._chunk = chunk
                 self._chunk_offset = 0
             part = self._chunk[self._chunk_offset : self._chunk_offset + remaining]
             self._chunk_offset += len(part)
@@ -118,41 +178,34 @@ class LockedIndexReader:
             parts.append(part)
         return b"".join(parts)
 
-    def _read_next_chunk(self) -> bytes:
-        # The metadata is written once, when the index is created, and has no lock of its own.
-        if self._position == 0:
-            chunk = os.pread(self._file.fileno(), METADATA_SIZE, 0)
+    def _read_next_chunk(self) -> bytes | None:
+        if self._metadata is not None:
+            chunk = self._metadata
+            self._metadata = None
+        elif self._next_page == self.num_pages:
+            return None
         else:
-            length = min(PAGES_PER_CHUNK * self.page_size, self.size - self._position)
-            fileno = self._file.fileno()
-            _set_page_lock(fileno, fcntl.F_RDLCK, self._position, length)
-            try:
-                chunk = os.pread(fileno, length, self._position)
-            finally:
-                _set_page_lock(fileno, fcntl.F_UNLCK, self._position, length)
-        if len(chunk) == 0:
-            raise EOFError(f"The index ended at {self._position} bytes, but its metadata says {self.size}")
-        self._position += len(chunk)
+            num_pages = min(PAGES_PER_REQUEST, self.num_pages - self._next_page)
+            chunk = self._pages.read_pages(self._next_page, num_pages, self.page_size)
+            self._next_page += num_pages
         self.sha256.update(chunk)
         return chunk
 
 
-def dump_index(client, bucket: str, index_path: Path) -> str:
-    """Upload a full dump of the index, returning the key of the dump object."""
+def dump_index(client, bucket: str, index_path: Path, pages: IndexPagesSource) -> str:
+    """Upload a full dump of the index, its pages read through `pages`, returning the key of
+    the dump object."""
     started = datetime.now(timezone.utc)
     key = f"{DUMPS_PREFIX}{index_path.name}/full/{started:%Y-%m-%dT%H%M%SZ}.zst"
-    reader = LockedIndexReader(index_path)
+    reader = ServedIndexReader(index_path, pages)
     part_size = max(MIN_PART_SIZE, math.ceil(reader.size / MAX_PARTS))
     transfer_config = TransferConfig(multipart_chunksize=part_size, max_concurrency=UPLOAD_CONCURRENCY)
     # A source that cannot seek is buffered a part at a time, ten parts by default - 640 MB
     # on the host serving search. One more than are in flight keeps the uploads busy.
     transfer_config.max_in_memory_upload_chunks = UPLOAD_CONCURRENCY + 1
     logger.info(f"Dumping {reader.size} bytes of {index_path} to {key} in parts of {part_size} bytes")
-    try:
-        compressed = zstandard.ZstdCompressor(level=ZSTD_LEVEL).stream_reader(reader)
-        client.upload_fileobj(compressed, bucket, key, Config=transfer_config)
-    finally:
-        reader.close()
+    compressed = zstandard.ZstdCompressor(level=ZSTD_LEVEL).stream_reader(reader)
+    client.upload_fileobj(compressed, bucket, key, Config=transfer_config)
 
     manifest = {
         "index_name": index_path.name,

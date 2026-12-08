@@ -31,9 +31,9 @@ def test_the_purge_task_records_what_it_removed():
     with (
         patch("mwmbl.background.drain_purge_queue", return_value=queued),
         patch("mwmbl.background.get_snapshot_blacklist"),
-        patch("mwmbl.background.TinyIndex"),
+        patch("mwmbl.background.client_for"),
         patch("mwmbl.background.queue_size", return_value=0),
-        patch("mwmbl.background.purge_documents", return_value={"bad.test": 2, "worse.test": 3}),
+        patch("mwmbl.background.purge_documents", return_value=5),
         patch("mwmbl.background.stats_manager", StatsManager(redis)),
     ):
         from mwmbl.background import purge_blacklisted_from_queue

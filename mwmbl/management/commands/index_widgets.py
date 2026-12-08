@@ -9,10 +9,12 @@ A spec whose page URL has placeholders (the weather ones) is indexed once per pl
 `--places cities15000.txt countryInfo.txt` (GeoNames, see mwmbl.widgets.places). A plain run leaves the place
 documents alone, and their keys are remembered apart from the others'; `--places` syncs them again and
 `--no-places` removes them all.
+
+It writes through the app's index server, whose socket is local to the web container, so run it there
+(`dokku enter <app> web python manage.py index_widgets`), not in a one-off `dokku run` container.
 """
 
 import json
-from collections import defaultdict
 from collections.abc import Callable, Sequence
 from logging import getLogger
 from pathlib import Path
@@ -23,7 +25,8 @@ from django_redis import get_redis_connection
 
 from mwmbl.crawler.retrieve import RobotsUnavailable, robots_allowed
 from mwmbl.indexer.index_batches import index_widget_documents
-from mwmbl.tinysearchengine.indexer import Document, DocumentSource, TinyIndex
+from mwmbl.indexer.index_client import IndexClient, client_for
+from mwmbl.tinysearchengine.indexer import Document, DocumentSource
 from mwmbl.widgets.keys import storage_key
 from mwmbl.widgets.places import Place, place_documents, read_countries, read_places
 from mwmbl.widgets.spec import WidgetSpec, load_specs, placeholders
@@ -62,29 +65,25 @@ def site_allows_mwmbl(spec: WidgetSpec, redis) -> bool:
         return False
 
 
-def remove_stale_widgets(index: TinyIndex, keys: set[str], wanted: set[tuple[str, str]]):
+def remove_stale_widgets(client: IndexClient, keys: set[str], wanted: set[tuple[str, str]]):
     """Delete the widget documents under these keys whose (key, URL) is not wanted.
 
-    Only widget documents are touched, never a crawled document that shares the page. It does not go through
-    purge_blacklisted.purge_documents, which removes by URL on the pages a document's text hashes to, and a
-    widget is not stored there, while a crawled page might have the same URL.
+    It reads the widget documents under the keys and removes each unwanted one by its key and
+    URL. A crawled document filed under the key is left alone unless it has the widget's URL
+    and no term: the server removes a URL from every document a term retrieves, and a
+    document with no term belongs to every term on its page. It does not go through
+    purge_blacklisted.purge_documents, which removes a URL under the terms of its text, and a
+    widget is not filed under those, while a crawled page might have the same URL.
     """
-    keys_by_page = defaultdict(set)
-    for key in keys:
-        keys_by_page[index.get_key_page_index(key)].add(key)
-    for page_index, page_keys in keys_by_page.items():
-        with index.page(page_index) as page:
-            kept = [
-                document
-                for document in page.documents
-                if not (
-                    document.source == DocumentSource.WIDGET
-                    and document.term in page_keys
-                    and (document.term, document.url) not in wanted
-                )
-            ]
-            if len(kept) < len(page.documents):
-                page.store(kept)
+    retrieved = client.retrieve(sorted(keys))
+    stale = [
+        (key, document.url)
+        for key, documents in retrieved.items()
+        for document in documents
+        if document.source == DocumentSource.WIDGET and document.term == key and (key, document.url) not in wanted
+    ]
+    if stale:
+        client.remove(stale)
 
 
 def sync_widgets(
@@ -110,8 +109,7 @@ def sync_widgets(
     allowed_specs = [spec for spec in specs if allowed(spec)]
     wanted = [document for spec in allowed_specs for document in documents_by_spec[spec.name]]
     previous_keys |= {document.term for document in documents}
-    with TinyIndex(Document, index_path, "w") as index:
-        remove_stale_widgets(index, previous_keys, {(document.term, document.url) for document in wanted})
+    remove_stale_widgets(client_for(index_path), previous_keys, {(document.term, document.url) for document in wanted})
     index_widget_documents([(document, document.term) for document in wanted], index_path)
     return {document.term for document in wanted}
 

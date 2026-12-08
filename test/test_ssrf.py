@@ -1,13 +1,10 @@
-"""Tests for the SSRF guard and its wiring into fetch() and add_url()."""
+"""Tests for the SSRF guard and its wiring into fetch()."""
 
 import socket
 from types import SimpleNamespace
 
 import pytest
-from allauth.account.models import EmailAddress
 from django.contrib.auth import get_user_model
-from django.test import Client
-from django.urls import reverse
 
 from mwmbl.crawler import retrieve
 from mwmbl.crawler.ssrf import UnsafeURLError, is_safe_host, validate_url
@@ -156,25 +153,3 @@ def test_fetch_reports_the_host_that_answered_not_the_one_we_asked(monkeypatch):
     status, _, resolved_url = retrieve.fetch("http://93.184.216.34/start")
     assert status == 200
     assert resolved_url == "http://93.184.216.35/parked"
-
-
-# ---------------------------------------------------------------------------
-# add_url view
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.django_db
-def test_add_url_rejects_internal_url(monkeypatch):
-    user = User.objects.create_user(username="ssrfuser", email="ssrf@example.com", password="x")
-    EmailAddress.objects.create(user=user, email="ssrf@example.com", verified=True, primary=True)
-
-    # Fail loudly if the view ever reaches the network for an internal URL.
-    def boom(*a, **k):
-        raise AssertionError("requests.get must not be called for an internal URL")
-
-    monkeypatch.setattr("mwmbl.views.requests.get", boom)
-
-    client = Client()
-    client.force_login(user)
-    response = client.post(reverse("add_url"), {"new_url": "http://169.254.169.254/", "query": "x"})
-    assert response.status_code == 400

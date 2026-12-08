@@ -39,8 +39,9 @@ RUN uv venv /venv
 COPY pyproject.toml uv.lock /app/
 COPY mwmbl /app/mwmbl
 COPY mwmbl_rank /app/mwmbl_rank
-RUN mkdir -p /app/rust/mwmbl_core
+RUN mkdir -p /app/rust/mwmbl_core /app/rust/index_server
 COPY rust/mwmbl_core /app/rust/mwmbl_core
+COPY rust/index_server /app/rust/index_server
 
 # Working directory is /app
 # Install from uv.lock so the image ships the versions the tests ran against: uv pip
@@ -53,6 +54,10 @@ RUN UV_PROJECT_ENVIRONMENT=/venv uv sync --frozen --no-dev --no-editable
 RUN SODIR=/venv/lib/python3.11/site-packages/mwmbl_rank && \
     cp /app/mwmbl_rank/target/release/deps/libxgboost.so "$SODIR/" && \
     patchelf --set-rpath '$ORIGIN' "$SODIR/mwmbl_rank.cpython-311-x86_64-linux-gnu.so"
+
+# The index server is an executable of its own, which mwmbl.main starts beside gunicorn.
+RUN cargo build --release --locked --manifest-path /app/rust/index_server/Cargo.toml && \
+    cp /app/rust/index_server/target/release/mwmbl-index-server /venv/bin/
 
 FROM base as final
 

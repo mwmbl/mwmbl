@@ -1,89 +1,28 @@
 from collections import defaultdict
-from dataclasses import asdict
 from logging import getLogger
 from typing import Optional
 from urllib.parse import urlencode
 
 import objgraph
 import psutil
-import requests
 from django.conf import settings
-from django.contrib.auth.decorators import login_required, permission_required
+from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.forms import CharField, ModelForm, RadioSelect
-from django.http import HttpResponseBadRequest
+from django.http import HttpResponse
 from django.shortcuts import redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 from django.views.generic import DetailView, ListView
-from requests.exceptions import RequestException
 
 from mwmbl.crawler.app import stats_manager
-from mwmbl.crawler.ssrf import UnsafeURLError, validate_url
-from mwmbl.justext.core import (
-    DEFAULT_ENC_ERRORS,
-    DEFAULT_ENCODING,
-    LENGTH_HIGH_DEFAULT,
-    LENGTH_LOW_DEFAULT,
-    MAX_HEADING_DISTANCE_DEFAULT,
-    MAX_LINK_DENSITY_DEFAULT,
-    NO_HEADINGS_DEFAULT,
-    STOPWORDS_HIGH_DEFAULT,
-    STOPWORDS_LOW_DEFAULT,
-    ParagraphMaker,
-    classify_paragraphs,
-    html_to_dom,
-    preprocessor,
-    revise_paragraph_classification,
-)
-from mwmbl.justext.utils import get_stoplist
 from mwmbl.models import Curation, DomainSubmission, FlagCuration
-from mwmbl.search_setup import index_path, ranker
-from mwmbl.settings import NUM_EXTRACT_CHARS
-from mwmbl.tinysearchengine.indexer import Document, DocumentState, TinyIndex
-from mwmbl.tinysearchengine.rank import fix_document_state
+from mwmbl.search_setup import ranker
+from mwmbl.tinysearchengine.indexer import Document, DocumentState
 from mwmbl.tokenizer import tokenize
-from mwmbl.utils import add_term_infos, float_or_none, normalize_domain, parse_url, validate_domain
-
-MAX_CURATED_SCORE = 1_111_111.0
-
+from mwmbl.utils import normalize_domain, parse_url, validate_domain
 
 logger = getLogger(__name__)
-
-
-def justext_with_dom(
-    html_text,
-    stoplist,
-    length_low=LENGTH_LOW_DEFAULT,
-    length_high=LENGTH_HIGH_DEFAULT,
-    stopwords_low=STOPWORDS_LOW_DEFAULT,
-    stopwords_high=STOPWORDS_HIGH_DEFAULT,
-    max_link_density=MAX_LINK_DENSITY_DEFAULT,
-    max_heading_distance=MAX_HEADING_DISTANCE_DEFAULT,
-    no_headings=NO_HEADINGS_DEFAULT,
-    encoding=None,
-    default_encoding=DEFAULT_ENCODING,
-    enc_errors=DEFAULT_ENC_ERRORS,
-):
-    """
-    Converts an HTML page into a list of classified paragraphs. Each paragraph
-    is represented as instance of class ˙˙justext.paragraph.Paragraph˙˙.
-    """
-    dom = html_to_dom(html_text, default_encoding, encoding, enc_errors)
-
-    titles = dom.xpath("//title")
-    title = titles[0].text if len(titles) > 0 else None
-
-    dom = preprocessor(dom)
-
-    paragraphs = ParagraphMaker.make_paragraphs(dom)
-
-    classify_paragraphs(
-        paragraphs, stoplist, length_low, length_high, stopwords_low, stopwords_high, max_link_density, no_headings
-    )
-    revise_paragraph_classification(paragraphs, max_heading_distance)
-
-    return paragraphs, title
 
 
 def _prepare_results(results: Optional[list[Document]]) -> Optional[dict[str, list[Document]]]:
@@ -173,51 +112,17 @@ def _get_results_and_activity(request, use_external_search: bool):
     return activity, query, results
 
 
-@login_required
+CURATION_DEPRECATED = "Curation is deprecated and no longer changes the index. This endpoint will be removed."
+
+
+def _curation_deprecated() -> HttpResponse:
+    return HttpResponse(CURATION_DEPRECATED, status=410, content_type="text/plain")
+
+
 @require_http_methods(["POST"])
 def add_url(request):
-    new_url = request.POST["new_url"]
-    query = request.POST["query"]
-
-    try:
-        validate_url(new_url)
-    except UnsafeURLError:
-        return HttpResponseBadRequest("Refusing to fetch that URL.")
-
-    try:
-        response = requests.get(new_url, timeout=5, allow_redirects=False)
-    except RequestException as e:
-        return HttpResponseBadRequest(f"Could not fetch URL: {str(e)}")
-
-    print("Content", response.encoding)
-    paragraphs, title = justext_with_dom(response.text, get_stoplist("English"))
-    good_paragraphs = [p for p in paragraphs if p.class_type == "good"]
-
-    extract = " ".join([p.text for p in good_paragraphs])
-    if len(extract) > NUM_EXTRACT_CHARS:
-        extract = extract[: NUM_EXTRACT_CHARS - 1] + "…"
-
-    term = " ".join(tokenize(query))
-    result = Document(
-        title=title, url=new_url, extract=extract, score=0.0, term=term, state=DocumentState.FROM_USER_APPROVED
-    )
-
-    documents = _get_documents(request, term)
-    reranked_documents = _insert_document(documents, result)
-    curation = _get_curation(request, query, documents, reranked_documents)
-
-    _save_to_index(query, reranked_documents)
-
-    return render(
-        request,
-        "home.html",
-        {
-            "results": _prepare_results(reranked_documents),
-            "query": query,
-            "activity": None,
-            "curation": curation,
-        },
-    )
+    """Deprecated: answers 410 Gone and changes nothing."""
+    return _curation_deprecated()
 
 
 class DomainSubmissionForm(ModelForm):
@@ -264,221 +169,16 @@ class DomainSubmissionListView(ListView):
         return DomainSubmission.objects.all().order_by("-submitted_on").select_related("submitted_by")
 
 
-def switch_state(state: Optional[DocumentState]) -> Optional[DocumentState]:
-    if state is None:
-        return DocumentState.ORGANIC_APPROVED
-    if state == DocumentState.FROM_GOOGLE:
-        return DocumentState.FROM_GOOGLE_APPROVED
-    if state == DocumentState.FROM_USER:
-        return DocumentState.FROM_USER_APPROVED
-    if state == DocumentState.FROM_WIKI:
-        return DocumentState.FROM_WIKI_APPROVED
-    if state == DocumentState.FROM_GOOGLE_APPROVED:
-        return DocumentState.FROM_GOOGLE
-    if state == DocumentState.FROM_USER_APPROVED:
-        return DocumentState.FROM_USER
-    if state == DocumentState.ORGANIC_APPROVED:
-        return None
-    if state == DocumentState.FROM_WIKI_APPROVED:
-        return DocumentState.FROM_WIKI
-    raise ValueError(f"Unexpected state {repr(state)}")
-
-
-@login_required
 @require_http_methods(["POST"])
 def approve(request):
-    approve_url = request.POST.get("approve_url")
-    query = request.POST.get("query")
-
-    term = " ".join(tokenize(query))
-    documents = _get_documents(request, term)
-
-    # The approved Document should be pushed below the last Document with status > 0
-    # If there are no such documents, push it to the top
-
-    document_to_approve = documents[approve_url]
-    approved_document = Document(
-        title=document_to_approve.title,
-        url=document_to_approve.url,
-        extract=document_to_approve.extract,
-        score=document_to_approve.score,
-        term=document_to_approve.term,
-        state=switch_state(document_to_approve.state),
-    )
-
-    reranked_documents = _insert_document(documents, approved_document)
-    curation = _get_curation(request, query, documents, reranked_documents)
-
-    _save_to_index(query, reranked_documents)
-
-    response = render(
-        request,
-        "home.html",
-        {
-            "results": _prepare_results(reranked_documents),
-            "query": query,
-            "activity": None,
-            "curation": curation,
-        },
-    )
-
-    return response
+    """Deprecated: answers 410 Gone and changes nothing."""
+    return _curation_deprecated()
 
 
-@login_required
 @require_http_methods(["POST"])
 def revert_current_curation(request):
-    curation_id = request.POST.get("curation_id")
-    curation = Curation.objects.get(id=curation_id)
-    _revert_curation(curation)
-
-    # Delete the curation
-    curation.delete()
-
-    original_documents_unfixed = [Document(**doc) for doc in curation.original_results]
-    original_documents = [fix_document_state(doc) for doc in original_documents_unfixed]
-    return render(
-        request,
-        "home.html",
-        {
-            "results": _prepare_results(original_documents),
-            "query": (curation.query),
-            "activity": None,
-            "curation": None,
-        },
-    )
-
-
-def _curation_term(curation) -> str:
-    """The term a curation's results are filed under.
-
-    Read from the results rather than re-tokenizing the query: a curation saved before a
-    change to the tokenizer is filed under the old term, and reverting it under the new
-    one would replace another term's results, like "python" for a curation of "python?".
-    """
-    stored_terms = [document["term"] for document in curation.new_results if document.get("term")]
-    if stored_terms:
-        return stored_terms[0]
-    return " ".join(tokenize(curation.query))
-
-
-def _revert_curation(curation):
-    with TinyIndex(Document, index_path, "w") as indexer:
-        term = _curation_term(curation)
-        documents = [Document(**doc) for doc in curation.original_index_results]
-
-        page_index = indexer.get_key_page_index(term)
-        with indexer.page(page_index) as page:
-            # Replace all existing documents for the term with the original documents
-            all_documents = documents + [doc for doc in page.documents if doc.term != term]
-            num_stored = page.store(all_documents)
-            logger.info(f"Reverted to {num_stored} of {len(all_documents)} documents at page {page_index}")
-
-
-def _get_curation(request, query, documents, reranked_documents):
-    curation_id = request.POST.get("curation_id")
-    reranked_document_dicts = [asdict(d) for d in reranked_documents]
-    if curation_id is not None:
-        curation = Curation.objects.get(id=curation_id)
-        curation.new_results = reranked_document_dicts
-        curation.num_changes += 1
-        curation.save()
-    else:
-        user = request.user
-        if not user.is_authenticated:
-            user = None
-
-        with TinyIndex(Document, index_path, "r") as indexer:
-            tokens = tokenize(query)
-            term = " ".join(tokens)
-            original_index_results = [doc for doc in indexer.retrieve(term) if doc.term == term]
-
-        curation = Curation(
-            user=user,
-            timestamp=timezone.now(),
-            query=query,
-            original_index_results=[asdict(d) for d in original_index_results],
-            original_results=[asdict(d) for d in documents.values()],
-            new_results=reranked_document_dicts,
-            num_changes=1,
-        )
-        curation.save()
-    return curation
-
-
-def _insert_document(documents, approved_document):
-    reranked_documents = []
-    inserted_approved = False
-    for document in documents.values():
-        if document.url == approved_document.url:
-            continue
-
-        if (document.state is None or document.state < DocumentState.ORGANIC_APPROVED) and not inserted_approved:
-            reranked_documents.append(approved_document)
-            inserted_approved = True
-
-        reranked_documents.append(document)
-    if not inserted_approved:
-        reranked_documents.append(approved_document)
-    return reranked_documents
-
-
-def _get_documents(request, term: str):
-    urls = request.POST.getlist("url")
-    titles = request.POST.getlist("title")
-    extracts = request.POST.getlist("extract")
-    states = request.POST.getlist("state")
-    scores = request.POST.getlist("score")
-    assert len(urls) == len(titles) == len(extracts) == len(states) == len(scores)
-    documents = {}
-    for url, title, extract, state, score in zip(urls, titles, extracts, states, scores):
-        try:
-            state_enum = DocumentState(int(state))
-        except ValueError:
-            state_enum = None
-        documents[url] = Document(
-            title=title, url=url, extract=extract, score=float_or_none(score), term=term, state=state_enum
-        )
-    return documents
-
-
-def _save_to_index(query: str, new_results: list[Document]):
-    with TinyIndex(Document, index_path, "w") as indexer:
-        term = " ".join(tokenize(query))
-        documents = [
-            Document(
-                title=result.title,
-                url=result.url,
-                extract=result.extract,
-                score=MAX_CURATED_SCORE - i,
-                term=term,
-                state=result.state,
-            )
-            for i, result in enumerate(new_results)
-            if result.state is not None and result.state >= DocumentState.ORGANIC_APPROVED
-        ]
-
-        page_index = indexer.get_key_page_index(term)
-
-        with indexer.page(page_index) as page:
-            existing_documents = add_term_infos(page.documents, indexer, page_index)
-            new_urls = {doc.url for doc in documents}
-            other_documents = [doc for doc in existing_documents if doc.url not in new_urls]
-            logger.info(
-                f"Found {len(other_documents)} other documents for term {term} at page {page_index} "
-                f"with terms { {doc.term for doc in other_documents} }"
-            )
-
-            # Update state for other documents
-            states = {doc.url: doc.state for doc in new_results}
-            for doc in other_documents:
-                doc.state = states.get(doc.url, doc.state)
-
-            all_documents = documents + other_documents
-            num_stored = page.store(all_documents)
-            logger.info(f"Stored {num_stored} of {len(all_documents)} documents at page {page_index}")
-
-    return {"curation": "ok"}
+    """Deprecated: answers 410 Gone and changes nothing."""
+    return _curation_deprecated()
 
 
 def _get_document_state(validated: bool, source: str) -> Optional[DocumentState]:
@@ -545,22 +245,10 @@ def flag_curation(request, curation_id):
     return render(request, "mwmbl/flag_curation.html", {"form": form, "curation_id": curation_id})
 
 
-@login_required
-@permission_required("mwmbl.change_flag_status")
+@require_http_methods(["POST"])
 def flag_curation_update(request, flag_curation_id):
-    new_status = request.POST.get("status")
-    if new_status not in FlagCuration.FLAG_STATUS:
-        return HttpResponseBadRequest("Invalid status")
-    flag_curation = FlagCuration.objects.get(id=flag_curation_id)
-    flag_curation.status = new_status
-    flag_curation.save()
-
-    # If the flag has been accepted, revert the curation
-    if new_status == "ACCEPTED":
-        _revert_curation(flag_curation.curation)
-
-    flags = FlagCuration.objects.filter(curation=flag_curation.curation.id, status="PENDING")
-    return render(request, "mwmbl/flags.html", context={"flags": flags})
+    """Deprecated: answers 410 Gone and changes nothing."""
+    return _curation_deprecated()
 
 
 class CurationFlagListView(LoginRequiredMixin, ListView):

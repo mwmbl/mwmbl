@@ -213,6 +213,23 @@ HAS_DATABASE = True
 # `dokku config:set <app> RUN_BACKGROUND_TASKS=true`.
 RUN_BACKGROUND_TASKS = os.environ.get("RUN_BACKGROUND_TASKS", "false").lower() == "true"
 
+# The Rust index server (rust/index_server), started by mwmbl.main, is the only writer to the
+# main index: every index write goes through it. See mwmbl.indexer.index_client.
+# The executable the Dockerfile builds from rust/index_server.
+INDEX_SERVER_BINARY = os.environ.get("INDEX_SERVER_BINARY", "/venv/bin/mwmbl-index-server")
+# Must be in a directory local to the container, never on a shared volume, or the servers
+# of the old and new containers in a deploy would share it.
+INDEX_SERVER_SOCKET = os.environ.get("INDEX_SERVER_SOCKET", "/tmp/mwmbl-index-server/index.sock")
+INDEX_SERVER_THREADS = 8  # owner threads
+# How long main.py waits for the server to apply its queued writes on SIGTERM, after
+# gunicorn's 30 s graceful stop. The container's stop timeout must exceed both:
+# `dokku ps:set <app> stop-timeout-seconds 75`.
+INDEX_SERVER_STOP_SECONDS = 30
+# The secret the dump cron sends to read the index's pages through the web app (see
+# mwmbl.indexer.dump). The cron runs in another container, which can't reach the index
+# server's socket. Unset, nothing can read them.
+INDEX_DUMP_READ_TOKEN = os.environ.get("MWMBL_DUMP_READ_TOKEN")
+
 
 SENTRY_DSN = os.environ.get("SENTRY_DSN")
 

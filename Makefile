@@ -31,7 +31,7 @@ REDIS_URL      ?= redis://127.0.0.1:6379
 TEST_REDIS_URL ?= redis://127.0.0.1:6379/15
 # Python tests that cross into the mwmbl_rank extension, run against the instrumented build.
 RUST_COVERAGE_TESTS ?= test/test_mwmbl_rank_golden.py test/test_rust_features.py test/test_rust_pipeline.py test/test_indexer.py \
-	test/test_index_page_api.py test/test_index_page_writes.py test/test_copy_index.py
+	test/test_index_page_api.py test/test_index_page_writes.py test/test_copy_index.py test/test_index_server.py
 CARGO_HOME     ?= $(HOME)/.cargo
 
 DJANGO_SETTINGS_MODULE ?= mwmbl.settings_dev
@@ -44,7 +44,7 @@ SODIR := .venv/lib/python3.11/site-packages/mwmbl_rank
 XGB_SO := mwmbl_rank/target/release/deps/libxgboost.so
 
 .PHONY: help install install-hooks create-index patch-xgboost migrate test test-file rust-core rust-rank rust-rank-fmt rust-rank-clippy coverage coverage-python coverage-rust \
-        coverage-quick run run-background \
+        coverage-quick run run-background run-index-server \
         check fix format format-check lint lint-fix typecheck typecheck-all locked
 
 help:
@@ -62,6 +62,7 @@ help:
 	@echo "  coverage-quick Run tests with coverage report (terminal only, faster)"
 	@echo "  run            Start the Django development server"
 	@echo "  run-background Start the background task processor"
+	@echo "  run-index-server Start the index server on the dev index; run and run-background write through it"
 	@echo ""
 	@echo "  check          Run every check CI runs: locked, format-check, lint, typecheck"
 	@echo "  fix            Auto-fix what can be auto-fixed: format + lint --fix"
@@ -107,16 +108,19 @@ test-file:
 	DATABASE_URL="$(DATABASE_URL)" REDIS_URL="$(REDIS_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" \
 		uv run pytest $(FILE) -v $(PYTEST_ARGS)
 
-# The Rust crates under rust/: mwmbl_core, which mwmbl_rank links into the server, and the
-# crawler volunteers run. Their tests are Rust ones, so they run here rather than through
+# The Rust crates under rust/: mwmbl_core, which mwmbl_rank links into the server, the
+# index server, which mwmbl_rank links too, and the crawler volunteers run. Their tests are Rust ones, so they run here rather than through
 # pytest.
 rust-core:
 	cargo fmt --manifest-path rust/mwmbl_core/Cargo.toml --check
 	cargo fmt --manifest-path rust/crawler/Cargo.toml --check
+	cargo fmt --manifest-path rust/index_server/Cargo.toml --check
 	cargo clippy --manifest-path rust/mwmbl_core/Cargo.toml --all-targets --locked -- -D warnings
 	cargo clippy --manifest-path rust/crawler/Cargo.toml --all-targets --locked -- -D warnings
+	cargo clippy --manifest-path rust/index_server/Cargo.toml --all-targets --locked -- -D warnings
 	cargo test --manifest-path rust/mwmbl_core/Cargo.toml --locked
 	cargo test --manifest-path rust/crawler/Cargo.toml --locked
+	cargo test --manifest-path rust/index_server/Cargo.toml --locked
 
 # The server's Python extension. pyo3 needs a Python to build against, so this runs after
 # the venv exists; its tests cross into Python and run under coverage-rust and pytest.
@@ -170,6 +174,13 @@ run:
 run-background:
 	DATABASE_URL="$(DATABASE_URL)" REDIS_URL="$(REDIS_URL)" \
 		uv run python manage.py process_tasks --settings=$(DJANGO_SETTINGS_MODULE)
+
+# Every index write goes through the index server, which mwmbl.main starts in production. The
+# socket and index are the settings' defaults for settings_dev.
+run-index-server:
+	mkdir -p /tmp/mwmbl-index-server
+	cargo run --release --manifest-path rust/index_server/Cargo.toml -- \
+		/tmp/mwmbl-index-server/index.sock devdata/index-v2.tinysearch 2
 
 # ---------------------------------------------------------------------------
 # Checks

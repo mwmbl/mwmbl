@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import boto3
+import httpx
 import pytest
 from allauth.account.models import EmailAddress
 from django.core.management import call_command
@@ -16,15 +17,21 @@ from moto import mock_aws
 
 from mwmbl.crawler import bucket
 from mwmbl.indexer import index_batches, replay
-from mwmbl.indexer.dump import dump_index
+from mwmbl.indexer.dump import IndexPagesSource, dump_index
 from mwmbl.indexer.index_batches import index_documents
+from mwmbl.indexer.index_client import serving
 from mwmbl.indexer.staan_copies import COMBINED_SEARCH_FOLDER, STAAN_RESULTS
 from mwmbl.models import SEED_CRAWLER_USERNAME, ApiKey, MwmblUser, generate_api_key
 from mwmbl.settings import NUM_TITLE_CHARS
-from mwmbl.tinysearchengine.indexer import Document, DocumentSource, TinyIndex
+from mwmbl.tinysearchengine.indexer import METADATA_SIZE, Document, DocumentSource, TinyIndex
 
 DUMP_STARTED = datetime(2024, 5, 6, 12, 0, 0, tzinfo=timezone.utc)
 NUM_PAGES = 256
+
+
+@pytest.fixture(autouse=True)
+def replay_runs_its_own_server(only_the_main_index_served):
+    pass
 
 
 def create_index(path) -> str:
@@ -124,6 +131,7 @@ def test_replay_indexes_what_the_endpoint_indexed(crawl_bucket, crawler, tmp_pat
         {"url": "https://old/", "title": "Old", "extract": "Crawled earlier.", "last_crawled": 1_700_000_000},
     ]
     with (
+        serving(live_path),
         patch("mwmbl.crawler.app.index_documents", lambda documents, path: index_documents(documents, live_path)),
         patch("mwmbl.crawler.app.stats_manager"),
         patch("mwmbl.crawler.app.record_agreements"),
@@ -188,6 +196,18 @@ def test_the_command_replays_since_a_time(crawl_bucket, tmp_path, capsys):
     assert {d[0] for d in all_documents(index_path)} == {documents[0].url}
 
 
+def file_pages(index_path: Path) -> IndexPagesSource:
+    """Pages read straight from the file, as the web app's endpoint would serve them."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        start, count = int(request.url.params["start"]), int(request.url.params["count"])
+        with open(index_path, "rb") as index_file:
+            index_file.seek(METADATA_SIZE + start * 4096)
+            return httpx.Response(200, content=index_file.read(count * 4096))
+
+    return IndexPagesSource(httpx.Client(transport=httpx.MockTransport(handle), base_url="http://testserver"))
+
+
 def test_restore_with_changes_replays_since_the_dump_started(crawl_bucket, tmp_path, monkeypatch):
     for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "MWMBL_DUMP_KEY_ID", "MWMBL_DUMP_APPLICATION_KEY"]:
         monkeypatch.setenv(name, "testing")
@@ -199,7 +219,7 @@ def test_restore_with_changes_replays_since_the_dump_started(crawl_bucket, tmp_p
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket="dumps")
-        key = dump_index(s3, "dumps", index_path)
+        key = dump_index(s3, "dumps", index_path, file_pages(index_path))
         after_the_dump = datetime.now(timezone.utc) + timedelta(seconds=1)
         upload_server_write("https://after/", after_the_dump, STAAN_RESULTS, COMBINED_SEARCH_FOLDER)
         restored_path = tmp_path / "restored.tinysearch"

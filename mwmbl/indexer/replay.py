@@ -26,6 +26,7 @@ from mwmbl.crawler.bucket import (
 from mwmbl.imagesearch.indexing import COMMONS_FOLDER
 from mwmbl.indexer.dump import read_manifest
 from mwmbl.indexer.index_batches import index_documents
+from mwmbl.indexer.index_client import serving
 from mwmbl.indexer.staan_copies import COMBINED_SEARCH_FOLDER, STAAN_RESULTS
 from mwmbl.models import SEED_CRAWLER_USERNAME, MwmblUser
 from mwmbl.settings import VERSION
@@ -40,7 +41,7 @@ logger = getLogger(__name__)
 # rather than the write, and an upload that waits for enough searches or fails is retried
 # the next hour. The dump also reads its pages over hours, so a write made after it started
 # may or may not be in it. Replaying a document the dump already holds is harmless, since
-# combine_documents keeps one copy of each URL, so the margin is generous.
+# the index keeps one copy of each URL on a page, so the margin is generous.
 REPLAY_MARGIN = timedelta(hours=6)
 
 # The server's own writes, each taken only from the one folder the server files it under.
@@ -138,20 +139,22 @@ def replay_index_changes(index_path: str, since: datetime) -> int:
     batch: list[Document] = []
     # Everything uploaded before it is in the index. Replaying an object twice is harmless.
     resume_from = since
-    for number, bucket_object in enumerate(objects, start=1):
-        try:
-            batch += object_documents(bucket_object, download(bucket_object.key), user_ids)
-            if len(batch) >= BATCH_DOCUMENTS or number == len(objects):
-                index_documents(batch[::-1], index_path)
-                logger.info(f"Replayed {number} of {len(objects)} objects, up to {bucket_object.time.isoformat()}")
-                batch = []
-                resume_from = bucket_object.time
-        except Exception as error:
-            raise ReplayFailed(
-                f"Replaying {bucket_object.key}, uploaded {bucket_object.time.isoformat()}, failed. "
-                f"Resume with --since {resume_from.isoformat()}, or skip it with a --since after it"
-            ) from error
-    return len(objects)
+    # Its own server, since nothing else may write the restored index while this runs.
+    with serving(index_path):
+        for number, bucket_object in enumerate(objects, start=1):
+            try:
+                batch += object_documents(bucket_object, download(bucket_object.key), user_ids)
+                if len(batch) >= BATCH_DOCUMENTS or number == len(objects):
+                    index_documents(batch[::-1], index_path)
+                    logger.info(f"Replayed {number} of {len(objects)} objects, up to {bucket_object.time.isoformat()}")
+                    batch = []
+                    resume_from = bucket_object.time
+            except Exception as error:
+                raise ReplayFailed(
+                    f"Replaying {bucket_object.key}, uploaded {bucket_object.time.isoformat()}, failed. "
+                    f"Resume with --since {resume_from.isoformat()}, or skip it with a --since after it"
+                ) from error
+        return len(objects)
 
 
 def replay_since_dump(index_path: str, client, bucket: str, dump_key: str) -> int:

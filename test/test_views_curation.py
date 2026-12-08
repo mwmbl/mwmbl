@@ -1,6 +1,6 @@
 """
-Behaviour of the curation and domain pages in mwmbl.views: the state machine behind
-approving a result, the add-URL flow, reverting and flagging curations, and the
+Behaviour of the curation and domain pages in mwmbl.views: the deprecated curation
+endpoints, which no longer change anything, the curation and flag pages, and the
 domain submission pages.
 """
 
@@ -10,8 +10,8 @@ from django.urls import reverse
 from django.utils import timezone
 
 from mwmbl.models import Curation, DomainSubmission, FlagCuration, MwmblUser
-from mwmbl.tinysearchengine.indexer import Document, DocumentState
-from mwmbl.views import _curation_term, _get_document_state, _insert_document, switch_state
+from mwmbl.tinysearchengine.indexer import DocumentState
+from mwmbl.views import _get_document_state
 
 
 @pytest.fixture
@@ -44,32 +44,6 @@ def curation(curator):
     )
 
 
-def _result(url: str, state: DocumentState | None = None) -> Document:
-    return Document(title=url, url=url, extract="extract", score=1.0, term="t", state=state)
-
-
-@pytest.mark.parametrize(
-    "state, expected",
-    [
-        (None, DocumentState.ORGANIC_APPROVED),
-        (DocumentState.FROM_GOOGLE, DocumentState.FROM_GOOGLE_APPROVED),
-        (DocumentState.FROM_USER, DocumentState.FROM_USER_APPROVED),
-        (DocumentState.FROM_WIKI, DocumentState.FROM_WIKI_APPROVED),
-        (DocumentState.FROM_GOOGLE_APPROVED, DocumentState.FROM_GOOGLE),
-        (DocumentState.FROM_USER_APPROVED, DocumentState.FROM_USER),
-        (DocumentState.FROM_WIKI_APPROVED, DocumentState.FROM_WIKI),
-        (DocumentState.ORGANIC_APPROVED, None),
-    ],
-)
-def test_switch_state_toggles_approval(state, expected):
-    assert switch_state(state) == expected
-
-
-def test_switch_state_rejects_unknown_state():
-    with pytest.raises(ValueError):
-        switch_state("not a state")
-
-
 @pytest.mark.parametrize(
     "validated, source, expected",
     [
@@ -85,140 +59,34 @@ def test_document_state_from_validation_and_source(validated, source, expected):
     assert _get_document_state(validated, source) == expected
 
 
-def test_insert_document_goes_above_unapproved_results():
-    approved = _result("https://example.com/approved", DocumentState.ORGANIC_APPROVED)
-    documents = {
-        "https://example.com/a": _result("https://example.com/a", DocumentState.ORGANIC_APPROVED),
-        "https://example.com/b": _result("https://example.com/b"),
-    }
-
-    reranked = _insert_document(documents, approved)
-
-    assert [d.url for d in reranked] == [
-        "https://example.com/a",
-        "https://example.com/approved",
-        "https://example.com/b",
-    ]
-
-
-def test_insert_document_goes_last_when_everything_is_approved():
-    approved = _result("https://example.com/approved", DocumentState.ORGANIC_APPROVED)
-    documents = {"https://example.com/a": _result("https://example.com/a", DocumentState.ORGANIC_APPROVED)}
-
-    reranked = _insert_document(documents, approved)
-
-    assert [d.url for d in reranked] == ["https://example.com/a", "https://example.com/approved"]
-
-
-def test_insert_document_replaces_an_existing_copy_of_the_url():
-    approved = _result("https://example.com/a", DocumentState.ORGANIC_APPROVED)
-    documents = {"https://example.com/a": _result("https://example.com/a")}
-
-    reranked = _insert_document(documents, approved)
-
-    assert reranked == [approved]
-
-
-class FakeResponse:
-    encoding = "utf-8"
-    text = (
-        "<html><head><title>Fetched page</title></head><body><p>"
-        + "This is a long paragraph of good text that the extractor should keep for the extract. " * 12
-        + "</p></body></html>"
-    )
-
-
 @pytest.mark.django_db
-def test_add_url_fetches_the_page_and_records_a_curation(client, curator, monkeypatch):
-    monkeypatch.setattr("mwmbl.views.validate_url", lambda url: None)
-    monkeypatch.setattr("mwmbl.views.requests.get", lambda *args, **kwargs: FakeResponse())
-    client.force_login(curator)
+@pytest.mark.parametrize(
+    "name, args, data",
+    [
+        ("add_url", [], {"new_url": "https://example.com/new", "query": "curation views"}),
+        ("approve", [], {"approve_url": "https://example.com/orig", "query": "curation views"}),
+        ("revert_current", [], None),
+        ("flag_curation_update", None, {"status": "ACCEPTED"}),
+    ],
+)
+def test_curation_writes_are_gone_and_change_nothing(client, moderator, curation, mocker, name, args, data):
+    """Curation is deprecated: these endpoints answer 410 and leave the index, the
+    curations and their flags as they were."""
+    flag = FlagCuration.objects.create(user=moderator, timestamp=timezone.now(), curation=curation, flag="OTHER")
+    tiny_index = mocker.patch("mwmbl.tinysearchengine.indexer.TinyIndex.__init__", side_effect=AssertionError)
+    client.force_login(moderator)
 
-    response = client.post(
-        reverse("add_url"),
-        {
-            "new_url": "https://example.com/fetched",
-            "query": "fetched page",
-            "url": ["https://example.com/other"],
-            "title": ["Other"],
-            "extract": ["Other extract"],
-            "state": [""],
-            "score": ["1.0"],
-        },
-    )
+    url = reverse(name, args=[flag.id] if args is None else args)
+    response = client.post(url, data if data is not None else {"curation_id": curation.id})
 
-    assert response.status_code == 200
-    curation = Curation.objects.get()
-    new_urls = [result["url"] for result in curation.new_results]
-    assert "https://example.com/fetched" in new_urls
-
-
-@pytest.mark.django_db
-def test_add_url_reports_fetch_failures(client, curator, monkeypatch):
-    from requests import RequestException
-
-    def fail(*args, **kwargs):
-        raise RequestException("connection refused")
-
-    monkeypatch.setattr("mwmbl.views.validate_url", lambda url: None)
-    monkeypatch.setattr("mwmbl.views.requests.get", fail)
-    client.force_login(curator)
-
-    response = client.post(reverse("add_url"), {"new_url": "https://example.com/down", "query": "down"})
-
-    assert response.status_code == 400
-    assert "connection refused" in response.content.decode()
-
-
-def _approve(client, curation_id: int | None = None):
-    data = {
-        "query": "curation views",
-        "approve_url": "https://example.com/orig",
-        "url": ["https://example.com/orig"],
-        "title": ["Orig"],
-        "extract": ["e"],
-        "state": [""],
-        "score": ["1.0"],
-    }
-    if curation_id is not None:
-        data["curation_id"] = str(curation_id)
-    return client.post(reverse("approve"), data)
-
-
-@pytest.mark.django_db
-def test_approving_again_updates_the_same_curation(client, curator):
-    client.force_login(curator)
-    _approve(client)
-    first = Curation.objects.get()
-
-    response = _approve(client, curation_id=first.id)
-
-    assert response.status_code == 200
-    first.refresh_from_db()
+    assert response.status_code == 410
+    assert "deprecated" in response.content.decode()
+    tiny_index.assert_not_called()
+    curation.refresh_from_db()
+    assert curation.num_changes == 1
     assert Curation.objects.count() == 1
-    assert first.num_changes == 2
-
-
-@pytest.mark.django_db
-def test_reverting_a_curation_deletes_it_and_shows_the_original_results(client, curator, curation):
-    client.force_login(curator)
-
-    response = client.post(reverse("revert_current"), {"curation_id": curation.id})
-
-    assert response.status_code == 200
-    assert not Curation.objects.filter(id=curation.id).exists()
-    assert "Orig" in response.content.decode()
-
-
-def test_a_curation_is_reverted_under_the_term_its_results_were_filed_under():
-    """A curation saved before the tokenizer stripped punctuation is filed under "python?",
-    and reverting it must not replace the results for "python"."""
-    filed_before_the_change = Curation(query="Python?", new_results=[{"url": "https://python.org", "term": "python?"}])
-    assert _curation_term(filed_before_the_change) == "python?"
-
-
-def test_a_curation_without_stored_terms_is_reverted_under_its_tokenized_query():
-    assert _curation_term(Curation(query="Python?", new_results=[])) == "python"
+    flag.refresh_from_db()
+    assert flag.status == "PENDING"
 
 
 @pytest.mark.django_db
@@ -266,53 +134,6 @@ def test_pending_flags_are_listed_for_logged_in_users(client, curator, curation)
 
     assert response.status_code == 200
     assert [flag.status for flag in response.context["object_list"]] == ["PENDING"]
-
-
-@pytest.mark.django_db
-def test_flag_update_rejects_an_unknown_status(client, moderator, curation):
-    flag = FlagCuration.objects.create(user=moderator, timestamp=timezone.now(), curation=curation, flag="OTHER")
-    client.force_login(moderator)
-
-    response = client.post(reverse("flag_curation_update", args=[flag.id]), {"status": "BOGUS"})
-
-    assert response.status_code == 400
-
-
-@pytest.mark.django_db
-def test_flag_update_requires_the_permission(client, curator, curation):
-    flag = FlagCuration.objects.create(user=curator, timestamp=timezone.now(), curation=curation, flag="OTHER")
-    client.force_login(curator)
-
-    response = client.post(reverse("flag_curation_update", args=[flag.id]), {"status": "REJECTED"})
-
-    assert response.status_code == 302
-    flag.refresh_from_db()
-    assert flag.status == "PENDING"
-
-
-@pytest.mark.django_db
-def test_rejecting_a_flag_leaves_the_curation_alone(client, moderator, curation):
-    flag = FlagCuration.objects.create(user=moderator, timestamp=timezone.now(), curation=curation, flag="OTHER")
-    client.force_login(moderator)
-
-    response = client.post(reverse("flag_curation_update", args=[flag.id]), {"status": "REJECTED"})
-
-    assert response.status_code == 200
-    flag.refresh_from_db()
-    assert flag.status == "REJECTED"
-    assert Curation.objects.filter(id=curation.id).exists()
-
-
-@pytest.mark.django_db
-def test_accepting_a_flag_reverts_the_curation(client, moderator, curation):
-    flag = FlagCuration.objects.create(user=moderator, timestamp=timezone.now(), curation=curation, flag="OTHER")
-    client.force_login(moderator)
-
-    response = client.post(reverse("flag_curation_update", args=[flag.id]), {"status": "ACCEPTED"})
-
-    assert response.status_code == 200
-    flag.refresh_from_db()
-    assert flag.status == "ACCEPTED"
 
 
 @pytest.mark.django_db

@@ -1,7 +1,6 @@
 use std::{
-    cmp::max,
     collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{Read, Write},
     path::Path,
     str::FromStr,
@@ -10,25 +9,22 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use file_guard::Lock;
 use futures_util::future::join_all;
-use itertools::{Either, Itertools};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use itertools::Itertools;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use tokio::{
-    runtime::Handle,
-    sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock},
-    task::spawn_blocking,
-};
+use tokio::sync::oneshot;
 
 use crate::{
     agreement::Agreement,
     blacklist_providers::BlacklistProvider,
-    constants::{INDEX_VERSION, ITEM_FACTORY, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE},
-    index::{PageIoError, pack_page, read_index_page, tokenize_document, write_index_page},
-    rank::{HeuristicRanker, Ranker},
+    constants::{
+        INDEX_VERSION, ITEM_FACTORY, MAX_USER_IDS, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE,
+    },
+    index::{PageIoError, pack_page, tokenize_document},
+    partition::{PageRequest, Partitions},
+    rank::Ranker,
     tokenizer::clean_unicode,
 };
 
@@ -126,6 +122,21 @@ pub struct Document {
     last_crawled: Option<i64>,
     #[serde(default, deserialize_with = "known_or_none")]
     source: Option<DocumentSource>,
+}
+
+/// A URL to take out of the documents a term retrieves.
+#[derive(Deserialize)]
+pub struct Removal {
+    pub term: String,
+    pub url: String,
+}
+
+impl Removal {
+    /// Whether `doc` is this URL and belongs to the term, as `retrieve` sees it: a document
+    /// with no term belongs to every term on its page.
+    pub(crate) fn matches(&self, doc: &Document) -> bool {
+        doc.url == self.url && doc.term.as_ref().is_none_or(|term| *term == self.term)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -265,26 +276,66 @@ impl TinyIndexMetadata {
     }
 }
 
-struct ReadPageLock {
-    process_lock: file_guard::FileGuard<Arc<File>>,
-    _task_lock: OwnedRwLockReadGuard<()>,
-}
-
-struct WritePageLock {
-    process_lock: file_guard::FileGuard<Arc<File>>,
-    _task_lock: OwnedRwLockWriteGuard<()>,
-}
-
-#[derive(Debug, Clone)]
+/// A handle on an index file. Each page belongs to one of the index's owner threads, which
+/// does every read and write of it, so pages need no locks. Clones share the threads, which
+/// stop when the last clone is dropped.
+#[derive(Clone)]
 pub struct TinyIndex {
-    index_file: Arc<File>,
     mode: IndexMode,
     metadata: Arc<TinyIndexMetadata>,
-    page_locks: Arc<Vec<Arc<RwLock<()>>>>,
+    partitions: Arc<Partitions>,
 }
 
 impl TinyIndex {
-    pub fn from_file(path: &Path, mode: IndexMode) -> anyhow::Result<TinyIndex> {
+    /// Opens the index at `path`, with `num_threads` owner threads for its pages.
+    ///
+    /// In `WRITE` mode it takes an exclusive `flock` on the whole file, held while any clone
+    /// is alive, so only one process ever writes the index.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file can't be read, isn't an index, `num_threads` is zero, or, in `WRITE`
+    /// mode, another process has the index open for writing.
+    pub fn from_file(
+        path: &Path,
+        mode: IndexMode,
+        num_threads: usize,
+    ) -> anyhow::Result<TinyIndex> {
+        let (file, metadata) = Self::open_file(path, &mode)?;
+        if matches!(mode, IndexMode::WRITE) {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => bail!(
+                    "Index file '{}' is already open for writing by another process",
+                    path.display()
+                ),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("Could not lock the index file");
+                }
+            }
+        }
+        Self::start(file, metadata, mode, num_threads)
+    }
+
+    /// Opens the index at `path` for writing as `from_file` does, but if another process has
+    /// it open for writing, waits until it closes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file can't be read, isn't an index, can't be locked, or `num_threads` is
+    /// zero.
+    pub async fn open_when_unlocked(path: &Path, num_threads: usize) -> anyhow::Result<TinyIndex> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = Self::open_file(&path, &IndexMode::WRITE)?;
+            file.lock().context("Could not lock the index file")?;
+            Self::start(file, metadata, IndexMode::WRITE, num_threads)
+        })
+        .await
+        .context("Could not wait for the index's lock")?
+    }
+
+    fn open_file(path: &Path, mode: &IndexMode) -> anyhow::Result<(File, TinyIndexMetadata)> {
         let mut file = File::open(path)?;
         let mut metadata_bytes: [u8; 4096] = [0; METADATA_SIZE!()];
         file.read_exact(&mut metadata_bytes)?;
@@ -297,31 +348,24 @@ impl TinyIndex {
                 ITEM_FACTORY
             );
         }
-        let file = match mode {
-            IndexMode::READ => File::options()
-                .read(true)
-                .write(false)
-                .create(false)
-                .truncate(false)
-                .open(path),
-            IndexMode::WRITE => File::options()
-                .read(true)
-                .write(true)
-                .create(false)
-                .truncate(false)
-                .open(path),
-        }?;
+        let file = File::options()
+            .read(true)
+            .write(matches!(mode, IndexMode::WRITE))
+            .open(path)?;
+        Ok((file, metadata))
+    }
 
-        let mut page_locks = Vec::new();
-        for _ in 0..metadata.num_pages {
-            page_locks.push(Arc::new(RwLock::new(())));
-        }
-
+    fn start(
+        file: File,
+        metadata: TinyIndexMetadata,
+        mode: IndexMode,
+        num_threads: usize,
+    ) -> anyhow::Result<TinyIndex> {
+        let partitions = Partitions::start(&Arc::new(file), metadata.page_size, num_threads)?;
         Ok(Self {
-            index_file: Arc::new(file),
             mode,
             metadata: Arc::new(metadata),
-            page_locks: Arc::new(page_locks),
+            partitions: Arc::new(partitions),
         })
     }
     fn create(path: &Path, num_pages: usize, overwrite: bool) -> anyhow::Result<TinyIndex> {
@@ -340,7 +384,7 @@ impl TinyIndex {
         }
         file.flush()?;
         drop(file);
-        Self::from_file(path, IndexMode::READ)
+        Self::from_file(path, IndexMode::READ, 1)
     }
     fn validate(&self, num_pages: usize, page_size: usize) -> anyhow::Result<()> {
         if self.metadata.num_pages != num_pages || self.metadata.page_size != page_size {
@@ -353,71 +397,92 @@ impl TinyIndex {
         Ok(())
     }
 
-    async fn lock_page_read_only(&self, page: usize) -> anyhow::Result<ReadPageLock> {
-        let start: usize = page * self.metadata.page_size + METADATA_SIZE!();
-        let process_lock = file_guard::lock(
-            self.index_file.clone(),
-            Lock::Shared,
-            start,
-            self.metadata.page_size,
-        )?;
-        let Some(task_lock) = self.page_locks.get(page) else {
-            bail!("Invalid page number");
-        };
-        let task_lock = task_lock.clone().read_owned().await;
-        Ok(ReadPageLock {
-            _task_lock: task_lock,
-            process_lock,
-        })
+    /// The documents on `term`'s page that belong to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the page can't be read or doesn't decode, or its owner thread has stopped.
+    pub async fn retrieve(&self, term: &str) -> anyhow::Result<Vec<Document>> {
+        let page = self.get_key_page_index(term);
+        let (reply, receiver) = oneshot::channel();
+        self.partitions.send(PageRequest::Retrieve {
+            page,
+            term: term.to_owned(),
+            reply,
+        })?;
+        let documents = receiver.await.context("The index owner thread stopped")??;
+        Ok(documents)
     }
 
-    async fn lock_page_write(&self, page: usize) -> anyhow::Result<WritePageLock> {
+    /// Removes each URL from the documents its term retrieves. The pages' owner threads do
+    /// the work, after any write to the page queued before it. A page that can't be read or
+    /// written is skipped, and its owner says why. Returns how many distinct URLs were
+    /// removed, however many pages each was on.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the index is read only or an owner thread has stopped.
+    pub async fn remove(&self, removals: Vec<Removal>) -> anyhow::Result<usize> {
         if matches!(self.mode, IndexMode::READ) {
             bail!("Index is in read only mode");
         }
-        let start: usize = page * self.metadata.page_size + METADATA_SIZE!();
-        let process_lock = file_guard::lock(
-            self.index_file.clone(),
-            Lock::Exclusive,
-            start,
-            self.metadata.page_size,
-        )?;
-        let Some(task_lock) = self.page_locks.get(page) else {
-            bail!("Invalid page number");
+        let mut page_removals: HashMap<usize, Vec<Removal>> = HashMap::new();
+        for removal in removals {
+            let page = self.get_key_page_index(&removal.term);
+            page_removals.entry(page).or_default().push(removal);
+        }
+        let mut receivers = Vec::with_capacity(page_removals.len());
+        for (page, removals) in page_removals {
+            let (reply, receiver) = oneshot::channel();
+            self.partitions.send(PageRequest::Remove {
+                page,
+                removals,
+                reply,
+            })?;
+            receivers.push(receiver);
+        }
+        let removed_urls: HashSet<String> = join_all(receivers)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+        Ok(removed_urls.len())
+    }
+
+    /// The bytes of `num_pages` pages from `start_page` on, as they are in the file. Each
+    /// page is read by its owner thread, after any write to it queued before, so no page is
+    /// caught half-written.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the pages run past the end of the index, a page can't be read, or an owner
+    /// thread has stopped.
+    pub async fn read_pages(&self, start_page: usize, num_pages: usize) -> anyhow::Result<Vec<u8>> {
+        let end_page = start_page
+            .checked_add(num_pages)
+            .filter(|end_page| *end_page <= self.metadata.num_pages);
+        let Some(end_page) = end_page else {
+            bail!(
+                "{num_pages} pages from page {start_page} are not all in an index of {} pages",
+                self.metadata.num_pages
+            );
         };
-        let task_lock = task_lock.clone().write_owned().await;
-        Ok(WritePageLock {
-            _task_lock: task_lock,
-            process_lock,
-        })
-    }
-
-    fn get_page<T: for<'a> Deserialize<'a>>(
-        lock: Either<&ReadPageLock, &WritePageLock>,
-        term: Option<&str>,
-    ) -> anyhow::Result<Vec<T>> {
-        let process_lock = lock.either(|r| &r.process_lock, |w| &w.process_lock);
-        Ok(read_index_page(
-            process_lock,
-            process_lock.offset() as u64,
-            process_lock.len(),
-            term,
-        )?)
-    }
-
-    pub async fn retrieve<T: for<'a> Deserialize<'a>>(&self, term: &str) -> anyhow::Result<Vec<T>> {
-        let page = self.get_key_page_index(term);
-        let lock = self.lock_page_read_only(page).await?;
-        Self::get_page(Either::Left(&lock), Some(term))
-    }
-
-    fn store_in_page<T: Serialize>(lock: &WritePageLock, values: &[T]) -> anyhow::Result<usize> {
-        Ok(write_index_page(
-            &lock.process_lock,
-            lock.process_lock.offset() as u64,
-            lock.process_lock.len(),
-            values,
-        )?)
+        let mut receivers = Vec::with_capacity(num_pages);
+        for page in start_page..end_page {
+            let (reply, receiver) = oneshot::channel();
+            self.partitions.send(PageRequest::Read { page, reply })?;
+            receivers.push((page, receiver));
+        }
+        let mut bytes = Vec::with_capacity(num_pages * self.metadata.page_size);
+        for (page, receiver) in receivers {
+            let page_bytes = receiver
+                .await
+                .context("The index owner thread stopped")?
+                .with_context(|| format!("Could not read index page {page}"))?;
+            bytes.extend_from_slice(&page_bytes);
+        }
+        Ok(bytes)
     }
 
     #[must_use]
@@ -425,67 +490,34 @@ impl TinyIndex {
         murmurhash32::murmurhash3_with_seed::<0>(key.as_bytes()) as usize % self.metadata.num_pages
     }
 
-    /// Merges each page's new documents into it and writes it back. Each page has its own
-    /// lock and is read and written independently, so the pages are done in parallel.
+    /// Merges each page's new documents into it and writes it back. The pages' owner threads
+    /// do the work, so the pages are done in parallel. A page that can't be written is
+    /// skipped, and its owner says why.
     async fn store_pages(
         &self,
         page_documents: HashMap<usize, Vec<Document>>,
         mark_term_synced: Option<&String>,
-    ) -> Vec<StoredPage> {
-        let stored: Vec<_> = join_all(
-            page_documents
-                .into_par_iter()
-                .map(|(page, docs)| (page, docs, self.clone()))
-                .map(|(page, docs, index)| {
-                    let mark_term_synced = mark_term_synced.map(std::borrow::ToOwned::to_owned);
-                    async move {
-                        spawn_blocking(move || {
-                            Handle::current().block_on(async move {
-                                index
-                                    .store_page(page, &docs, mark_term_synced.as_ref())
-                                    .await
-                            })
-                        })
-                        .await
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await;
-        stored.into_iter().flatten_ok().flatten().collect()
-    }
-
-    async fn store_page(
-        &self,
-        page: usize,
-        docs: &[Document],
-        mark_term_synced: Option<&String>,
-    ) -> Option<StoredPage> {
-        let Ok(lock) = self.lock_page_write(page).await else {
-            eprintln!("Skipping index page {page}");
-            return None;
-        };
-        let Ok(existing_documents) = TinyIndex::get_page(Either::Right(&lock), None) else {
-            eprintln!("Skipping index page {page}");
-            return None;
-        };
-        let stored_copy = find_stored_copies(docs, &existing_documents);
-        let mut combined_documents = combine_documents(
-            &existing_documents,
-            docs,
-            mark_term_synced,
-            &HeuristicRanker::new(f32::NEG_INFINITY),
-        );
-        let Ok(num_stored) = TinyIndex::store_in_page(&lock, &combined_documents) else {
-            eprintln!("Skipping index page {page}");
-            return None;
-        };
-        combined_documents.truncate(num_stored);
-        Some(StoredPage {
-            stored: combined_documents,
-            existing: existing_documents,
-            stored_copies: stored_copy,
-        })
+    ) -> anyhow::Result<Vec<StoredPage>> {
+        if matches!(self.mode, IndexMode::READ) {
+            bail!("Index is in read only mode");
+        }
+        let num_pages = self.metadata.num_pages;
+        if let Some(page) = page_documents.keys().find(|page| **page >= num_pages) {
+            bail!("Page {page} is not in an index of {num_pages} pages");
+        }
+        let mut receivers = Vec::with_capacity(page_documents.len());
+        for (page, docs) in page_documents {
+            let (reply, receiver) = oneshot::channel();
+            self.partitions.send(PageRequest::Merge {
+                page,
+                docs,
+                mark_term_synced: mark_term_synced.cloned(),
+                reply,
+            })?;
+            receivers.push(receiver);
+        }
+        let replies = join_all(receivers).await;
+        Ok(replies.into_iter().filter_map(Result::ok).collect())
     }
 
     pub async fn index_documents<I, T: BlacklistProvider>(
@@ -496,9 +528,6 @@ impl TinyIndex {
     where
         I: IntoIterator<Item = Document>,
     {
-        if matches!(self.mode, IndexMode::READ) {
-            bail!("index_documents can only be done with IndexMode::WRITE");
-        }
         let mut page_documents = Vec::new();
         let mut submitted_by_url: HashMap<String, Document> = HashMap::new();
 
@@ -527,7 +556,7 @@ impl TinyIndex {
         let mut held_urls: HashSet<String> = HashSet::new();
         let mut copies: HashMap<String, Vec<Document>> = HashMap::new();
 
-        for page in self.store_pages(page_documents, None).await {
+        for page in self.store_pages(page_documents, None).await? {
             for stored in page.stored {
                 if !matches!(stored.state, Some(DocumentState::SyncedWithMainIndex))
                     && let Some(term) = stored.term()
@@ -603,7 +632,7 @@ impl TinyIndex {
     ) -> anyhow::Result<HashMap<String, usize>> {
         let mut new_page_doc_counts: HashMap<String, usize> = HashMap::new();
 
-        for page in self.store_pages(page_documents, mark_term_synced).await {
+        for page in self.store_pages(page_documents, mark_term_synced).await? {
             for stored in page.stored {
                 if !matches!(stored.state, Some(DocumentState::SyncedWithMainIndex))
                     && let Some(term) = stored.term()
@@ -631,7 +660,7 @@ pub fn create_index(
         return Ok(());
     }
 
-    match TinyIndex::from_file(index_path, IndexMode::READ) {
+    match TinyIndex::from_file(index_path, IndexMode::READ, 1) {
         Ok(index) => {
             println!("======================================");
             println!("Found existing index at {}", index_path.display());
@@ -691,34 +720,65 @@ impl IndexedDocuments {
     }
 }
 
-#[derive(Default)]
-pub struct StoredPage {
-    stored: Vec<Document>,
-    existing: Vec<Document>,
-    stored_copies: Vec<Document>,
+/// A document as a page holds it: the array Python's `Document.as_tuple` makes, in the same
+/// field order with the trailing Nones cut off, so Python reads the pages Rust writes. Field
+/// names would also cost page bytes, so a page would hold fewer documents.
+pub struct PageItem<'a>(pub &'a Document);
+
+impl Serialize for PageItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let document = self.0;
+        let mut items = vec![
+            Value::from(document.title.as_str()),
+            Value::from(document.url.as_str()),
+            Value::from(document.extract.as_str()),
+            Value::from(document.score),
+            Value::from(document.term.as_deref()),
+            Value::from(document.state.clone().map(i64::from)),
+            Value::from(document.user_ids.clone()),
+            Value::from(document.last_crawled),
+            Value::from(document.source.clone().map(i64::from)),
+        ];
+        while items.last().is_some_and(Value::is_null) {
+            items.pop();
+        }
+        items.serialize(serializer)
+    }
 }
 
-fn find_stored_copies<'b, 'a, I, J>(incoming: I, existing: J) -> Vec<Document>
+#[derive(Default)]
+pub struct StoredPage {
+    pub(crate) stored: Vec<Document>,
+    pub(crate) existing: Vec<Document>,
+    pub(crate) stored_copies: Vec<Document>,
+}
+
+pub(crate) fn find_stored_copies<'b, 'a, I, J>(incoming: I, existing: J) -> Vec<Document>
 where
     I: IntoIterator<Item = &'b Document>,
     J: IntoIterator<Item = &'a Document>,
 {
-    let submitters_by_url = incoming
-        .into_iter()
-        .filter_map(|v| v.user_ids.clone().map(|user_ids| (v.url.clone(), user_ids)))
-        .flat_map(|(url, user_ids)| user_ids.into_iter().map(move |id| (url.clone(), id)))
-        .collect::<HashSet<_>>();
+    let mut submitters_by_url: HashMap<&str, HashSet<i32>> = HashMap::new();
+    for document in incoming {
+        let submitters = submitters_by_url.entry(&document.url).or_default();
+        submitters.extend(document.user_ids.iter().flatten());
+    }
     let mut stored_copies = Vec::new();
     for document in existing {
-        let attributed: bool = !document
+        // A curated copy or a copy of Staan's has no author of its own, yet takes on the
+        // user_ids of the copies it beats, so its last id names one of them.
+        let attributed = !document
             .state
             .as_ref()
             .is_some_and(DocumentState::is_curated)
             && document.source.is_none();
+        // Another crawler's copy: the stored text may be this crawler's own, from an earlier
+        // submission, and comparing that with itself says nothing.
         if attributed
-            && let Some(author_ids) = &document.user_ids
-            && let Some(author_id) = author_ids.last()
-            && submitters_by_url.contains(&(document.url.clone(), *author_id))
+            && let Some(&author_id) = document.user_ids.iter().flatten().last()
+            && let Some(submitters) = submitters_by_url.get(document.url.as_str())
+            && !submitters.is_empty()
+            && !submitters.contains(&author_id)
         {
             stored_copies.push(document.clone());
         }
@@ -739,10 +799,15 @@ impl DocumentState {
     }
 }
 
-/// Ranks and deduplicates a page's documents. Everything up to the end works on borrowed
-/// documents, so each document that is kept is cloned once, and only a document merged
-/// from several copies is built anew.
-fn combine_documents<'a, I, J, R: Ranker>(
+/// Ranks and deduplicates a page's documents, keeping the first copy of each URL and then
+/// the first document of each title. A document dropped for its title is dropped whole, its
+/// user ids with it, since it is another URL's.
+///
+/// The kept copy of a URL takes the latest crawl time of all its copies, and their user ids
+/// with its own last. Only that last id is ever used: it is the author of the text the page
+/// holds, whom agreements credit (see `existing_user_id` in
+/// `mwmbl/crawler/agreement_rollups.py`). The ids before it are never read.
+pub(crate) fn combine_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
     mark_term_synced: Option<&String>,
@@ -753,57 +818,47 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let sorted = sort_documents(existing_documents, documents, ranker);
-    let mut values: Vec<(usize, Document)> = sorted
+    let copies_by_url = sorted.iter().copied().into_group_map_by(|doc| doc.url());
+    let mut seen_titles = HashSet::new();
+    sorted
         .into_iter()
-        .cloned()
-        .enumerate()
-        .map(|(order, doc)| (doc.url.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .map(|(order, doc)| (doc.title.clone(), (order, doc)))
-        .into_group_map()
-        .into_values()
-        .filter_map(merge_user_ids_last_crawled)
-        .collect();
-    values.sort_by_key(|v| v.0);
-    values
-        .into_iter()
-        .map(|v| {
-            let mut doc = v.1;
+        .unique_by(|doc| doc.url())
+        .filter(|doc| seen_titles.insert(doc.title()))
+        .map(|doc| {
+            let copies = copies_by_url.get(doc.url()).map_or(&[][..], Vec::as_slice);
+            let mut kept = doc.clone();
+            kept.last_crawled = copies.iter().filter_map(|copy| copy.last_crawled).max();
+            kept.user_ids = user_ids_author_last(copies);
             if mark_term_synced.is_some()
-                && doc.state.is_none()
-                && doc.term.as_ref() == mark_term_synced
+                && kept.state.is_none()
+                && kept.term.as_ref() == mark_term_synced
             {
-                doc.state = Some(DocumentState::SyncedWithMainIndex);
+                kept.state = Some(DocumentState::SyncedWithMainIndex);
             }
-            doc
+            kept
         })
         .collect()
 }
 
-/// The first document, with the history of all of them: the latest crawl, and every
-/// user id, latest crawl last. A document with no other copies is returned as it is.
-fn merge_user_ids_last_crawled(mut docs: Vec<(usize, Document)>) -> Option<(usize, Document)> {
-    if docs.len() <= 1 {
-        return docs.pop();
-    }
-    let (idx, mut best_doc) = docs
-        .first()
-        .map(|(idx, best_doc)| (*idx, best_doc.to_owned()))?;
-    docs.sort_by_key(|(_, doc)| doc.last_crawled.unwrap_or(i64::MIN));
+/// The user ids of a URL's copies, the first copy's last, keeping the last `MAX_USER_IDS`.
+fn user_ids_author_last(copies: &[&Document]) -> Option<Vec<i32>> {
+    let (kept, others) = copies.split_first()?;
     let mut user_ids: Vec<i32> = Vec::new();
-    for (_, doc) in docs {
-        best_doc.last_crawled = max(best_doc.last_crawled, doc.last_crawled);
-        for &id in doc.user_ids.iter().flatten() {
-            user_ids.retain(|v| *v != id);
-            user_ids.push(id);
-        }
+    for &id in others
+        .iter()
+        .chain([kept])
+        .flat_map(|copy| copy.user_ids.iter().flatten())
+    {
+        user_ids.retain(|&other| other != id);
+        user_ids.push(id);
     }
-    best_doc.user_ids = Some(user_ids);
-    Some((idx, best_doc))
+    let excess = user_ids.len().saturating_sub(MAX_USER_IDS);
+    user_ids.drain(..excess);
+    (!user_ids.is_empty()).then_some(user_ids)
 }
 
+/// Curated documents first, then widgets, then the rest by rank within their term. Only
+/// terms with incoming documents are ranked again; the rest keep the page's order.
 fn sort_documents<'a, I, J, R: Ranker>(
     existing_documents: J,
     documents: I,
@@ -814,51 +869,68 @@ where
     J: IntoIterator<Item = &'a Document>,
 {
     let mut curated = Vec::new();
-    let mut widgets = Vec::new();
-    let mut widgets_urls = HashSet::new();
+    let mut existing_widgets = Vec::new();
     let mut existing_other = Vec::new();
-
     for doc in existing_documents {
         if doc.state.as_ref().is_some_and(DocumentState::is_curated) {
             curated.push(doc);
-        } else if matches!(&doc.source, Some(DocumentSource::Widget)) {
-            widgets_urls.insert(doc.url.clone());
-            widgets.push(doc);
+        } else if is_widget(doc) {
+            existing_widgets.push(doc);
         } else {
             existing_other.push(doc);
         }
     }
+    let (incoming_widgets, incoming_other): (Vec<_>, Vec<_>) =
+        documents.into_iter().partition(|doc| is_widget(doc));
 
-    let mut other_documents = Vec::new();
-
-    for doc in documents {
-        if matches!(doc.source, Some(DocumentSource::Widget)) {
-            if !widgets_urls.contains(&doc.url) {
-                widgets.push(doc);
-            }
-        } else {
-            other_documents.push(doc);
-        }
-    }
-
-    let mut sorted_documents: Vec<_> = other_documents
+    let incoming_terms: HashSet<&str> = incoming_other
+        .iter()
+        .filter_map(|doc| doc.term.as_deref())
+        .collect();
+    let mut by_rank: Vec<(usize, &Document)> = incoming_other
         .into_iter()
         .chain(existing_other)
         .filter_map(|doc| Some((doc.term.as_deref()?, doc)))
         .into_group_map()
         .into_iter()
         .flat_map(|(term, docs)| {
-            ranker
-                .order_results(&term.split_whitespace().collect::<Vec<&str>>(), &docs, true)
-                .into_iter()
-                .enumerate()
+            let ordered = if incoming_terms.contains(term) {
+                let terms: Vec<&str> = term.split_whitespace().collect();
+                ranker.order_results(&terms, &docs, true)
+            } else {
+                docs
+            };
+            ordered.into_iter().enumerate()
         })
         .collect();
-    sorted_documents.sort_by_key(|v| v.0);
+    by_rank.sort_by_key(|(position, _)| *position);
 
     curated
         .into_iter()
-        .chain(widgets)
-        .chain(sorted_documents.into_iter().map(|v| v.1))
+        .chain(replace_widgets(existing_widgets, &incoming_widgets))
+        .chain(by_rank.into_iter().map(|(_, doc)| doc))
         .collect()
+}
+
+fn is_widget(doc: &Document) -> bool {
+    matches!(doc.source, Some(DocumentSource::Widget))
+}
+
+/// The page's widgets, each one stored again replaced where it was, then the new ones.
+fn replace_widgets<'a>(
+    existing: Vec<&'a Document>,
+    incoming: &[&'a Document],
+) -> Vec<&'a Document> {
+    let mut replacements: HashMap<&str, &Document> =
+        incoming.iter().map(|doc| (doc.url(), *doc)).collect();
+    let mut widgets: Vec<&Document> = existing
+        .into_iter()
+        .map(|old| replacements.remove(old.url()).unwrap_or(old))
+        .collect();
+    widgets.extend(
+        incoming
+            .iter()
+            .filter_map(|doc| replacements.remove(doc.url())),
+    );
+    widgets
 }

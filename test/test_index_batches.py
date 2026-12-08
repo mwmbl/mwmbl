@@ -8,94 +8,11 @@ import pytest
 from mwmbl.indexer.blacklist_providers import StaticBlacklistProvider
 from mwmbl.indexer.blacklist_snapshot import SnapshotBlacklist
 from mwmbl.indexer.index_batches import (
-    _merge_user_ids,
-    combine_documents,
     index_documents,
     index_results_against_query,
     index_widget_documents,
-    sort_documents,
 )
-from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, DocumentSource, DocumentState, TinyIndex
-
-
-class UrlRanker:
-    @staticmethod
-    def order_results(terms: list[str], pages: list[Document], is_complete: bool):
-        return sorted(pages, key=lambda doc: doc.url)
-
-
-def test_sort_documents():
-    existing_documents = [
-        Document(title="title1", url="1", extract="extract1", term="term1"),
-        Document(title="title2", url="4", extract="extract2", term="term2"),
-        Document(title="title3", url="6", extract="extract3", term="term3"),
-        Document(title="title4", url="5", extract="extract4", term="term3"),
-    ]
-
-    documents = [
-        Document(title="title5", url="2", extract="extract5", term="term1"),
-        Document(title="title6", url="3", extract="extract6", term="term2"),
-    ]
-
-    # Sort the documents
-    sorted_documents = sort_documents(documents, existing_documents, UrlRanker())
-
-    # Existing terms without new documents should not be sorted
-    assert sorted_documents == [
-        Document(title="title1", url="1", extract="extract1", term="term1"),
-        Document(title="title6", url="3", extract="extract6", term="term2"),
-        Document(title="title3", url="6", extract="extract3", term="term3"),
-        Document(title="title5", url="2", extract="extract5", term="term1"),
-        Document(title="title2", url="4", extract="extract2", term="term2"),
-        Document(title="title4", url="5", extract="extract4", term="term3"),
-    ]
-
-
-def test_sort_documents_curated_items_first():
-    existing_documents = [
-        Document(title="title1", url="1", extract="extract1", term="term1"),
-        Document(title="title2", url="4", extract="extract2", term="term2"),
-        Document(title="title3", url="6", extract="extract3", term="term1", state=DocumentState.ORGANIC_APPROVED),
-        Document(title="title4", url="5", extract="extract4", term="term2", state=DocumentState.ORGANIC_APPROVED),
-    ]
-
-    documents = [
-        Document(title="title5", url="2", extract="extract5", term="term1"),
-        Document(title="title6", url="3", extract="extract6", term="term2"),
-    ]
-
-    # Sort the documents
-    sorted_documents = sort_documents(documents, existing_documents, UrlRanker())
-
-    # Curated items should be first
-    assert sorted_documents == [
-        Document(title="title3", url="6", extract="extract3", term="term1", state=DocumentState.ORGANIC_APPROVED),
-        Document(title="title4", url="5", extract="extract4", term="term2", state=DocumentState.ORGANIC_APPROVED),
-        Document(title="title1", url="1", extract="extract1", term="term1"),
-        Document(title="title6", url="3", extract="extract6", term="term2"),
-        Document(title="title5", url="2", extract="extract5", term="term1"),
-        Document(title="title2", url="4", extract="extract2", term="term2"),
-    ]
-
-
-def test_sort_documents_duplicates_keep_synced_state():
-    existing_documents = [
-        Document(title="title1", url="1", extract="extract1", term="term1", state=DocumentState.SYNCED_WITH_MAIN_INDEX),
-    ]
-
-    documents = [
-        Document(title="title1", url="1", extract="extract1", term="term1"),
-    ]
-
-    # Sort the documents
-    combined_documents = combine_documents(documents, existing_documents, mark_synced=False, ranker=UrlRanker())
-    print("Combined documents", combined_documents)
-
-    # Curated items should be first
-    assert combined_documents == [
-        Document(title="title1", url="1", extract="extract1", term="term1", state=DocumentState.SYNCED_WITH_MAIN_INDEX),
-    ]
-
+from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, DocumentSource, TinyIndex
 
 # ---------------------------------------------------------------------------
 # index_results_against_query
@@ -155,88 +72,6 @@ def test_index_results_against_query_keeps_title_only_documents():
         with TinyIndex(Document, index_path, "r") as indexer:
             kitsas_urls = {d.url for d in indexer.retrieve("kitsas")}
         assert kitsas_urls == {doc.url}
-
-
-# ---------------------------------------------------------------------------
-# _merge_user_ids
-# ---------------------------------------------------------------------------
-
-
-def test_merge_user_ids_empty_existing():
-    assert _merge_user_ids(None, [1]) == [1]
-
-
-def test_merge_user_ids_basic():
-    assert _merge_user_ids([1], [2]) == [1, 2]
-
-
-def test_merge_user_ids_deduplication_moves_to_end():
-    # User already present moves to most-recent position
-    assert _merge_user_ids([1, 2], [1]) == [2, 1]
-
-
-def test_merge_user_ids_capped_at_max():
-    assert _merge_user_ids([1, 2], [3]) == [2, 3]
-
-
-def test_merge_user_ids_both_none():
-    assert _merge_user_ids(None, None) is None
-
-
-# ---------------------------------------------------------------------------
-# combine_documents: user_ids and last_crawled merging
-# ---------------------------------------------------------------------------
-
-
-def test_combine_documents_merges_user_ids_for_same_url():
-    existing = [Document(title="t", url="http://a.com", extract="e", term="q", user_ids=[1])]
-    new_docs = [Document(title="t", url="http://a.com", extract="e", term="q", user_ids=[2])]
-    combined = combine_documents(existing, new_docs, mark_synced=False, ranker=UrlRanker())
-    assert len(combined) == 1
-    assert set(combined[0].user_ids) == {1, 2}
-
-
-def test_combine_documents_uses_max_last_crawled():
-    existing = [Document(title="t", url="http://a.com", extract="e", term="q", last_crawled=1000)]
-    new_docs = [Document(title="t", url="http://a.com", extract="e", term="q", last_crawled=2000)]
-    combined = combine_documents(existing, new_docs, mark_synced=False, ranker=UrlRanker())
-    assert combined[0].last_crawled == 2000
-
-
-def test_combine_documents_propagates_user_ids_to_winner():
-    """When multiple docs share a URL, whichever wins carries the merged user_ids."""
-    existing = [Document(title="old", url="http://a.com", extract="e1", term="q", user_ids=[1])]
-    new_docs = [Document(title="new", url="http://a.com", extract="e2", term="q", user_ids=[2])]
-    combined = combine_documents(existing, new_docs, mark_synced=False, ranker=UrlRanker())
-    assert len(combined) == 1
-    assert 1 in combined[0].user_ids
-    assert 2 in combined[0].user_ids
-
-
-@pytest.mark.parametrize(
-    "existing_ids, existing_extract, incoming_extract, expected",
-    [
-        ([1], "a longer extract", "short", [3, 1]),
-        ([1], "short", "a longer extract", [1, 3]),
-        # The kept copy's ids keep their order, its author last, when the cap drops the rest.
-        ([1, 2], "a longer extract", "short", [1, 2]),
-    ],
-)
-def test_combine_documents_puts_the_kept_texts_author_last(existing_ids, existing_extract, incoming_extract, expected):
-    """mwmbl.indexer.agreement reads the author of a stored copy's text off the end of its
-    user_ids, whichever copy ranks first."""
-    existing = [Document(title="t", url="http://a.com", extract=existing_extract, term="q", user_ids=existing_ids)]
-    new_docs = [Document(title="t", url="http://a.com", extract=incoming_extract, term="q", user_ids=[3])]
-
-    (kept,) = combine_documents(existing, new_docs, mark_synced=False, ranker=LongestExtractRanker())
-
-    assert kept.user_ids == expected
-
-
-class LongestExtractRanker:
-    @staticmethod
-    def order_results(terms: list[str], pages: list[Document], is_complete: bool):
-        return sorted(pages, key=lambda doc: -len(doc.extract))
 
 
 # ---------------------------------------------------------------------------
@@ -333,27 +168,6 @@ def test_index_results_against_query_cleans_text_that_cannot_be_stored(index_pat
     with TinyIndex(item_factory=Document, index_path=index_path, mode="r") as index:
         stored = index.retrieve("rust")
     assert [d.title for d in stored] == ["Rust "]
-
-
-def test_sort_documents_puts_widgets_after_curated_and_before_the_rest():
-    curated = Document("curated", "c", "x", term="weather", state=DocumentState.FROM_USER_APPROVED)
-    ordinary = Document("ordinary", "a", "x", term="widget:weather york")
-    widget = Document("York weather", "w1", "x", term="widget:weather york", source=DocumentSource.WIDGET)
-    new_widget = Document("Paris weather", "w2", "x", term="widget:paris weather", source=DocumentSource.WIDGET)
-
-    sorted_documents = sort_documents([new_widget], [ordinary, widget, curated], UrlRanker())
-
-    assert [doc.url for doc in sorted_documents] == ["c", "w1", "w2", "a"]
-
-
-def test_sort_documents_replaces_a_widget_where_it_was_stored():
-    first = Document("First", "w1", "x", term="widget:a b", source=DocumentSource.WIDGET)
-    second = Document("Second", "w2", "x", term="widget:a b", source=DocumentSource.WIDGET)
-    updated = Document("First, updated", "w1", "y", term="widget:a b", source=DocumentSource.WIDGET)
-
-    sorted_documents = sort_documents([updated], [first, second], UrlRanker())
-
-    assert [doc.title for doc in sorted_documents] == ["First, updated", "Second"]
 
 
 def test_index_widget_documents_files_them_under_their_key():
