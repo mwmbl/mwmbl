@@ -7,6 +7,10 @@ edition = "2024"
 name = "mwmbl-index-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "mwmbl-build-term-idf"
+path = "src/bin/build_term_idf.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8"

@@ -18,6 +18,7 @@
 //! client ever does a read-modify-write of a page itself.
 
 pub mod api;
+pub mod term_idf;
 
 use std::{fs, io::ErrorKind, path::Path, sync::Arc};
 

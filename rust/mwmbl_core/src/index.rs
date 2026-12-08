@@ -266,6 +266,16 @@ pub fn read_index_page<T: DeserializeOwned>(
     decode_page(&page, term)
 }
 
+/// The documents on `page`, the bytes of one page of an index, for reading a dump that
+/// streams past rather than a file.
+///
+/// # Errors
+///
+/// Fails as [`read_index_page`] does once it has the bytes.
+pub fn decode_index_page<T: DeserializeOwned>(page: &[u8]) -> Result<Vec<T>, PageIoError> {
+    decode_page(page, None)
+}
+
 /// Writes as many of `documents` as fit over the page at `offset` in `file`, returning how
 /// many that is.
 ///
