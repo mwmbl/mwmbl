@@ -75,16 +75,29 @@ impl CuratedDomains {
 
         Ok(())
     }
+
+    /// Whether this host is a curated site, with or without its `www.` label.
     pub async fn is_domain_curated(&self, domain: &str) -> bool {
-        self.domains_set
-            .read()
-            .await
-            .contains(&domain_no_www(domain))
+        let curated = self.domains_set.read().await;
+        curation_covers(&curated, domain_no_www(domain))
+    }
+
+    async fn clears_listed_domain(&self, listed_domain: &str) -> bool {
+        let curated = self.domains_set.read().await;
+        curation_covers(&curated, listed_domain)
     }
 
     pub fn get_non_static_domains(&self) -> Arc<RwLock<Vec<String>>> {
         self.non_static_domains.clone()
     }
+}
+
+/// Whether this domain, or its `www.` form, is curated, as `domains_to_unblock` decides on
+/// the server. A submission arrives as whatever host was entered, so an approved
+/// `www.example.com` has to clear the `example.com` entry the lists hold. Nothing deeper
+/// is stripped, since clearing an apex for one approved subdomain would clear its siblings.
+fn curation_covers(curated: &HashSet<String>, domain: &str) -> bool {
+    curated.contains(domain) || curated.contains(&format!("www.{domain}"))
 }
 
 #[derive(Clone)]
@@ -105,7 +118,7 @@ impl<T: BlacklistProvider> CuratedBlacklistProvider<T> {
 impl<T: BlacklistProvider> BlacklistProvider for CuratedBlacklistProvider<T> {
     async fn is_domain_blacklisted(&self, domain: &str) -> bool {
         self.parent.is_domain_blacklisted(domain).await
-            && !self.curated_domains.is_domain_curated(domain).await
+            && !self.curated_domains.clears_listed_domain(domain).await
     }
     async fn refresh(&mut self) -> anyhow::Result<()> {
         self.curated_domains.refresh().await?;
@@ -201,5 +214,65 @@ mod tests {
         let blacklist =
             curated_blacklist(remote(&["spam.example"]), curated(&["sub.spam.example"]));
         assert!(blacklist.is_domain_blacklisted("sub.spam.example").await);
+    }
+
+    #[tokio::test]
+    async fn curating_an_apex_clears_it_for_its_www_host() {
+        let blacklist = curated_blacklist(
+            remote(&["contactmusic.com"]),
+            curated(&["contactmusic.com"]),
+        );
+        assert!(
+            !blacklist
+                .is_domain_blacklisted("www.contactmusic.com")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn curating_a_www_host_clears_its_listed_apex() {
+        let blacklist = curated_blacklist(
+            remote(&["contactmusic.com", "spam.example"]),
+            curated(&["www.contactmusic.com", "blog.spam.example"]),
+        );
+        assert!(!blacklist.is_domain_blacklisted("contactmusic.com").await);
+        assert!(
+            !blacklist
+                .is_domain_blacklisted("www.contactmusic.com")
+                .await
+        );
+        assert!(blacklist.is_domain_blacklisted("blog.spam.example").await);
+    }
+
+    #[tokio::test]
+    async fn a_host_is_curated_with_or_without_its_www_label() {
+        let curated_domains = curated(&["contactmusic.com", "www.pudding.cool"]);
+        assert!(
+            curated_domains
+                .is_domain_curated("www.contactmusic.com")
+                .await
+        );
+        assert!(curated_domains.is_domain_curated("contactmusic.com").await);
+        assert!(curated_domains.is_domain_curated("pudding.cool").await);
+        assert!(curated_domains.is_domain_curated("www.pudding.cool").await);
+        assert!(
+            !curated_domains
+                .is_domain_curated("blog.contactmusic.com")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn curating_the_www_form_of_an_excluded_domain_leaves_it_excluded() {
+        let blacklist = curated_blacklist(remote(&[]), curated(&["www.lain.ovh"]));
+        assert!(blacklist.is_domain_blacklisted("www.lain.ovh").await);
+        assert!(blacklist.is_domain_blacklisted("lain.ovh").await);
+    }
+
+    #[tokio::test]
+    async fn curating_an_apex_leaves_a_listed_www_host_blocked() {
+        let blacklist = curated_blacklist(remote(&["www.x.example"]), curated(&["x.example"]));
+        assert!(blacklist.is_domain_blacklisted("www.x.example").await);
+        assert!(!blacklist.is_domain_blacklisted("x.example").await);
     }
 }
