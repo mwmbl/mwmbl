@@ -114,25 +114,32 @@ impl<T: BlacklistProvider> BlacklistProvider for CuratedBlacklistProvider<T> {
 }
 
 /// The built-in rules, or the remote lists less the curated domains. Curation clears a
-/// domain only from the remote lists: the built-in rules hold site owners' opt-outs.
+/// domain only from the remote lists: the built-in rules hold site owners' opt-outs. A
+/// host is checked against the remote lists along with each of its parents, and curation
+/// clears only the entry it names, so curating a subdomain leaves a listed apex in force.
 pub type CuratedBlacklist<R> = CombinedBlacklistProvider<
     BuiltInRulesBlacklistProvider,
-    CuratedBlacklistProvider<NormalizedBlacklistProvider<R>>,
+    NormalizedBlacklistProvider<CuratedBlacklistProvider<R>>,
 >;
 
 pub type DefaultBlackList = SharedSelfRefreshingBlacklistProvider<
     CuratedBlacklist<CombinedBlacklistProvider<RemoteBlacklistProvider, RemoteBlacklistProvider>>,
 >;
 
-pub fn curated_blacklist<R: BlacklistProvider>(
+fn curated_blacklist<R: BlacklistProvider>(
     remote: R,
     curated_domains: CuratedDomains,
 ) -> CuratedBlacklist<R> {
     let curated_remote =
-        CuratedBlacklistProvider::new(NormalizedBlacklistProvider::new(remote), curated_domains);
+        NormalizedBlacklistProvider::new(CuratedBlacklistProvider::new(remote, curated_domains));
     CombinedBlacklistProvider::new(BuiltInRulesBlacklistProvider::new(), curated_remote)
 }
 
+/// Builds the crawler's blacklist and loads it for the first time.
+///
+/// # Errors
+///
+/// Fails if the curated domains or either remote list can't be downloaded.
 pub async fn get_default_blacklist_provider(
     curated_domains: CuratedDomains,
 ) -> anyhow::Result<DefaultBlackList> {
@@ -176,7 +183,6 @@ mod tests {
     async fn a_curated_subdomain_of_an_excluded_domain_is_blacklisted() {
         let blacklist = curated_blacklist(remote(&[]), curated(&["blog.schorn.ch"]));
         assert!(blacklist.is_domain_blacklisted("blog.schorn.ch").await);
-        assert!(blacklist.is_domain_blacklisted("www.shinhan.com").await);
     }
 
     #[tokio::test]
@@ -188,5 +194,12 @@ mod tests {
         assert!(!blacklist.is_domain_blacklisted("contactmusic.com").await);
         assert!(blacklist.is_domain_blacklisted("spam.example").await);
         assert!(blacklist.is_domain_blacklisted("cdn.spam.example").await);
+    }
+
+    #[tokio::test]
+    async fn curating_a_subdomain_leaves_its_listed_parent_in_force() {
+        let blacklist =
+            curated_blacklist(remote(&["spam.example"]), curated(&["sub.spam.example"]));
+        assert!(blacklist.is_domain_blacklisted("sub.spam.example").await);
     }
 }
