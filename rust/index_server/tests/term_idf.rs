@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use index_server::term_idf::TermCounts;
 use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
+use mwmbl_core::constants::{METADATA_BYTES, PAGE_BYTES};
+use mwmbl_core::index::decode_index_page;
 use mwmbl_core::indexer::{Document, IndexMode, TinyIndex, create_index};
 use mwmbl_core::top_terms::term_hash;
 
@@ -29,6 +31,16 @@ impl IndexFile {
 
     fn bytes(&self) -> Vec<u8> {
         std::fs::read(&self.path).unwrap()
+    }
+
+    fn num_copies(&self) -> usize {
+        let bytes = self.bytes();
+        bytes[METADATA_BYTES..]
+            .as_chunks::<PAGE_BYTES>()
+            .0
+            .iter()
+            .map(|page| decode_index_page::<Document>(page).unwrap().len())
+            .sum()
     }
 }
 
@@ -64,6 +76,7 @@ fn documents() -> Vec<Document> {
 #[tokio::test]
 async fn each_url_counts_once_however_many_copies_the_index_holds() {
     let index = IndexFile::new("once", documents()).await;
+    assert!(index.num_copies() > documents().len());
     let mut counts = TermCounts::new(1).unwrap();
 
     counts.add_index(index.bytes().as_slice()).unwrap();
@@ -124,7 +137,8 @@ async fn an_index_cut_short_or_run_on_fails() {
 async fn an_unreadable_page_is_skipped_and_counted() {
     let index = IndexFile::new("unreadable", documents()).await;
     let mut bytes = index.bytes();
-    bytes[4096..8192].fill(0xff);
+    let second_page = METADATA_BYTES + PAGE_BYTES;
+    bytes[second_page..second_page + PAGE_BYTES].fill(0xff);
     let mut counts = TermCounts::new(1).unwrap();
 
     counts.add_index(bytes.as_slice()).unwrap();

@@ -3,22 +3,47 @@
 //!
 //! Each URL is counted once, however many copies of it the index holds, and only a sample
 //! of URLs is counted: common terms are still measured precisely, and the rare ones fall
-//! below the cutoff anyway.
+//! below the cutoff anyway. Where a URL's copies differ, the first copy read supplies its
+//! terms.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::BufRead;
 
 use anyhow::{Context, bail};
-use mwmbl_core::constants::METADATA_BYTES;
+use mwmbl_core::constants::{METADATA_BYTES, PAGE_BYTES};
 use mwmbl_core::index::{PageIoError, decode_index_page};
 use mwmbl_core::indexer::{Document, TinyIndexMetadata};
 use mwmbl_core::top_terms::{TermIdf, candidate_terms, term_hash};
 
+/// Hashes a key that is already a well-mixed hash, a term's or a URL's, as itself. The
+/// maps hold tens of millions of keys, so `SipHash` would be most of the work.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+type ByHash = BuildHasherDefault<IdentityHasher>;
+
 /// How many documents of a sample each term appears in.
 pub struct TermCounts {
     sample_one_in: u64,
-    seen_urls: HashSet<u64>,
-    counts: HashMap<u64, u32>,
+    seen_urls: HashSet<u64, ByHash>,
+    counts: HashMap<u64, u32, ByHash>,
     pages: u64,
     unreadable_pages: u64,
 }
@@ -35,15 +60,15 @@ impl TermCounts {
         }
         Ok(TermCounts {
             sample_one_in,
-            seen_urls: HashSet::new(),
-            counts: HashMap::new(),
+            seen_urls: HashSet::default(),
+            counts: HashMap::default(),
             pages: 0,
             unreadable_pages: 0,
         })
     }
 
     /// Counts the candidate terms of `document` once, if its URL is in the sample and
-    /// hasn't been counted already.
+    /// hasn't been counted already: the first copy of a URL counts, whatever the others hold.
     pub fn add(&mut self, document: &Document) {
         let url_hash = term_hash(document.url());
         if !url_hash.is_multiple_of(self.sample_one_in) || !self.seen_urls.insert(url_hash) {
@@ -60,22 +85,31 @@ impl TermCounts {
     ///
     /// # Errors
     ///
-    /// Fails if the index's metadata is wrong, the read fails, or the index stops short of
-    /// its last page.
+    /// Fails if the index's metadata is wrong or its pages aren't the usual size, the read
+    /// fails, or the index stops short of its last page or goes on past it.
     pub fn add_index(&mut self, mut reader: impl BufRead) -> anyhow::Result<()> {
         let mut metadata = [0; METADATA_BYTES];
         reader
             .read_exact(&mut metadata)
             .context("Could not read the index's metadata")?;
-        let metadata = TinyIndexMetadata::from_bytes(&metadata)?;
-        let mut page = vec![0; metadata.page_size()];
+        let metadata = TinyIndexMetadata::from_bytes(&metadata)
+            .context("The input doesn't start with an index's metadata")?;
+        let page_size = metadata.page_size();
+        if page_size != PAGE_BYTES {
+            bail!("The index's pages are {page_size} bytes, not {PAGE_BYTES}");
+        }
+        let mut page = vec![0; page_size];
         for _ in 0..metadata.num_pages() {
             reader
                 .read_exact(&mut page)
                 .context("The index stops before its last page")?;
             self.pages += 1;
             match decode_index_page::<Document>(&page) {
-                Ok(documents) => documents.iter().for_each(|document| self.add(document)),
+                Ok(documents) => {
+                    for document in &documents {
+                        self.add(document);
+                    }
+                }
                 Err(PageIoError::Unreadable(_)) => self.unreadable_pages += 1,
                 Err(error) => return Err(error.into()),
             }

@@ -227,11 +227,13 @@ pub struct TinyIndexMetadata {
 }
 
 impl TinyIndexMetadata {
+    /// The size in bytes of each page of the index.
     #[must_use]
     pub fn page_size(&self) -> usize {
         self.page_size
     }
 
+    /// How many pages the index has, after its metadata.
     #[must_use]
     pub fn num_pages(&self) -> usize {
         self.num_pages
