@@ -27,7 +27,8 @@ use tokio::sync::oneshot;
 /// The index, once the server holds its lock.
 pub type OpenIndex = Shared<oneshot::Receiver<Arc<TinyIndex>>>;
 
-/// The terms `/v1/documents` files each document under.
+/// The terms `/v1/documents` files each document under, and so those `/v1/purge` removes
+/// it from.
 pub enum DocumentTerms {
     /// `tokenize_document`'s: the first tokens of each field and their bigrams.
     Tokenized,
@@ -63,13 +64,15 @@ impl FromRef<ServerState> for Arc<DocumentTerms> {
     }
 }
 
-pub fn router(index: OpenIndex, terms: Arc<DocumentTerms>) -> Router {
+pub fn router(index: OpenIndex, terms: DocumentTerms) -> Router {
+    let terms = Arc::new(terms);
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/documents", post(index_documents))
         .route("/v1/pages", post(index_pages))
         .route("/v1/retrieve", post(retrieve))
         .route("/v1/remove", post(remove))
+        .route("/v1/purge", post(purge))
         .route("/v1/read", post(read))
         .with_state(ServerState { index, terms })
 }
@@ -209,6 +212,38 @@ async fn remove(
 ) -> Result<Json<RemoveResponse>, ApiError> {
     let index = open(index).await?;
     let num_removed = index.remove(request.documents).await?;
+    Ok(Json(RemoveResponse { num_removed }))
+}
+
+#[derive(Deserialize)]
+struct PurgeRequest {
+    documents: Vec<Document>,
+}
+
+/// Removes each document's URL from every term it is filed under, and counts the URLs
+/// removed: the terms `/v1/documents` gives it, and its own term, if it has one, which a
+/// query-specific write or curation filed it under. The server works the terms out, so
+/// they are always those it files documents under.
+async fn purge(
+    State(index): State<OpenIndex>,
+    State(terms): State<Arc<DocumentTerms>>,
+    Json(request): Json<PurgeRequest>,
+) -> Result<Json<RemoveResponse>, ApiError> {
+    let mut removals = Vec::new();
+    for document in &request.documents {
+        let mut document_terms = terms.of(document);
+        if let Some(term) = document.term()
+            && !document_terms.contains(term)
+        {
+            document_terms.push(term.clone());
+        }
+        removals.extend(document_terms.into_iter().map(|term| Removal {
+            term,
+            url: document.url().to_owned(),
+        }));
+    }
+    let index = open(index).await?;
+    let num_removed = index.remove(removals).await?;
     Ok(Json(RemoveResponse { num_removed }))
 }
 

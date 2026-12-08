@@ -55,7 +55,7 @@ pub async fn serve(
     let (opened, index) = oneshot::channel();
     let shutdown = shutdown.shared();
     let serving = async {
-        axum::serve(listener, api::router(index.shared(), Arc::new(terms)))
+        axum::serve(listener, api::router(index.shared(), terms))
             .with_graceful_shutdown(shutdown.clone())
             .await
             .context("The index server failed")

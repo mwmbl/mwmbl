@@ -17,9 +17,9 @@ Two properties matter:
     the same popular blacklisted document surfacing on a thousand queries is one entry -
     and MAX_QUEUE_SIZE caps the pathological case where the purge task is not running.
 
-The payload carries the four fields tokenize_document() needs to work out which index
-pages a document is filed under, plus the term it was filed under if it has one - see
-purge_blacklisted.terms_for_document. They are read straight out of the index, so the
+The payload carries the fields the index server needs to work out which terms a
+document is filed under, plus the term it was filed under if it has one - see
+mwmbl.indexer.purge_blacklisted. They are read straight out of the index, so the
 serialised JSON is byte-identical between retrievals and SET dedupe works on it.
 
 The same URL under two different terms is two entries, which is correct: they are two

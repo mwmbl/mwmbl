@@ -25,17 +25,15 @@ class IndexServer:
         socket_path: str,
         index_path: str,
         num_threads: int,
-        term_idf_path: str | None = None,
-        num_terms: int | None = None,
+        term_idf_path: str | None,
+        num_terms: int,
     ):
         """Given `term_idf_path`, the server files documents under their top `num_terms`
         terms by IDF times field weight, rather than those of tokenize_document."""
         os.makedirs(os.path.dirname(socket_path), exist_ok=True)
         command = [binary, socket_path, index_path, str(num_threads)]
         if term_idf_path is not None:
-            command += ["--term-idf", term_idf_path]
-        if num_terms is not None:
-            command += ["--num-terms", str(num_terms)]
+            command += ["--term-idf", term_idf_path, "--num-terms", str(num_terms)]
         self.process = subprocess.Popen(command)
         self.stopping = False
         logger.info("Started the index server (pid %d)", self.process.pid)

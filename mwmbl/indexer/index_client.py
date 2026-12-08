@@ -118,6 +118,14 @@ class IndexClient:
         documents = [{"term": term, "url": url} for term, url in pairs]
         return self._post("/v1/remove", {"documents": documents})["num_removed"]
 
+    def purge(self, documents: list[Document]) -> int:
+        """Removes each document's URL from every term it is filed under - those the server
+        files it under, and its own term if it has one - and returns how many distinct URLs
+        were removed."""
+        return self._post("/v1/purge", {"documents": [_document_json(document) for document in documents]})[
+            "num_removed"
+        ]
+
     def read_pages(self, start_page: int, num_pages: int) -> bytes:
         """The bytes of the pages from start_page on, as they are in the file. The server
         reads each page after any write to it queued before, so none is half-written."""

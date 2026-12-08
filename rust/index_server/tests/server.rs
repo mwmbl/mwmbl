@@ -67,7 +67,7 @@ fn router_filing_under(path: &Path, terms: DocumentTerms) -> Router {
     let index = TinyIndex::from_file(path, IndexMode::WRITE, 2).unwrap();
     let (opened, open_index) = oneshot::channel();
     assert!(opened.send(Arc::new(index)).is_ok());
-    api::router(open_index.shared(), Arc::new(terms))
+    api::router(open_index.shared(), terms)
 }
 
 fn document() -> Value {
@@ -126,6 +126,30 @@ async fn documents_are_filed_under_their_top_terms_given_an_idf_table() {
     );
     let (_, body) = post(&router, "/v1/retrieve", json!({"terms": ["language"]})).await;
     assert_eq!(body["results"]["language"], json!([]));
+}
+
+#[tokio::test]
+async fn a_purge_removes_a_document_from_its_top_terms_and_its_own_term() {
+    let scratch = Scratch::new("purge");
+    let idf = TermIdf::new(vec![], 1.0).unwrap();
+    let router = router_filing_under(&scratch.index(), DocumentTerms::Top { idf, count: 2 });
+    post(&router, "/v1/documents", json!({"documents": [document()]})).await;
+    let mut curated = document();
+    curated["term"] = json!("programming");
+    let page = TinyIndex::from_file(&scratch.index(), IndexMode::READ, 1)
+        .unwrap()
+        .get_key_page_index("programming");
+    let pages = json!({"pages": {page.to_string(): [curated]}});
+    post(&router, "/v1/pages", pages).await;
+
+    let (status, body) = post(&router, "/v1/purge", json!({"documents": [curated]})).await;
+
+    assert_eq!((status, body), (StatusCode::OK, json!({"num_removed": 1})));
+    let terms = json!({"terms": ["rust", "rust-lang org", "programming"]});
+    let (_, body) = post(&router, "/v1/retrieve", terms).await;
+    for term in ["rust", "rust-lang org", "programming"] {
+        assert_eq!(body["results"][term], json!([]), "{term}");
+    }
 }
 
 #[tokio::test]

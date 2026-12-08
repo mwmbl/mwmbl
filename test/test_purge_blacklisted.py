@@ -1,3 +1,4 @@
+import struct
 from unittest.mock import patch
 
 import pytest
@@ -5,7 +6,7 @@ import pytest
 from mwmbl.indexer.index import tokenize_document
 from mwmbl.indexer.index_batches import index_documents, index_results_against_query
 from mwmbl.indexer.index_client import client_for
-from mwmbl.indexer.purge_blacklisted import purge_documents, terms_for_document
+from mwmbl.indexer.purge_blacklisted import purge_documents
 from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
 
 NUM_PAGES = 32
@@ -49,8 +50,8 @@ def urls_in_index(index_path):
 
 def test_purge_removes_a_document_from_every_term_it_is_filed_under(index_path):
     index(index_path, [BAD, GOOD])
-    # The document must be filed under several terms, or this proves nothing.
-    assert len(terms_for_document(BAD)) > 1
+    # The document must be filed on several pages, or this proves nothing.
+    assert urls_in_index(index_path).count(BAD.url) > 1
 
     # One document removed, however many terms it took to do it.
     assert purge(index_path, [BAD]) == 1
@@ -106,24 +107,27 @@ def test_purge_of_an_absent_document_is_a_no_op(index_path):
     assert GOOD.url in urls_in_index(index_path)
 
 
-def test_terms_for_document_reach_every_page_the_indexer_files_it_on(index_path):
-    """purge_documents relies on tokenize_document being a pure function of the stored
-    fields, so that recomputing it recovers the terms the indexer wrote to. A page keeps one
-    copy of a URL, so terms whose pages collide share it."""
+def test_purge_reaches_every_page_the_indexer_files_a_document_on(index_path):
+    """The index server works out the terms to purge with the same selection it indexes
+    with, so no copy is left behind."""
     index(index_path, [BAD])
 
-    with TinyIndex(Document, index_path, "r") as tiny_index:
-        filed_on = {page for page in range(NUM_PAGES) if BAD.url in {d.url for d in tiny_index.get_page(page)}}
-        assert {tiny_index.get_key_page_index(term) for term in terms_for_document(BAD)} == filed_on
+    purge(index_path, [BAD])
+
+    assert BAD.url not in urls_in_index(index_path)
 
 
-def test_terms_for_document_include_its_own_term():
-    without_term = terms_for_document(BAD)
-    with_term = terms_for_document(
-        Document(title=BAD.title, url=BAD.url, extract=BAD.extract, score=BAD.score, term="wibble")
-    )
+def test_purge_reaches_every_page_when_filing_under_top_terms(index_path, tmp_path, settings):
+    # A table of no terms, so every term has the default IDF, 1.0 in steps of 1/1024.
+    term_idf_path = tmp_path / "term-idf.bin"
+    term_idf_path.write_bytes(b"mwmblidf" + struct.pack("<IHHQ", 1, 1024, 0, 0))
+    settings.INDEX_TERM_IDF_PATH = str(term_idf_path)
+    index(index_path, [BAD, GOOD])
+    assert urls_in_index(index_path).count(BAD.url) > 1
 
-    assert with_term == without_term | {"wibble"}
+    assert purge(index_path, [BAD]) == 1
+    assert BAD.url not in urls_in_index(index_path)
+    assert GOOD.url in urls_in_index(index_path)
 
 
 # ---------------------------------------------------------------------------

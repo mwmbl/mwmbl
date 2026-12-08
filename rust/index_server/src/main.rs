@@ -24,6 +24,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::bail;
 use clap::Parser;
 use index_server::api::DocumentTerms;
 use mwmbl_core::top_terms::{DEFAULT_NUM_TERMS, TermIdf};
@@ -41,13 +42,16 @@ struct Cli {
     /// The IDF table `mwmbl-build-term-idf` built, to file documents under their top terms
     #[arg(long)]
     term_idf: Option<PathBuf>,
-    /// How many terms to file each document under, given --term-idf
+    /// How many terms to file each document under, given --term-idf. At least 1
     #[arg(long, default_value_t = DEFAULT_NUM_TERMS)]
     num_terms: usize,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.num_terms == 0 {
+        bail!("--num-terms must be at least 1");
+    }
     let terms = match cli.term_idf {
         Some(path) => DocumentTerms::Top {
             idf: TermIdf::load(&path)?,
