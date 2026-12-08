@@ -7,6 +7,7 @@ from time import sleep
 from typing import Callable
 
 import django
+from django.conf import settings
 from django.core.management import call_command
 from gunicorn.app.base import BaseApplication
 
@@ -64,11 +65,13 @@ def run_seed_crawls():
         sleep(TASK_QUEUE_RESTART_SECONDS)
 
 
-def run_gunicorn(workers: int, on_exit: Callable[[object], None]):
+def run_gunicorn(on_exit: Callable[[object], None]):
     class GunicornApp(BaseApplication):
         def load_config(self):
             self.cfg.set("bind", "0.0.0.0:5000")
-            self.cfg.set("workers", workers)
+            self.cfg.set("workers", settings.WEB_WORKERS)
+            self.cfg.set("max_requests", settings.WEB_WORKER_MAX_REQUESTS)
+            self.cfg.set("max_requests_jitter", settings.WEB_WORKER_MAX_REQUESTS_JITTER)
             self.cfg.set("worker_class", "uvicorn.workers.UvicornWorker")
             self.cfg.set("loglevel", "warning")
             self.cfg.set("timeout", 120)
@@ -88,8 +91,6 @@ def run_gunicorn(workers: int, on_exit: Callable[[object], None]):
 
 def run():
     django.setup()
-
-    from django.conf import settings
 
     from mwmbl import background
 
@@ -147,7 +148,7 @@ def run():
             if not index_server.stop(settings.INDEX_SERVER_STOP_SECONDS):
                 sys.exit(1)
 
-        run_gunicorn(multiprocessing.cpu_count() * 2 + 1, on_exit)
+        run_gunicorn(on_exit)
     else:
         raise ValueError(f"Unknown MWMBL_APP: {mwmbl_app}")
 

@@ -225,6 +225,17 @@ INDEX_SERVER_THREADS = 8  # owner threads
 # gunicorn's 30 s graceful stop. The container's stop timeout must exceed both:
 # `dokku ps:set <app> stop-timeout-seconds 75`.
 INDEX_SERVER_STOP_SECONDS = 30
+# Gunicorn web workers (see mwmbl.main). Each is a whole Django process, around 0.5 GB on a
+# fresh start, so the count is set by the memory budget rather than cpu_count() * 2 + 1
+# (17 on production's 8 cores). The Dec 6 2026 load test served the same ~150 req/s with 9
+# workers as with 17, and leaving CPU free matters now the index server shares the host.
+WEB_WORKERS = int(os.environ.get("WEB_WORKERS", "9"))
+# Workers grew by ~0.5 GB an hour in production until the OOM killer SIGKILLed them
+# mid-request (#374). Recycling a worker after this many requests restarts it gracefully,
+# finishing what it is serving first. The jitter spreads the restarts out, so the workers
+# that start together don't all restart at the same moment.
+WEB_WORKER_MAX_REQUESTS = 2000
+WEB_WORKER_MAX_REQUESTS_JITTER = 200
 # The secret the dump cron sends to read the index's pages through the web app (see
 # mwmbl.indexer.dump). The cron runs in another container, which can't reach the index
 # server's socket. Unset, nothing can read them.

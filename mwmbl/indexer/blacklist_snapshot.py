@@ -6,7 +6,7 @@ domain strings. That is fine for a batch job but wrong for search in two ways:
 
   * Memory. The combined HaGeZi tif_medium + Block List Project adult list is 1,338,063
     unique domains, which costs ~156 MB as a set[str] - and gunicorn runs
-    (cpu_count * 2 + 1) workers, so on an 8-core box that would be ~2.6 GB of duplicated
+    settings.WEB_WORKERS of them, so at 9 workers that would be ~1.4 GB of duplicated
     domain strings.
   * Latency. RemoteListBlacklistProvider fetches lazily, so the first query in each
     worker - and the first query after the module cache expires - would block on a
