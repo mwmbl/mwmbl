@@ -113,28 +113,80 @@ impl<T: BlacklistProvider> BlacklistProvider for CuratedBlacklistProvider<T> {
     }
 }
 
-pub type DefaultBlackList = SharedSelfRefreshingBlacklistProvider<
-    CuratedBlacklistProvider<
-        NormalizedBlacklistProvider<
-            CombinedBlacklistProvider<
-                CombinedBlacklistProvider<BuiltInRulesBlacklistProvider, RemoteBlacklistProvider>,
-                RemoteBlacklistProvider,
-            >,
-        >,
-    >,
+/// The built-in rules, or the remote lists less the curated domains. Curation clears a
+/// domain only from the remote lists: the built-in rules hold site owners' opt-outs.
+pub type CuratedBlacklist<R> = CombinedBlacklistProvider<
+    BuiltInRulesBlacklistProvider,
+    CuratedBlacklistProvider<NormalizedBlacklistProvider<R>>,
 >;
+
+pub type DefaultBlackList = SharedSelfRefreshingBlacklistProvider<
+    CuratedBlacklist<CombinedBlacklistProvider<RemoteBlacklistProvider, RemoteBlacklistProvider>>,
+>;
+
+pub fn curated_blacklist<R: BlacklistProvider>(
+    remote: R,
+    curated_domains: CuratedDomains,
+) -> CuratedBlacklist<R> {
+    let curated_remote =
+        CuratedBlacklistProvider::new(NormalizedBlacklistProvider::new(remote), curated_domains);
+    CombinedBlacklistProvider::new(BuiltInRulesBlacklistProvider::new(), curated_remote)
+}
 
 pub async fn get_default_blacklist_provider(
     curated_domains: CuratedDomains,
 ) -> anyhow::Result<DefaultBlackList> {
-    let first = BuiltInRulesBlacklistProvider::new();
-    let second =
+    let threats =
         RemoteBlacklistProvider::new(BlacklistUrls::HageziUrlTifMedium.as_str().to_owned());
-    let third = RemoteBlacklistProvider::new(BlacklistUrls::AdultContent.as_str().to_owned());
-    let first_second = CombinedBlacklistProvider::new(first, second);
-    let combined = CombinedBlacklistProvider::new(first_second, third);
-    let normalized = NormalizedBlacklistProvider::new(combined);
-    let curated = CuratedBlacklistProvider::new(normalized, curated_domains);
-    let refreshing = SharedSelfRefreshingBlacklistProvider::new(curated);
-    refreshing.await
+    let adult = RemoteBlacklistProvider::new(BlacklistUrls::AdultContent.as_str().to_owned());
+    let remote = CombinedBlacklistProvider::new(threats, adult);
+    SharedSelfRefreshingBlacklistProvider::new(curated_blacklist(remote, curated_domains)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, sync::Arc};
+
+    use mwmbl_core::blacklist_providers::{BlacklistProvider, StaticBlacklistProvider};
+    use tokio::sync::RwLock;
+
+    use super::{CuratedDomains, curated_blacklist};
+
+    fn curated(domains: &[&str]) -> CuratedDomains {
+        let domains_set: HashSet<String> = domains.iter().copied().map(str::to_owned).collect();
+        CuratedDomains {
+            domains_set: Arc::new(RwLock::new(domains_set)),
+            non_static_domains: Arc::new(RwLock::new(Vec::new())),
+            url: Arc::new(RwLock::new(String::new())),
+        }
+    }
+
+    fn remote(domains: &[&str]) -> StaticBlacklistProvider {
+        StaticBlacklistProvider::new(domains.iter().copied().map(str::to_owned).collect())
+    }
+
+    #[tokio::test]
+    async fn curation_does_not_override_an_excluded_domain() {
+        let blacklist = curated_blacklist(remote(&[]), curated(&["web.archive.org", "lain.ovh"]));
+        assert!(blacklist.is_domain_blacklisted("web.archive.org").await);
+        assert!(blacklist.is_domain_blacklisted("lain.ovh").await);
+    }
+
+    #[tokio::test]
+    async fn a_curated_subdomain_of_an_excluded_domain_is_blacklisted() {
+        let blacklist = curated_blacklist(remote(&[]), curated(&["blog.schorn.ch"]));
+        assert!(blacklist.is_domain_blacklisted("blog.schorn.ch").await);
+        assert!(blacklist.is_domain_blacklisted("www.shinhan.com").await);
+    }
+
+    #[tokio::test]
+    async fn curation_clears_a_domain_from_the_remote_lists() {
+        let blacklist = curated_blacklist(
+            remote(&["contactmusic.com", "spam.example"]),
+            curated(&["contactmusic.com"]),
+        );
+        assert!(!blacklist.is_domain_blacklisted("contactmusic.com").await);
+        assert!(blacklist.is_domain_blacklisted("spam.example").await);
+        assert!(blacklist.is_domain_blacklisted("cdn.spam.example").await);
+    }
 }

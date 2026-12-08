@@ -40,7 +40,10 @@ impl BuiltInRulesBlacklistProvider {
 
 impl BlacklistProvider for BuiltInRulesBlacklistProvider {
     fn is_domain_blacklisted(&self, domain: &str) -> impl Future<Output = bool> {
-        if EXCLUDED_DOMAINS.contains(domain) {
+        let is_excluded = domain_and_parents(domain)
+            .iter()
+            .any(|candidate| EXCLUDED_DOMAINS.contains(candidate));
+        if is_excluded {
             return future::ready(true);
         }
 
@@ -266,8 +269,20 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use super::{RemoteBlacklistProvider, parse_list};
+    use super::{
+        BlacklistProvider, BuiltInRulesBlacklistProvider, RemoteBlacklistProvider, parse_list,
+    };
     use crate::constants::REMOTE_BLACKLIST_MAX_AGE;
+
+    #[tokio::test]
+    async fn an_excluded_domain_covers_its_subdomains_but_not_its_parent() {
+        let rules = BuiltInRulesBlacklistProvider::new();
+        assert!(rules.is_domain_blacklisted("schorn.ch").await);
+        assert!(rules.is_domain_blacklisted("blog.schorn.ch").await);
+        assert!(rules.is_domain_blacklisted("a.b.shinhan.com").await);
+        assert!(!rules.is_domain_blacklisted("archive.org").await);
+        assert!(!rules.is_domain_blacklisted("notschorn.ch").await);
+    }
 
     #[test]
     fn lists_are_read_line_by_line_in_either_format_without_their_comments() {
