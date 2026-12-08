@@ -28,7 +28,7 @@ def test_the_crawlers_request_is_valid_and_uses_only_fields_the_server_reads():
     assert set(request) <= set(Results.model_fields)
     assert set(request["results"][0]) <= set(Result.model_fields)
     assert results.crawler_version == "2.0.0"
-    assert results.results[0].state == DocumentState.FROM_USER.value
+    assert results.results[0].state is None
 
 
 def test_the_crawler_reads_new_items_in_the_shape_the_server_sends_them():
