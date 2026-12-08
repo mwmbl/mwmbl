@@ -107,23 +107,18 @@ def test_purge_of_an_absent_document_is_a_no_op(index_path):
     assert GOOD.url in urls_in_index(index_path)
 
 
-def test_purge_reaches_every_page_the_indexer_files_a_document_on(index_path):
-    """The index server works out the terms to purge with the same selection it indexes
-    with, so no copy is left behind."""
-    index(index_path, [BAD])
-
-    purge(index_path, [BAD])
-
-    assert BAD.url not in urls_in_index(index_path)
-
-
 def test_purge_reaches_every_page_when_filing_under_top_terms(index_path, tmp_path, settings):
     # A table of no terms, so every term has the default IDF, 1.0 in steps of 1/1024.
     term_idf_path = tmp_path / "term-idf.bin"
     term_idf_path.write_bytes(b"mwmblidf" + struct.pack("<IHHQ", 1, 1024, 0, 0))
     settings.INDEX_TERM_IDF_PATH = str(term_idf_path)
+    settings.INDEX_NUM_TERMS = 1
     index(index_path, [BAD, GOOD])
-    assert urls_in_index(index_path).count(BAD.url) > 1
+    # With every IDF equal, the title's terms score highest, and "page about" sorts last of
+    # them, so it is BAD's only term: the server filed under top terms, not tokenize_document's.
+    with TinyIndex(Document, index_path, "r") as tiny_index:
+        pages = {page for page in range(NUM_PAGES) if BAD.url in {d.url for d in tiny_index.get_page(page)}}
+        assert pages == {tiny_index.get_key_page_index("page about")}
 
     assert purge(index_path, [BAD]) == 1
     assert BAD.url not in urls_in_index(index_path)

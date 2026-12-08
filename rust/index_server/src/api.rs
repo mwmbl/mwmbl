@@ -44,6 +44,24 @@ impl DocumentTerms {
             DocumentTerms::Top { idf, count } => top_terms(url, title, extract, idf, *count),
         }
     }
+
+    /// The terms a copy of `document` may be filed under, to purge it from: those `of`
+    /// gives, those `tokenize_document` gives, which most of the index was filed under
+    /// before top terms, and its own term.
+    fn to_purge(&self, document: &Document) -> Vec<String> {
+        let mut terms = self.of(document);
+        if matches!(self, DocumentTerms::Top { .. }) {
+            terms.extend(tokenize_document(
+                document.url(),
+                document.title(),
+                document.extract(),
+            ));
+        }
+        terms.extend(document.term().cloned());
+        terms.sort_unstable();
+        terms.dedup();
+        terms
+    }
 }
 
 #[derive(Clone)]
@@ -221,9 +239,10 @@ struct PurgeRequest {
 }
 
 /// Removes each document's URL from every term it is filed under, and counts the URLs
-/// removed: the terms `/v1/documents` gives it, and its own term, if it has one, which a
-/// query-specific write or curation filed it under. The server works the terms out, so
-/// they are always those it files documents under.
+/// removed: the terms `/v1/documents` gives it, those `tokenize_document` gave it before
+/// top terms, and its own term, if it has one, which a query-specific write or curation
+/// filed it under. The server works the terms out, so they are always those it files
+/// documents under.
 async fn purge(
     State(index): State<OpenIndex>,
     State(terms): State<Arc<DocumentTerms>>,
@@ -231,13 +250,7 @@ async fn purge(
 ) -> Result<Json<RemoveResponse>, ApiError> {
     let mut removals = Vec::new();
     for document in &request.documents {
-        let mut document_terms = terms.of(document);
-        if let Some(term) = document.term()
-            && !document_terms.contains(term)
-        {
-            document_terms.push(term.clone());
-        }
-        removals.extend(document_terms.into_iter().map(|term| Removal {
+        removals.extend(terms.to_purge(document).into_iter().map(|term| Removal {
             term,
             url: document.url().to_owned(),
         }));

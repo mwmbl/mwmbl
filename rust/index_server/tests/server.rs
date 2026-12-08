@@ -153,6 +153,31 @@ async fn a_purge_removes_a_document_from_its_top_terms_and_its_own_term() {
 }
 
 #[tokio::test]
+async fn a_purge_under_top_terms_removes_the_copies_filed_under_tokenized_terms() {
+    let scratch = Scratch::new("purge_old_copies");
+    post(
+        &router(&scratch.index()),
+        "/v1/documents",
+        json!({"documents": [document()]}),
+    )
+    .await;
+    let idf = TermIdf::new(vec![], 1.0).unwrap();
+    let router = router_filing_under(&scratch.index(), DocumentTerms::Top { idf, count: 2 });
+
+    let (status, body) = post(&router, "/v1/purge", json!({"documents": [document()]})).await;
+
+    assert_eq!((status, body), (StatusCode::OK, json!({"num_removed": 1})));
+    // Every page is empty again, whichever scheme filed the copies.
+    let file = std::fs::File::open(scratch.index()).unwrap();
+    for page in 0..16 {
+        let offset = 4096 * (page + 1);
+        let documents: Vec<Value> =
+            mwmbl_core::index::read_index_page(&file, offset, 4096, None).unwrap();
+        assert_eq!(documents, Vec::<Value>::new(), "page {page}");
+    }
+}
+
+#[tokio::test]
 async fn read_gives_the_bytes_of_the_pages() {
     let scratch = Scratch::new("read");
     let router = router(&scratch.index());
