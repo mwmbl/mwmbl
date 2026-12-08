@@ -93,50 +93,23 @@ fn ties_go_to_the_term_that_sorts_last() {
 }
 
 #[test]
-fn a_table_survives_a_round_trip_through_bytes() {
-    let idf = table(&[("rust", 2.5), ("of the", 0.1), ("tokio", 13.37)], 17.0);
+fn terms_sharing_a_hash_keep_the_lower_idf() {
+    let idf = TermIdf::new(
+        vec![(term_hash("rust"), 9.0), (term_hash("rust"), 2.0)],
+        1.0,
+    )
+    .unwrap();
 
-    let loaded = TermIdf::from_bytes(&idf.to_bytes()).unwrap();
-
-    assert_eq!(loaded, idf);
-    assert_eq!(loaded.len(), 3);
-    for (term, expected) in [
-        ("rust", 2.5),
-        ("of the", 0.1),
-        ("tokio", 13.37),
-        ("x", 17.0),
-    ] {
-        assert!(
-            (loaded.idf(term) - expected).abs() <= 0.5 / 1024.0,
-            "{term}"
-        );
-    }
+    assert_eq!(idf.len(), 1);
+    assert!((idf.idf("rust") - 2.0).abs() < 1e-3);
 }
 
 #[test]
-fn a_damaged_table_does_not_load() {
-    let bytes = table(&[("rust", 2.5), ("tokio", 3.0)], 17.0).to_bytes();
-    let mut bad_magic = bytes.clone();
-    bad_magic[0] = b'X';
-    let truncated = &bytes[..bytes.len() - 1];
-    let mut unsorted = bytes.clone();
-    unsorted[24..40].rotate_left(8);
-
-    for (case, bytes) in [
-        ("magic", &bad_magic[..]),
-        ("truncated", truncated),
-        ("unsorted", &unsorted[..]),
-        ("empty", &[][..]),
-    ] {
-        assert!(TermIdf::from_bytes(bytes).is_err(), "{case}");
-    }
-}
-
-#[test]
-fn a_table_refuses_repeated_hashes_and_idfs_out_of_range() {
-    assert!(TermIdf::new(vec![(1, 1.0), (1, 2.0)], 1.0).is_err());
+fn a_table_refuses_idfs_out_of_range() {
     assert!(TermIdf::new(vec![(1, -1.0)], 1.0).is_err());
+    assert!(TermIdf::new(vec![(1, -1e-6)], 1.0).is_err());
     assert!(TermIdf::new(vec![(1, f32::NAN)], 1.0).is_err());
+    assert!(TermIdf::new(vec![(1, f32::INFINITY)], 1.0).is_err());
     assert!(TermIdf::new(vec![], 64.0).is_err());
 }
 

@@ -7,9 +7,8 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use phf::phf_set;
 
 use crate::index::prepare_url_for_tokenizing;
@@ -52,12 +51,6 @@ pub static STOPWORDS: phf::Set<&'static str> = phf_set! {
     "you'll", "you're", "you've", "your", "yours", "yourself", "yourselves", "z",
 };
 
-const MAGIC: &[u8; 8] = b"mwmblidf";
-const FORMAT_VERSION: u32 = 1;
-/// The magic, the version, the default IDF, two bytes of padding and the number of terms.
-const HEADER_SIZE: usize = 24;
-/// A hash and its IDF.
-const ENTRY_SIZE: usize = 10;
 /// IDFs are stored in steps of 1/1024, so a `u16` reaches 64. Even over all 790M documents
 /// the largest IDF, ln(790M), is about 20.5.
 const IDF_STEPS_PER_UNIT: f32 = 1024.0;
@@ -72,6 +65,7 @@ pub enum Field {
 }
 
 impl Field {
+    /// What a term's IDF is multiplied by when it appears in this field.
     #[must_use]
     pub fn weight(self) -> f32 {
         match self {
@@ -82,9 +76,13 @@ impl Field {
     }
 }
 
-/// A stable 64-bit hash of a term, by which [`TermIdf`] stores it: FNV-1a, finished with
-/// `MurmurHash3`'s mixer so every bit depends on every byte. Among 50M terms, the chance
-/// that any two share a hash is about 1 in 10,000.
+/// A 64-bit hash of a term, by which [`TermIdf`] stores it: FNV-1a, finished with
+/// `MurmurHash3`'s mixer so every bit depends on every byte.
+///
+/// It is written out rather than taken from `std`, whose hashers may change between
+/// toolchains, because a table built by one binary is read by a server built later.
+/// Among the 2M terms a table holds at the default cutoff, the chance that any two share a
+/// hash is about n²/2⁶⁵, or 1 in 10 million.
 #[must_use]
 pub fn term_hash(term: &str) -> u64 {
     let fnv = term.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -114,18 +112,18 @@ impl TermIdf {
     /// A table of the `(term hash, IDF)` pairs given, in any order, with `default_idf` for
     /// every other term. IDFs are rounded to the nearest 1/1024.
     ///
+    /// Two terms that share a hash keep the lower IDF, that of the more common one: filing
+    /// the rarer under it costs a little selection quality, while the other way round would
+    /// pick a common term as if it were rare.
+    ///
     /// # Errors
     ///
-    /// Fails if a hash appears twice, or an IDF is negative, not finite, or 64 or more.
+    /// Fails if an IDF is negative, not finite, or 64 or more.
     pub fn new(mut entries: Vec<(u64, f32)>, default_idf: f32) -> anyhow::Result<TermIdf> {
-        entries.sort_unstable_by_key(|(hash, _)| *hash);
-        for pair in entries.windows(2) {
-            if let [(hash, _), (next_hash, _)] = pair
-                && hash == next_hash
-            {
-                bail!("The hash {hash} appears twice");
-            }
-        }
+        entries.sort_unstable_by(|(hash, idf), (other_hash, other_idf)| {
+            hash.cmp(other_hash).then(idf.total_cmp(other_idf))
+        });
+        entries.dedup_by_key(|(hash, _)| *hash);
         let idfs = entries
             .iter()
             .map(|(_, idf)| quantise(*idf))
@@ -135,86 +133,6 @@ impl TermIdf {
             idfs,
             default_idf: quantise(default_idf)?,
         })
-    }
-
-    /// The table in the file at `path`, as [`TermIdf::to_bytes`] wrote it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the file can't be read or doesn't hold a table.
-    pub fn load(path: &Path) -> anyhow::Result<TermIdf> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("Could not read the IDF table {}", path.display()))?;
-        TermIdf::from_bytes(&bytes)
-            .with_context(|| format!("{} is not an IDF table", path.display()))
-    }
-
-    /// The table in `bytes`, as [`TermIdf::to_bytes`] wrote it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the magic, version or length is wrong, or the hashes aren't strictly
-    /// ascending.
-    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<TermIdf> {
-        let Some((header, body)) = bytes.split_at_checked(HEADER_SIZE) else {
-            bail!("The table is shorter than its header");
-        };
-        let (magic, header) = split_array::<8>(header)?;
-        let (version, header) = split_array::<4>(header)?;
-        let (default_idf, header) = split_array::<2>(header)?;
-        let (_padding, header) = split_array::<2>(header)?;
-        let (num_terms, _) = split_array::<8>(header)?;
-        if magic != *MAGIC {
-            bail!("The table doesn't start with {MAGIC:?}");
-        }
-        let version = u32::from_le_bytes(version);
-        if version != FORMAT_VERSION {
-            bail!("The table is version {version}, not {FORMAT_VERSION}");
-        }
-        let num_terms = usize::try_from(u64::from_le_bytes(num_terms))?;
-        if Some(body.len()) != num_terms.checked_mul(ENTRY_SIZE) {
-            bail!("The table has {} bytes for {num_terms} terms", body.len());
-        }
-        let (hashes, idfs) = body.split_at(num_terms * 8);
-        let hashes: Vec<u64> = hashes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| u64::from_le_bytes(*chunk))
-            .collect();
-        if hashes.windows(2).any(|pair| pair.first() >= pair.last()) {
-            bail!("The table's hashes are not strictly ascending");
-        }
-        let idfs = idfs
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect();
-        Ok(TermIdf {
-            hashes,
-            idfs,
-            default_idf: u16::from_le_bytes(default_idf),
-        })
-    }
-
-    /// The table as a file holds it: a header, the hashes in ascending order, and then the
-    /// quantised IDF of each, all little-endian.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEADER_SIZE + self.hashes.len() * ENTRY_SIZE);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&self.default_idf.to_le_bytes());
-        bytes.extend_from_slice(&[0, 0]);
-        bytes.extend_from_slice(&(self.hashes.len() as u64).to_le_bytes());
-        for hash in &self.hashes {
-            bytes.extend_from_slice(&hash.to_le_bytes());
-        }
-        for idf in &self.idfs {
-            bytes.extend_from_slice(&idf.to_le_bytes());
-        }
-        bytes
     }
 
     /// The IDF of `term`, or the table's default if the table doesn't have it.
@@ -235,23 +153,20 @@ impl TermIdf {
         self.hashes.len()
     }
 
+    /// Whether the table holds no terms, so every term gets the default IDF.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
     }
 }
 
-fn split_array<const N: usize>(bytes: &[u8]) -> anyhow::Result<([u8; N], &[u8])> {
-    let Some((array, rest)) = bytes.split_first_chunk::<N>() else {
-        bail!("The table's header is too short");
-    };
-    Ok((*array, rest))
-}
-
 fn quantise(idf: f32) -> anyhow::Result<u16> {
+    if idf.is_nan() || idf < 0.0 {
+        bail!("The IDF {idf} is negative or not a number");
+    }
     let steps = (idf * IDF_STEPS_PER_UNIT).round();
-    if !(0.0..=f32::from(u16::MAX)).contains(&steps) {
-        bail!("The IDF {idf} is out of the table's range");
+    if steps > f32::from(u16::MAX) {
+        bail!("The IDF {idf} is too large for the table");
     }
     #[allow(
         clippy::cast_possible_truncation,
