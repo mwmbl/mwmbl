@@ -178,17 +178,49 @@ fn a_damaged_table_does_not_load() {
     }
 }
 
+/// A file for a test, removed when the test ends, pass or fail.
+struct TableFile(std::path::PathBuf);
+
+impl TableFile {
+    fn holding(name: &str, bytes: &[u8]) -> TableFile {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("term_idf_{}_{name}.bin", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        TableFile(path)
+    }
+}
+
+impl Drop for TableFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
 #[test]
-fn loading_checks_the_length_before_reading_the_table() {
-    let path = std::env::temp_dir().join(format!("mwmbl_term_idf_{}.bin", std::process::id()));
-    let mut bytes = table(&[("rust", 2.5)], 17.0).to_bytes().unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    assert!(TermIdf::load(&path).is_ok());
-    bytes.extend_from_slice(&[0; 4096]);
-    std::fs::write(&path, &bytes).unwrap();
+fn a_table_loads_from_a_file() {
+    let idf = table(&[("rust", 2.5), ("tokio", 3.0)], 17.0);
+    let file = TableFile::holding("good", &idf.to_bytes().unwrap());
 
-    let loaded = TermIdf::load(&path);
+    assert_eq!(TermIdf::load(&file.0).unwrap(), idf);
+}
 
-    std::fs::remove_file(&path).unwrap();
-    assert!(loaded.is_err());
+#[test]
+fn loading_refuses_a_file_whose_length_disagrees_with_its_header() {
+    let bytes = table(&[("rust", 2.5)], 17.0).to_bytes().unwrap();
+    let mut run_on = bytes.clone();
+    run_on.extend_from_slice(&[0; 4096]);
+    // A header claiming a billion terms over a table of one, as a path to some other file
+    // that happened to start with the magic might: refused before the body is read.
+    let mut overclaiming = bytes.clone();
+    overclaiming[16..24].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+    let cases = [
+        ("run on", run_on),
+        ("overclaiming", overclaiming),
+        ("shorter than the header", bytes[..10].to_vec()),
+    ];
+
+    for (case, bytes) in cases {
+        let file = TableFile::holding(&case.replace(' ', "_"), &bytes);
+        assert!(TermIdf::load(&file.0).is_err(), "{case}");
+    }
 }

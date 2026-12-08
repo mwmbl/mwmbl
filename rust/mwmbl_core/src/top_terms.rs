@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -263,15 +263,15 @@ impl TermIdf {
         let mut header = [0; HEADER_SIZE];
         file.read_exact(&mut header).with_context(context)?;
         let file_size = file.metadata().with_context(context)?.len();
-        let body_size = parse_header(&header).with_context(context)?.body_size;
+        let header = parse_header(&header).with_context(context)?;
+        let body_size = header.body_size;
         if usize::try_from(file_size).ok() != HEADER_SIZE.checked_add(body_size) {
             bail!(
                 "{} has {file_size} bytes, not the {HEADER_SIZE} + {body_size} its header says",
                 path.display()
             );
         }
-        let bytes = std::fs::read(path).with_context(context)?;
-        TermIdf::from_bytes(&bytes).with_context(context)
+        read_body(BufReader::new(file), &header).with_context(context)
     }
 
     /// The table in `bytes`, as [`TermIdf::to_bytes`] wrote it.
@@ -292,29 +292,7 @@ impl TermIdf {
                 header.num_terms
             );
         }
-        let Some((hashes, idfs)) = body.split_at_checked(header.num_terms * 8) else {
-            bail!("The table is shorter than its hashes");
-        };
-        let hashes: Vec<u64> = hashes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| u64::from_le_bytes(*chunk))
-            .collect();
-        if hashes.windows(2).any(|pair| pair.first() >= pair.last()) {
-            bail!("The table's hashes are not strictly ascending");
-        }
-        let idfs = idfs
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_le_bytes(*chunk))
-            .collect();
-        Ok(TermIdf {
-            hashes,
-            idfs,
-            default_idf: header.default_idf,
-        })
+        read_body(body, &header)
     }
 
     /// The table as a file holds it: a header, the hashes in ascending order, and then the
@@ -324,7 +302,8 @@ impl TermIdf {
     ///
     /// Fails only if the number of terms doesn't fit in a `u64`.
     pub fn to_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        let num_terms = u64::try_from(self.hashes.len())?;
+        let num_terms = u64::try_from(self.hashes.len())
+            .context("The table has more terms than a u64 can count")?;
         let mut bytes = Vec::with_capacity(HEADER_SIZE + self.hashes.len() * ENTRY_SIZE);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -339,6 +318,33 @@ impl TermIdf {
         }
         Ok(bytes)
     }
+}
+
+/// The hashes and IDFs that follow `header`, read straight into the table so a loaded table
+/// is never held twice.
+fn read_body(mut body: impl Read, header: &Header) -> anyhow::Result<TermIdf> {
+    let mut hashes = Vec::with_capacity(header.num_terms);
+    let mut hash = [0; 8];
+    for _ in 0..header.num_terms {
+        body.read_exact(&mut hash)
+            .context("The table is shorter than its hashes")?;
+        hashes.push(u64::from_le_bytes(hash));
+    }
+    if hashes.windows(2).any(|pair| pair.first() >= pair.last()) {
+        bail!("The table's hashes are not strictly ascending");
+    }
+    let mut idfs = Vec::with_capacity(header.num_terms);
+    let mut idf = [0; 2];
+    for _ in 0..header.num_terms {
+        body.read_exact(&mut idf)
+            .context("The table is shorter than its IDFs")?;
+        idfs.push(u16::from_le_bytes(idf));
+    }
+    Ok(TermIdf {
+        hashes,
+        idfs,
+        default_idf: header.default_idf,
+    })
 }
 
 fn parse_header(header: &[u8]) -> anyhow::Result<Header> {
