@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, sync::LazyLock, time::Duration};
+use std::{cmp::Reverse, ops::RangeInclusive, sync::LazyLock, time::Duration};
 
 use mwmbl_core::hn_top_domains_filtered::DOMAINS;
 use ordered_float::OrderedFloat;
@@ -26,8 +26,9 @@ pub static MAX_REDIRECTS: usize = 5;
 pub static READ_TIMEOUT: Duration = Duration::from_secs(30);
 // Matches the Python crawler: long enough for an external updater to replace this crawler.
 pub static UPGRADE_REQUIRED_WAIT: Duration = Duration::from_hours(1);
-// Long enough for a deploy of the index server to finish.
-pub static SERVER_UNAVAILABLE_WAIT: Duration = Duration::from_mins(1);
+// About long enough for a deploy of the index server to finish.
+pub static SERVER_UNAVAILABLE_WAIT_SECONDS: RangeInclusive<u64> = 30..=90;
+pub static DROPPED_REPORT_INTERVAL: Duration = Duration::from_mins(1);
 pub static SEND_TIMEOUT: Duration = Duration::from_mins(2);
 pub static MAX_FETCH_SIZE: usize = 1024 * 1024;
 
@@ -62,5 +63,6 @@ pub static SCORE_TIME_CONSTANT: Duration = Duration::from_hours(24 * 30 * 10);
 pub static NUM_URLS_TAKENS: usize = 50;
 
 pub static SUBMIT_BATCH_SIZE: usize = 500;
-pub static MAX_SUBMIT_QUEUE_SIZE: usize = 2000;
+// The submit queue holds this many batches for each submission task.
+pub static SUBMIT_QUEUE_BATCHES_PER_TASK: usize = 3;
 pub static DEVICE_NAME_FILE: &str = "device-name";

@@ -1,7 +1,7 @@
 use anyhow::bail;
 use mwmbl_core::{blacklist_providers::BlacklistProvider, indexer::Document};
 use rand::RngExt;
-use reqwest::{Client, header, redirect::Policy};
+use reqwest::{Client, StatusCode, header, redirect::Policy};
 use serde_json::Value;
 use std::{
     cmp::{max, min},
@@ -23,8 +23,9 @@ use crate::{
     batch::{SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
-        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
-        SEND_TIMEOUT, SERVER_UNAVAILABLE_WAIT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
+        API_PRODUCT, DROPPED_REPORT_INTERVAL, MAX_DOMAIN_DELAY, PROJECT_URL, READ_TIMEOUT,
+        SEND_TIMEOUT, SERVER_UNAVAILABLE_WAIT_SECONDS, SUBMIT_BATCH_SIZE,
+        SUBMIT_QUEUE_BATCHES_PER_TASK, UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
     path_creation::{get_device_name, healthcheck},
@@ -48,6 +49,7 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     submit_paused_until: Arc<RwLock<Option<Instant>>>,
     count: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
+    max_queue_size: usize,
     device_name: String,
 }
 
@@ -60,9 +62,9 @@ enum Submission {
     Unavailable,
 }
 
-/// Drops the oldest documents beyond `MAX_SUBMIT_QUEUE_SIZE`, returning how many it dropped.
-fn drop_oldest(queue: &mut VecDeque<Document>) -> usize {
-    let excess = queue.len().saturating_sub(MAX_SUBMIT_QUEUE_SIZE);
+/// Drops the oldest documents beyond `max_size`, returning how many it dropped.
+fn drop_oldest(queue: &mut VecDeque<Document>, max_size: usize) -> usize {
+    let excess = queue.len().saturating_sub(max_size);
     queue.drain(..excess);
     excess
 }
@@ -85,10 +87,14 @@ async fn post_results(
     if code == 426 {
         return Ok(Submission::UpgradeRequired(response.text().await?));
     }
-    if code == 503 {
+    // Proxies answer 502 and 504 while the server restarts or is overloaded.
+    if matches!(
+        code,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
         return Ok(Submission::Unavailable);
     }
-    if response.error_for_status().is_err() {
+    if !code.is_success() {
         bail!("Error in sending result, error code: {code}");
     }
     Ok(Submission::Accepted)
@@ -102,6 +108,9 @@ impl Crawler {
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
         let domainlinkdb = BloomDatabase::new(&params.home).await?;
         let device_name = get_device_name(&params.home, params.device_name.clone()).await;
+        // Room for every batch in flight to be put back, and twice as many new pages.
+        let max_queue_size =
+            SUBMIT_QUEUE_BATCHES_PER_TASK * params.max_submit_task * SUBMIT_BATCH_SIZE;
 
         Ok(Crawler {
             url_queue,
@@ -114,6 +123,7 @@ impl Crawler {
             domainlinkdb,
             count: Arc::new(AtomicUsize::new(0)),
             dropped: Arc::new(AtomicUsize::new(0)),
+            max_queue_size,
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
             device_name,
@@ -152,6 +162,7 @@ impl Crawler {
             let to_submit = self.to_submit.clone();
             let count = self.count.clone();
             let dropped = self.dropped.clone();
+            let max_queue_size = self.max_queue_size;
 
             spawn(async move {
                 let url = url_queue.get_url().await;
@@ -197,7 +208,7 @@ impl Crawler {
                         result.url.as_str(),
                     );
                     lock.push_back(result.to_document());
-                    dropped.fetch_add(drop_oldest(&mut lock), Ordering::SeqCst);
+                    dropped.fetch_add(drop_oldest(&mut lock, max_queue_size), Ordering::SeqCst);
                     drop(lock);
                 }
             });
@@ -227,7 +238,7 @@ impl Crawler {
         format!("{API_PRODUCT} ({identity})")
     }
 
-    pub async fn submit_results(&self) -> anyhow::Result<()> {
+    async fn submit_results(&self) -> anyhow::Result<()> {
         let clone = self.clone();
         let semaphore = self.submit_semaphore.clone();
         let to_submit = self.to_submit.clone();
@@ -241,14 +252,21 @@ impl Crawler {
                 if dropped > 0 {
                     eprintln!("The submission queue is full: dropped the oldest {dropped} pages.");
                 }
-                // Documents keep queueing (up to MAX_SUBMIT_QUEUE_SIZE) while paused, so the
-                // newest are sent once the pause is over rather than drained into rejections.
-                // The pause is slept in steps so pages dropped meanwhile are reported.
+                // Taken before the pause is checked: while waiting for it, a send in flight
+                // may be told to pause.
+                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                    eprintln!("The submission semaphore is closed: no more results are sent.");
+                    break;
+                };
+                // Documents keep queueing while paused, so the newest are sent once the pause
+                // is over rather than drained into rejections. The pause is slept in steps so
+                // pages dropped meanwhile are reported.
                 let paused_until = *submit_paused_until.read().await;
                 if let Some(paused_until) = paused_until
                     && paused_until > Instant::now()
                 {
-                    sleep_until(min(paused_until, Instant::now() + SERVER_UNAVAILABLE_WAIT)).await;
+                    drop(permit);
+                    sleep_until(min(paused_until, Instant::now() + DROPPED_REPORT_INTERVAL)).await;
                     continue;
                 }
                 let mut lock = to_submit.write().await;
@@ -256,21 +274,18 @@ impl Crawler {
                     let docs: Vec<Document> = lock.drain(0..SUBMIT_BATCH_SIZE).collect();
                     drop(lock);
 
-                    let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                        eprintln!("Could not aquire permit for submitting");
-                        continue;
-                    };
                     let clone = clone.clone();
                     let client = client.clone();
                     spawn(async move {
                         println!("Sending results.");
                         if let Err(err) = clone.submit_batch(docs, client).await {
-                            eprintln!("Error during submission : {err}");
+                            eprintln!("Error during submission: {err}");
                         }
                         drop(permit);
                     });
                 } else {
                     drop(lock);
+                    drop(permit);
                     sleep(Duration::from_secs(1)).await;
                 }
             }
@@ -298,12 +313,18 @@ impl Crawler {
                 );
             }
             Submission::Unavailable => {
-                self.pause_submission(SERVER_UNAVAILABLE_WAIT).await;
+                // Jittered, so crawlers paused together don't all come back at once. A batch
+                // the server timed out on may have been written already; writing it again
+                // stores the same documents.
+                let wait = Duration::from_secs(
+                    rand::rng().random_range(SERVER_UNAVAILABLE_WAIT_SECONDS.clone()),
+                );
+                self.pause_submission(wait).await;
                 self.requeue(docs).await;
                 bail!(
                     "The server can't index results for now. Pausing submission for {} seconds \
                      and sending these results again after.",
-                    SERVER_UNAVAILABLE_WAIT.as_secs()
+                    wait.as_secs()
                 );
             }
         }
@@ -327,8 +348,10 @@ impl Crawler {
         for doc in docs.into_iter().rev() {
             queue.push_front(doc);
         }
-        self.dropped
-            .fetch_add(drop_oldest(&mut queue), Ordering::SeqCst);
+        self.dropped.fetch_add(
+            drop_oldest(&mut queue, self.max_queue_size),
+            Ordering::SeqCst,
+        );
     }
 
     async fn get_send_client(&self) -> anyhow::Result<reqwest::Client> {
@@ -397,7 +420,6 @@ mod tests {
     use super::{Crawler, Submission, drop_oldest, post_results};
     use crate::{
         batch::SendResults,
-        constants::MAX_SUBMIT_QUEUE_SIZE,
         test_support::{TestServer, client, text},
     };
 
@@ -416,38 +438,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_service_unavailable_response_asks_for_the_results_again_later() {
-        let server = TestServer::start(vec![(
-            "/api/v1/crawler/results",
-            text(
-                503,
-                "The index is unavailable; submit the results again later.",
-            ),
-        )])
-        .await;
-        let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
-        let results = SendResults::new(Vec::new(), None, None, Some(false));
+    async fn an_unavailable_server_or_proxy_is_asked_for_the_results_again_later() {
+        for status in [502, 503, 504] {
+            let server = TestServer::start(vec![(
+                "/api/v1/crawler/results",
+                text(status, "Try again later."),
+            )])
+            .await;
+            let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
+            let results = SendResults::new(Vec::new(), None, None, Some(false));
 
-        let submission = post_results(&client(), &remote_server, &results)
-            .await
-            .unwrap();
+            let submission = post_results(&client(), &remote_server, &results)
+                .await
+                .unwrap();
 
-        assert!(
-            matches!(submission, Submission::Unavailable),
-            "{submission:?}"
-        );
+            assert!(
+                matches!(submission, Submission::Unavailable),
+                "{status}: {submission:?}"
+            );
+        }
     }
 
     #[test]
     fn a_full_queue_drops_its_oldest_documents_and_counts_them() {
-        let mut queue: VecDeque<Document> = (0..MAX_SUBMIT_QUEUE_SIZE + 3)
+        let mut queue: VecDeque<Document> = (0..10)
             .map(|i| document(&format!("https://example.com/{i}")))
             .collect();
 
-        assert_eq!(drop_oldest(&mut queue), 3);
-        assert_eq!(queue.len(), MAX_SUBMIT_QUEUE_SIZE);
+        assert_eq!(drop_oldest(&mut queue, 7), 3);
+        assert_eq!(queue.len(), 7);
         assert_eq!(queue.front().unwrap().url(), "https://example.com/3");
-        assert_eq!(drop_oldest(&mut queue), 0);
+        assert_eq!(drop_oldest(&mut queue, 7), 0);
     }
 
     #[tokio::test]

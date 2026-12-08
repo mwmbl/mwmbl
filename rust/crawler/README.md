@@ -53,13 +53,19 @@ checked is the one connected to. The API in `MWMBL_REMOTE_SERVER` is exempt. The
 ## What it submits
 
 Every 500 pages crawled, the crawler submits them, each page once
-(`POST /api/v1/crawler/results`). Up to 2,000 pages wait to be submitted; when more are
-crawled than can be sent, the oldest are dropped and the count is logged. A server that
-answers 503 is given a minute's rest and then sent the same pages again; one that answers 426
-is given an hour, for an updater to replace the crawler.
+(`POST /api/v1/crawler/results`). A server that answers 502, 503 or 504 is left alone for
+30 to 90 seconds, chosen at random, and then sent the same pages again. One that answers 426
+is left alone for an hour, for an updater to replace the crawler. Any other error loses the
+batch, with a log line.
+
+Pages wait in a queue of three batches for each of `SUBMIT_MAX_TASKS`, so the batches in
+flight can always be put back. When the queue is full the oldest pages are dropped and the
+count is logged. In an outage longer than the queue takes to fill, the crawler keeps
+crawling, holds on to the newest pages, and loses the rest; they are crawled again later.
 
 The request format is pinned in `fixtures/`, which both the crawler's tests and the
-server's (`test/test_rust_crawler_contract.py`) check.
+server's (`test/test_rust_crawler_contract.py`) check. So is the response with `new_items`
+that crawlers before 2.0.23 read.
 
 ## Development
 

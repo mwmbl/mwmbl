@@ -28,9 +28,10 @@ mod url_queue;
 
 use std::path::PathBuf;
 
-use crate::{crawler::Crawler, path_creation::remove_old_index};
 use anyhow::Ok;
 use clap::{Args, Parser};
+
+use crate::{crawler::Crawler, path_creation::remove_old_index};
 
 #[derive(Debug, Parser)] // requires `derive` feature
 #[command(name = "crawler")]
