@@ -28,11 +28,9 @@ mod url_queue;
 
 use std::path::PathBuf;
 
-use anyhow::Ok;
 use clap::{Args, Parser};
-use mwmbl_core::indexer::create_index;
 
-use crate::{constants::NUM_PAGES, crawler::Crawler, path_creation::index_path};
+use crate::crawler::Crawler;
 
 #[derive(Debug, Parser)] // requires `derive` feature
 #[command(name = "crawler")]
@@ -63,9 +61,9 @@ pub struct CrawlerParams {
     /// their owner's real name.
     #[arg(env = "MWMBL_DEVICE_NAME", long, required = false)]
     device_name: Option<String>,
-    /// Seconds to wait between starting one fetch and the next, with 10% random fuzz. Each
+    /// Seconds to wait between starting one fetch and the next. Each
     /// domain is also limited to the Crawl-delay its robots.txt asks for, or 5 seconds.
-    #[arg(env = "CRAWL_DELAY_SECONDS", long, default_value = "0.0")]
+    #[arg(env = "CRAWL_DELAY_SECONDS", long, default_value = "0.05", value_parser = parse_postive_f32)]
     crawl_delay_seconds: f32,
     /// The Mwmbl API the crawler submits results to and reads curated domains from.
     #[arg(
@@ -80,9 +78,6 @@ pub struct CrawlerParams {
     /// maximum amount of simultaneous crawling task that can run at any point.
     #[arg(env = "CRAWL_MAX_TASKS", long, default_value = "16")]
     max_crawl_task: usize,
-    /// number of threads that read and write the local index, each owning a share of its pages.
-    #[arg(env = "INDEX_THREADS", long, default_value = "2")]
-    index_threads: usize,
     /// user home directory, used to derive data path
     #[arg(env = "HOME", long)]
     home: PathBuf,
@@ -100,9 +95,19 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn tokio_main(args: Cli) -> anyhow::Result<()> {
-    create_index(&index_path(&args.crawler_params.home), NUM_PAGES, false)?;
-
     let mut crawler = Crawler::new(args.crawler_params).await?;
     crawler.run().await?;
     Ok(())
+}
+
+fn parse_postive_f32(s: &str) -> Result<f32, String> {
+    match s.parse() {
+        Ok(v) => {
+            if v < 0.0 {
+                return Err("Value must be positive".to_owned());
+            }
+            Ok(v)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }

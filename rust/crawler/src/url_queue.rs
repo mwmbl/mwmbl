@@ -285,7 +285,7 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
             }
             loop_count += 1;
             if loop_count > 1000 {
-                sleep(Duration::from_millis(100)).await;
+                sleep(Duration::from_millis(10)).await;
             } else {
                 yield_now().await;
             }

@@ -4,9 +4,9 @@
       "url": "https://example.com/rust",
       "title": "Rust ownership explained",
       "extract": "How ownership and borrowing work in Rust.",
-      "score": 1.5,
-      "term": "rust",
-      "state": 2,
+      "score": null,
+      "term": null,
+      "state": null,
       "last_crawled": 1795000000
     }
   ],

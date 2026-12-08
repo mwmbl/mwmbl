@@ -12,6 +12,7 @@ use tokio::task::spawn_blocking;
 #[cfg(feature = "servo")]
 use crate::constants::READ_TIMEOUT;
 use crate::{
+    batch::SendResult,
     constants::{
         MAX_FETCH_SIZE, MAX_REDIRECTS, NUM_EXTRACT_CHARS, NUM_TITLE_CHARS, NUM_URLS_TAKENS,
     },
@@ -75,17 +76,12 @@ pub struct SuccesfullCrawlResult {
 }
 
 impl SuccesfullCrawlResult {
-    pub fn to_document(&self) -> mwmbl_core::indexer::Document {
-        mwmbl_core::indexer::Document::new(
-            self.title.clone(),
-            self.url.to_string(),
-            self.extract.clone(),
-            None,
-            None,
-            None,
-            None,
-            Some(self.timestamp.timestamp()),
-            None,
+    pub fn to_send_result(&self) -> SendResult {
+        SendResult::new(
+            self.url.as_str(),
+            &self.title,
+            &self.extract,
+            self.timestamp.timestamp(),
         )
     }
 }
@@ -591,9 +587,7 @@ mod tests {
             urls(&content.extra_links),
             HashSet::from(["https://example.com/about", "https://elsewhere.example/nav"])
         );
-        let document = content.to_document();
-        assert_eq!(document.url(), "https://example.com/docs/page");
-        assert_eq!(document.last_crawled(), Some(content.timestamp.timestamp()));
+        assert_eq!(content.url.as_str(), "https://example.com/docs/page");
     }
 
     #[test]

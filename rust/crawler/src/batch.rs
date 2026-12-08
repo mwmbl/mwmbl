@@ -1,7 +1,7 @@
 use mwmbl_core::indexer::{Document, DocumentState};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SendResult {
     url: String,
     title: String,
@@ -13,15 +13,15 @@ pub struct SendResult {
 }
 
 impl SendResult {
-    pub fn new(doc: &Document) -> Self {
+    pub fn new(url: &str, title: &str, extract: &str, last_crawled: i64) -> Self {
         Self {
-            url: doc.url().to_owned(),
-            title: doc.title().to_owned(),
-            extract: doc.extract().to_owned(),
-            score: doc.score(),
-            term: doc.term().cloned(),
-            state: doc.state().cloned(),
-            last_crawled: doc.last_crawled(),
+            url: url.to_owned(),
+            title: title.to_owned(),
+            extract: extract.to_owned(),
+            score: None,
+            term: None,
+            state: None,
+            last_crawled: Some(last_crawled),
         }
     }
 }
@@ -57,18 +57,14 @@ pub struct PostResultsResponse {
     new_items: Option<Vec<Document>>,
 }
 
-impl PostResultsResponse {
-    pub fn new_items(&self) -> Option<&Vec<Document>> {
-        self.new_items.as_ref()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use mwmbl_core::indexer::{Document, DocumentState};
+    use mwmbl_core::indexer::DocumentState;
     use serde_json::Value;
 
-    use super::{PostResultsResponse, SendResult, SendResults};
+    use crate::batch::PostResultsResponse;
+
+    use super::{SendResult, SendResults};
 
     // The server's side of these is test/test_rust_crawler_contract.py, which checks the
     // same files against the API's schemas.
@@ -77,19 +73,13 @@ mod tests {
 
     #[test]
     fn results_are_sent_in_the_shape_the_server_takes() {
-        let document = Document::new(
-            "Rust ownership explained".to_owned(),
-            "https://example.com/rust".to_owned(),
-            "How ownership and borrowing work in Rust.".to_owned(),
-            Some(1.5),
-            Some("rust".to_owned()),
-            Some(DocumentState::FromUser),
-            Some(vec![3]),
-            Some(1_795_000_000),
-            None,
-        );
         let results = SendResults::new(
-            vec![SendResult::new(&document)],
+            vec![SendResult::new(
+                "https://example.com/rust",
+                "Rust ownership explained",
+                "How ownership and borrowing work in Rust.",
+                1_795_000_000,
+            )],
             Some("2.0.0".to_owned()),
             Some("blue-heron".to_owned()),
             Some(true),
@@ -103,7 +93,7 @@ mod tests {
     #[test]
     fn the_server_response_is_read_with_its_curated_states() {
         let response: PostResultsResponse = serde_json::from_str(RESPONSE).unwrap();
-        let new_items = response.new_items().unwrap();
+        let new_items = response.new_items.unwrap();
         assert_eq!(new_items.len(), 1);
         assert_eq!(new_items[0].state(), Some(&DocumentState::OrganicApproved));
         assert_eq!(new_items[0].user_ids(), Some(&vec![3, 5]));

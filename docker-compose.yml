@@ -22,13 +22,11 @@ services:
       - CRAWL_THREADS=${CRAWL_THREADS:-8}
       # Threads parsing pages.
       - BLOCKING_THREADS=${BLOCKING_THREADS:-4}
-      # Threads reading and writing the local index.
-      - INDEX_THREADS=${INDEX_THREADS:-2}
       # Pages fetched at once.
       - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-16}
       # Batches of results submitted at once.
       - SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
-      - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.0}
+      - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.05}
       # Empty: a random name is generated and kept in the data volume. Set it to name your crawler.
       - MWMBL_DEVICE_NAME=${MWMBL_DEVICE_NAME:-}
     volumes:

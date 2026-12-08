@@ -6,17 +6,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
-use crate::constants::{BLOOM_NAME, DATA_DIR, DEVICE_NAME_FILE, HEALTH_FILE_NAME, INDEX_NAME};
+use crate::constants::{BLOOM_NAME, DATA_DIR, DEVICE_NAME_FILE, HEALTH_FILE_NAME};
 
 fn data_path(home: &Path) -> PathBuf {
     let mut path = home.to_path_buf();
     path.push(DATA_DIR);
-    path
-}
-
-pub fn index_path(home: &Path) -> PathBuf {
-    let mut path = data_path(home);
-    path.push(INDEX_NAME);
     path
 }
 
@@ -73,7 +67,7 @@ pub async fn healthcheck(home: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{data_path, get_device_name, healthcheck, index_path};
+    use super::{data_path, get_device_name, healthcheck};
     use crate::{constants::HEALTH_FILE_NAME, test_support::scratch_home};
 
     #[tokio::test]
@@ -112,6 +106,5 @@ mod tests {
         assert!(first.starts_with("crawler-"), "{first}");
         assert_eq!(get_device_name(&home, None).await, first);
         assert_eq!(get_device_name(&home, Some(String::new())).await, first);
-        assert!(index_path(&home).starts_with(home.join(".mwmbl")));
     }
 }
