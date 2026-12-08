@@ -161,7 +161,14 @@ def serving(index_path: str | os.PathLike) -> Iterator[IndexClient]:
     path = os.path.abspath(index_path)
     with tempfile.TemporaryDirectory() as socket_dir:
         socket_path = os.path.join(socket_dir, "index.sock")
-        server = IndexServer(settings.INDEX_SERVER_BINARY, socket_path, path, settings.INDEX_SERVER_THREADS)
+        server = IndexServer(
+            settings.INDEX_SERVER_BINARY,
+            socket_path,
+            path,
+            settings.INDEX_SERVER_THREADS,
+            settings.INDEX_TERM_IDF_PATH,
+            settings.INDEX_NUM_TERMS,
+        )
         client = IndexClient(socket_path)
         _served[path] = client
         try:

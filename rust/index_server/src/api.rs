@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{FromRef, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,7 +17,9 @@ use futures_util::future::{Shared, join_all};
 use mwmbl_core::{
     agreement::Agreement,
     blacklist_providers::StaticBlacklistProvider,
+    index::tokenize_document,
     indexer::{Document, Removal, TinyIndex},
+    top_terms::{TermIdf, top_terms},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -25,7 +27,43 @@ use tokio::sync::oneshot;
 /// The index, once the server holds its lock.
 pub type OpenIndex = Shared<oneshot::Receiver<Arc<TinyIndex>>>;
 
-pub fn router(index: OpenIndex) -> Router {
+/// The terms `/v1/documents` files each document under.
+pub enum DocumentTerms {
+    /// `tokenize_document`'s: the first tokens of each field and their bigrams.
+    Tokenized,
+    /// The `count` with the highest IDF times field weight.
+    Top { idf: TermIdf, count: usize },
+}
+
+impl DocumentTerms {
+    fn of(&self, document: &Document) -> Vec<String> {
+        let (url, title, extract) = (document.url(), document.title(), document.extract());
+        match self {
+            DocumentTerms::Tokenized => tokenize_document(url, title, extract),
+            DocumentTerms::Top { idf, count } => top_terms(url, title, extract, idf, *count),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    index: OpenIndex,
+    terms: Arc<DocumentTerms>,
+}
+
+impl FromRef<ServerState> for OpenIndex {
+    fn from_ref(state: &ServerState) -> OpenIndex {
+        state.index.clone()
+    }
+}
+
+impl FromRef<ServerState> for Arc<DocumentTerms> {
+    fn from_ref(state: &ServerState) -> Arc<DocumentTerms> {
+        Arc::clone(&state.terms)
+    }
+}
+
+pub fn router(index: OpenIndex, terms: Arc<DocumentTerms>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/documents", post(index_documents))
@@ -33,7 +71,7 @@ pub fn router(index: OpenIndex) -> Router {
         .route("/v1/retrieve", post(retrieve))
         .route("/v1/remove", post(remove))
         .route("/v1/read", post(read))
-        .with_state(index)
+        .with_state(ServerState { index, terms })
 }
 
 pub struct ApiError(anyhow::Error);
@@ -81,12 +119,15 @@ struct DocumentsResponse<'a> {
 /// documents before sending them, so nothing is blocked here.
 async fn index_documents(
     State(index): State<OpenIndex>,
+    State(terms): State<Arc<DocumentTerms>>,
     Json(request): Json<DocumentsRequest>,
 ) -> Result<Response, ApiError> {
     let no_blacklist = StaticBlacklistProvider::new(HashSet::new());
     let index = open(index).await?;
     let result = index
-        .index_documents(request.documents, &no_blacklist)
+        .index_documents_under(request.documents, &no_blacklist, |document| {
+            terms.of(document)
+        })
         .await?;
     let response = DocumentsResponse {
         stored_urls: result.stored_urls(),

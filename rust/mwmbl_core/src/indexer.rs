@@ -535,6 +535,12 @@ impl TinyIndex {
         Ok(replies.into_iter().filter_map(Result::ok).collect())
     }
 
+    /// Files each of `documents` whose domain isn't blacklisted under each of the terms
+    /// `tokenize_document` gives it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`TinyIndex::index_documents_under`] does.
     pub async fn index_documents<I, T: BlacklistProvider>(
         &self,
         documents: I,
@@ -542,6 +548,29 @@ impl TinyIndex {
     ) -> anyhow::Result<IndexedDocuments>
     where
         I: IntoIterator<Item = Document>,
+    {
+        self.index_documents_under(documents, blacklist, |doc| {
+            tokenize_document(&doc.url, &doc.title, &doc.extract)
+        })
+        .await
+    }
+
+    /// Files each of `documents` whose domain isn't blacklisted under each of the terms
+    /// `terms` gives it, once its title and extract are cleaned.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the index is read only, or a page can't be read or written.
+    pub async fn index_documents_under<I, T, F>(
+        &self,
+        documents: I,
+        blacklist: &T,
+        terms: F,
+    ) -> anyhow::Result<IndexedDocuments>
+    where
+        I: IntoIterator<Item = Document>,
+        T: BlacklistProvider,
+        F: Fn(&Document) -> Vec<String>,
     {
         let mut page_documents = Vec::new();
         let mut submitted_by_url: HashMap<String, Document> = HashMap::new();
@@ -554,8 +583,7 @@ impl TinyIndex {
                 doc.title = clean_unicode(&doc.title);
                 doc.extract = clean_unicode(&doc.extract);
 
-                let tokens = tokenize_document(&doc.url, &doc.title, &doc.extract);
-                for token in tokens {
+                for token in terms(&doc) {
                     let page = self.get_key_page_index(&token);
                     let mut doc = doc.clone();
                     doc.term = Some(token);

@@ -139,6 +139,8 @@ def run():
             settings.INDEX_SERVER_SOCKET,
             f"{settings.DATA_PATH}/{settings.INDEX_NAME}",
             settings.INDEX_SERVER_THREADS,
+            settings.INDEX_TERM_IDF_PATH,
+            settings.INDEX_NUM_TERMS,
         )
         threading.Thread(target=index_server.watch, name="index-server-watch", daemon=True).start()
 

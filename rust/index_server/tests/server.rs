@@ -11,8 +11,14 @@ use axum::{
 };
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
-use index_server::{api, serve};
-use mwmbl_core::indexer::{IndexMode, TinyIndex, create_index};
+use index_server::{
+    api::{self, DocumentTerms},
+    serve,
+};
+use mwmbl_core::{
+    indexer::{IndexMode, TinyIndex, create_index},
+    top_terms::TermIdf,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -54,10 +60,14 @@ impl Drop for Scratch {
 }
 
 fn router(path: &Path) -> Router {
+    router_filing_under(path, DocumentTerms::Tokenized)
+}
+
+fn router_filing_under(path: &Path, terms: DocumentTerms) -> Router {
     let index = TinyIndex::from_file(path, IndexMode::WRITE, 2).unwrap();
     let (opened, open_index) = oneshot::channel();
     assert!(opened.send(Arc::new(index)).is_ok());
-    api::router(open_index.shared())
+    api::router(open_index.shared(), Arc::new(terms))
 }
 
 fn document() -> Value {
@@ -97,6 +107,25 @@ async fn indexed_documents_are_retrieved() {
     assert_eq!((status, body), (StatusCode::OK, json!({"num_removed": 1})));
     let (status, _) = post(&router, "/v1/pages", json!({"pages": {"16": []}})).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn documents_are_filed_under_their_top_terms_given_an_idf_table() {
+    let scratch = Scratch::new("top_terms");
+    let idf = TermIdf::new(vec![], 1.0).unwrap();
+    let router = router_filing_under(&scratch.index(), DocumentTerms::Top { idf, count: 2 });
+
+    let (status, body) = post(&router, "/v1/documents", json!({"documents": [document()]})).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // With every IDF the same, the title's "rust" scores 3 and the URL's terms 2, of which
+    // "rust-lang org" sorts last. The extract's "language" would be filed by tokenize_document.
+    assert_eq!(
+        body["new_page_doc_counts"],
+        json!({"rust": 1, "rust-lang org": 1})
+    );
+    let (_, body) = post(&router, "/v1/retrieve", json!({"terms": ["language"]})).await;
+    assert_eq!(body["results"]["language"], json!([]));
 }
 
 #[tokio::test]
@@ -180,9 +209,13 @@ async fn start(scratch: &Scratch) -> (oneshot::Sender<()>, JoinHandle<anyhow::Re
     let index_path = scratch.index();
     let socket_path = scratch.socket();
     let server = tokio::spawn(async move {
-        serve(&socket_path, &index_path, 2, async move {
-            stopped.await.unwrap()
-        })
+        serve(
+            &socket_path,
+            &index_path,
+            2,
+            DocumentTerms::Tokenized,
+            async move { stopped.await.unwrap() },
+        )
         .await
     });
     sleep(Duration::from_millis(100)).await;
