@@ -100,7 +100,7 @@ fn decompress(frame: &[u8], contents_size: usize) -> Result<Vec<u8>, PageIoError
     })
 }
 
-fn compress(contents: &[u8]) -> Result<Vec<u8>, PageIoError> {
+pub(crate) fn compress(contents: &[u8]) -> Result<Vec<u8>, PageIoError> {
     COMPRESSOR.with_borrow_mut(|compressor| {
         let compressor = match compressor {
             Some(compressor) => compressor,
@@ -170,7 +170,7 @@ fn has_term(document: &Value, term: &str) -> bool {
 }
 
 /// The first `count` of the serialised documents, as a compressed JSON array.
-pub(crate) fn compress_prefix(serialised: &[String], count: usize) -> Result<Vec<u8>, PageIoError> {
+fn compress_prefix(serialised: &[String], count: usize) -> Result<Vec<u8>, PageIoError> {
     let mut json = String::from("[");
     for (position, document) in serialised.iter().take(count).enumerate() {
         if position > 0 {

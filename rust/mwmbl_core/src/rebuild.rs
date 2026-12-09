@@ -6,7 +6,7 @@
 //! in, so the pages a set of queries reads can be rebuilt alone, from every document that
 //! files under a term hashing to one of them.
 
-use crate::index::{compress_prefix, pack_page};
+use crate::index::{compress, pack_page};
 use crate::indexer::{Document, PageItem, combine_documents};
 use crate::rank::HeuristicRanker;
 
@@ -36,18 +36,33 @@ pub fn merge_page(
     Ok((stored, bytes))
 }
 
-/// Whether a page holding `stored` and then `extra` fits in `page_size` bytes.
+/// Each document as a page stores it, for [`fits_page`].
 ///
 /// # Errors
 ///
-/// Fails if a document won't serialise or zstd fails.
-pub fn fits_page(page_size: usize, stored: &[Document], extra: &Document) -> anyhow::Result<bool> {
-    let serialised = stored
+/// Fails if a document won't serialise.
+pub fn serialise_page(documents: &[Document]) -> anyhow::Result<Vec<String>> {
+    Ok(documents
         .iter()
-        .chain([extra])
         .map(|document| serde_json::to_string(&PageItem(document)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(compress_prefix(&serialised, serialised.len())?.len() <= page_size)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Whether a page holding the documents `serialised` (from [`serialise_page`]) and then
+/// `extra` fits in `page_size` bytes.
+///
+/// # Errors
+///
+/// Fails if `extra` won't serialise or zstd fails.
+pub fn fits_page(page_size: usize, serialised: &[String], extra: &Document) -> anyhow::Result<bool> {
+    let mut json = String::from("[");
+    for document in serialised {
+        json.push_str(document);
+        json.push(',');
+    }
+    json.push_str(&serde_json::to_string(&PageItem(extra))?);
+    json.push(']');
+    Ok(compress(json.as_bytes())?.len() <= page_size)
 }
 
 /// The bytes of a page holding nothing.

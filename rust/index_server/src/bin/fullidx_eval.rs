@@ -31,7 +31,7 @@ use mwmbl_core::index::{
 };
 use mwmbl_core::indexer::{Document, DocumentSource, PageItem, TinyIndexMetadata};
 use mwmbl_core::rank::{QueryMatchers, heuristic_score, heuristic_score_bound};
-use mwmbl_core::rebuild::{empty_page, fits_page, key_page_index, merge_page};
+use mwmbl_core::rebuild::{empty_page, fits_page, key_page_index, merge_page, serialise_page};
 use mwmbl_core::tokenizer::{clean_unicode, strip_punctuation};
 use mwmbl_core::top_terms::{STOPWORDS, TermIdf, candidate_terms, term_hash, top_terms};
 use ordered_float::OrderedFloat;
@@ -677,6 +677,7 @@ fn leaves_page(
     page_size: usize,
     stored: &[Document],
     stored_scores: &[f32],
+    stored_serialised: &[String],
     incoming: &[Document],
     scorer: &mut Scorer,
 ) -> anyhow::Result<bool> {
@@ -702,7 +703,7 @@ fn leaves_page(
             return Ok(false);
         }
         let repeats = urls.contains(document.url()) || titles.contains(document.title());
-        if !repeats && fits_page(page_size, stored, document)? {
+        if !repeats && fits_page(page_size, stored_serialised, document)? {
             return Ok(false);
         }
     }
@@ -877,6 +878,7 @@ fn build(
                             }
                         };
                         let mut stored_scores: Vec<f32> = Vec::new();
+                        let mut stored_serialised: Vec<String> = Vec::new();
                         for chunk in page_offers.chunk_by(|a, b| batch_of(a.1) == batch_of(b.1)) {
                             let incoming: Vec<Document> = chunk
                                 .iter()
@@ -888,6 +890,7 @@ fn build(
                                 page_size,
                                 &stored,
                                 &stored_scores,
+                                &stored_serialised,
                                 &incoming,
                                 &mut scorer,
                             )? {
@@ -900,6 +903,7 @@ fn build(
                                 .iter()
                                 .map(|document| scorer.score(document_term(document), document))
                                 .collect();
+                            stored_serialised = serialise_page(&stored)?;
                         }
                         built.lock().expect("A build worker panicked").insert(
                             page,
