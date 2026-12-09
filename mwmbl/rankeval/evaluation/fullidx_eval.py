@@ -38,7 +38,6 @@ from mwmbl.rankeval.evaluation.old_index_pages import (
     read_queries,
     retrieval_keys,
 )
-from mwmbl.tokenizer import get_bigrams, tokenize
 from mwmbl.rankeval.evaluation.tantivy_eval import (
     bootstrap_interval,
     load_candidates,
@@ -49,6 +48,7 @@ from mwmbl.rankeval.evaluation.tantivy_eval import (
 )
 from mwmbl.tinysearchengine.completer import Completer
 from mwmbl.tinysearchengine.indexer import key_page_index
+from mwmbl.tokenizer import get_bigrams, tokenize
 
 CANDIDATES_FILE = "candidates.jsonl"
 NUM_PAGES = 102_400_000
