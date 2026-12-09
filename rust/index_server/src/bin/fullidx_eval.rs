@@ -629,15 +629,30 @@ fn newest_copy_per_url(output_dir: &Path, threads: usize) -> anyhow::Result<usiz
     Ok(best.len())
 }
 
-/// The document as crawled, filed under `term`: the terms and states of the copy it came
-/// from belong to the old filing.
-fn offer(document: &Document, title: &str, extract: &str, term: String) -> Document {
+/// The document as crawled, with its title and extract cleaned as the indexer cleans them:
+/// the terms and states of the copy it came from belong to the old filing.
+fn as_crawled(document: &Document) -> Document {
     Document::new(
-        title.to_owned(),
+        clean_unicode(document.title()),
         document.url().to_owned(),
-        extract.to_owned(),
+        clean_unicode(document.extract()),
         document.score(),
-        Some(term),
+        None,
+        None,
+        document.user_ids().cloned(),
+        document.last_crawled(),
+        document.source().cloned(),
+    )
+}
+
+/// The crawled document filed under `term`.
+fn with_term(document: &Document, term: &str) -> Document {
+    Document::new(
+        document.title().to_owned(),
+        document.url().to_owned(),
+        document.extract().to_owned(),
+        document.score(),
+        Some(term.to_owned()),
         None,
         document.user_ids().cloned(),
         document.last_crawled(),
@@ -689,9 +704,16 @@ fn build(
         }
     }
 
+    let head_thresholds: HashMap<&str, f32> = thresholds_by_page
+        .values()
+        .flatten()
+        .map(|&(term, threshold)| (term, threshold))
+        .collect();
+
     let mut documents = Vec::new();
     for line in BufReader::new(File::open(scan_dir.join("docs.jsonl"))?).lines() {
-        documents.push(serde_json::from_str::<Document>(&line?)?);
+        let document = serde_json::from_str::<Document>(&line?)?;
+        documents.push(as_crawled(&document));
     }
     documents.sort_by_cached_key(|document| {
         (
@@ -699,33 +721,71 @@ fn build(
             document.url().to_owned(),
         )
     });
+    eprintln!(
+        "Loaded {} documents in {:.1}s",
+        documents.len(),
+        start.elapsed().as_secs_f64()
+    );
 
-    // Each page's offers, as (batch, document) in arrival order.
-    let mut offers: HashMap<usize, Vec<(usize, Document)>> = HashMap::new();
-    let mut num_terms = 0;
-    for (position, document) in documents.iter().enumerate() {
-        let title = clean_unicode(document.title());
-        let extract = clean_unicode(document.extract());
-        let terms = arm.terms(document.url(), &title, &extract);
-        num_terms += terms.len();
-        let batch_number = if batch == 0 { 0 } else { position / batch };
-        for term in terms {
-            let page = key_page_index(&term, num_pages);
-            if wanted.contains(&page) {
-                let offered = offer(document, &title, &extract, term);
-                offers
-                    .entry(page)
-                    .or_default()
-                    .push((batch_number, offered));
-            }
+    // Every offer to a wanted page, as (page, arrival position, term). A head term's offers
+    // scoring below its threshold are dropped, as the scan dropped them: only those from
+    // documents kept for another term would be left, an arbitrary few.
+    let chunk_size = documents.len().div_ceil(threads).max(1);
+    let (mut offers, num_terms) = std::thread::scope(|scope| -> anyhow::Result<_> {
+        let workers: Vec<_> = documents
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_number, chunk)| {
+                let wanted = &wanted;
+                let head_thresholds = &head_thresholds;
+                scope.spawn(move || {
+                    let mut scorer = Scorer::default();
+                    let mut offers: Vec<(usize, u32, String)> = Vec::new();
+                    let mut num_terms = 0;
+                    for (offset, document) in chunk.iter().enumerate() {
+                        let position = u32::try_from(chunk_number * chunk_size + offset)
+                            .expect("Too many documents for a u32 position");
+                        let terms = arm.terms(document.url(), document.title(), document.extract());
+                        num_terms += terms.len();
+                        let document_bound = heuristic_score_bound(document);
+                        for term in terms {
+                            let page = key_page_index(&term, num_pages);
+                            if !wanted.contains(&page) {
+                                continue;
+                            }
+                            if let Some(&threshold) = head_thresholds.get(term.as_str())
+                                && (term_bound(document_bound, &term) < threshold
+                                    || scorer.score(&term, document) < threshold)
+                            {
+                                continue;
+                            }
+                            offers.push((page, position, term));
+                        }
+                    }
+                    (offers, num_terms)
+                })
+            })
+            .collect();
+        let mut offers = Vec::new();
+        let mut num_terms = 0;
+        for worker in workers {
+            let (worker_offers, worker_terms) = worker.join().expect("An offer worker panicked");
+            offers.extend(worker_offers);
+            num_terms += worker_terms;
         }
+        Ok((offers, num_terms))
+    })?;
+    offers.sort_unstable_by_key(|&(page, position, _)| (page, position));
+    let num_offers = offers.len();
+    let mut offers_by_page: HashMap<usize, &[(usize, u32, String)]> = HashMap::new();
+    for page_offers in offers.chunk_by(|a, b| a.0 == b.0) {
+        offers_by_page.insert(page_offers[0].0, page_offers);
     }
-    let num_offers: usize = offers.values().map(Vec::len).sum();
     eprintln!(
         "{} documents, {:.1} terms each, {num_offers} offers to {} of {} pages, in {:.1}s",
         documents.len(),
         num_terms as f64 / documents.len() as f64,
-        offers.len(),
+        offers_by_page.len(),
         pages.len(),
         start.elapsed().as_secs_f64()
     );
@@ -736,24 +796,21 @@ fn build(
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| -> anyhow::Result<()> {
-                    let mut scorer = Scorer::default();
                     loop {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&page) = pages.get(slot) else {
                             break;
                         };
-                        let page_offers = offers.get(&page).map_or(&[][..], Vec::as_slice);
+                        let page_offers = offers_by_page.get(&page).copied().unwrap_or(&[]);
+                        // Every head-term offer left reaches the threshold.
                         let unverified = thresholds_by_page
                             .get(&page)
                             .map_or(&[][..], Vec::as_slice)
                             .iter()
-                            .filter(|(term, threshold)| {
+                            .filter(|(term, _)| {
                                 let reaching = page_offers
                                     .iter()
-                                    .filter(|(_, offered)| {
-                                        offered.term().is_some_and(|t| t == term)
-                                            && scorer.score(term, offered) >= *threshold
-                                    })
+                                    .filter(|(_, _, offered)| offered == term)
                                     .count();
                                 reaching < verify_depth
                             })
@@ -761,9 +818,20 @@ fn build(
                             .collect();
                         let mut stored = Vec::new();
                         let mut bytes = empty_page(page_size)?;
-                        for chunk in page_offers.chunk_by(|a, b| a.0 == b.0) {
-                            let incoming: Vec<Document> =
-                                chunk.iter().map(|(_, document)| document.clone()).collect();
+                        let batch_of = |position: u32| {
+                            if batch == 0 {
+                                0
+                            } else {
+                                position as usize / batch
+                            }
+                        };
+                        for chunk in page_offers.chunk_by(|a, b| batch_of(a.1) == batch_of(b.1)) {
+                            let incoming: Vec<Document> = chunk
+                                .iter()
+                                .map(|(_, position, term)| {
+                                    with_term(&documents[*position as usize], term)
+                                })
+                                .collect();
                             (stored, bytes) = merge_page(page_size, &stored, &incoming)?;
                         }
                         built.lock().expect("A build worker panicked").insert(
