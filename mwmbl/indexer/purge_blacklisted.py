@@ -10,7 +10,9 @@ other term. tokenize_document() is a pure function of the url/title/extract/scor
 in the index, so recomputing it recovers that full token set - except for copies indexed
 before a change to the tokenizer, under terms it no longer produces. Those are left behind:
 retrieval still filters them out, and they are only reachable through terms like
-"wikipedia," that no query produces any more.
+"wikipedia," that no query produces any more. With INDEX_TERM_IDF_PATH set, the server
+files crawled documents under their top terms instead, and a copy filed under one is only
+removed when a query surfaces it; retrieval filters out blacklisted results meanwhile.
 
 Not every copy of a document comes from its own tokens, though. index_results_against_query
 (Super Search's write, and Combined Search's until it indexed Staan's results as crawled pages)

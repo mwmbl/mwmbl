@@ -221,6 +221,9 @@ INDEX_SERVER_BINARY = os.environ.get("INDEX_SERVER_BINARY", "/venv/bin/mwmbl-ind
 # of the old and new containers in a deploy would share it.
 INDEX_SERVER_SOCKET = os.environ.get("INDEX_SERVER_SOCKET", "/tmp/mwmbl-index-server/index.sock")
 INDEX_SERVER_THREADS = 8  # owner threads
+# The table mwmbl-build-term-idf builds from a dump. Set, the server files each crawled
+# document under its top ten terms rather than those of tokenize_document.
+INDEX_TERM_IDF_PATH = os.environ.get("INDEX_TERM_IDF_PATH")
 # How long main.py waits for the server to apply its queued writes on SIGTERM, after
 # gunicorn's 30 s graceful stop. The container's stop timeout must exceed both:
 # `dokku ps:set <app> stop-timeout-seconds 75`.

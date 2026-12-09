@@ -22,7 +22,7 @@ use crate::{
     constants::{
         INDEX_VERSION, ITEM_FACTORY, MAX_USER_IDS, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE,
     },
-    index::{PageIoError, pack_page, tokenize_document},
+    index::{PageIoError, pack_page},
     partition::{PageRequest, Partitions},
     rank::Ranker,
     tokenizer::clean_unicode,
@@ -536,10 +536,17 @@ impl TinyIndex {
         Ok(replies.into_iter().filter_map(Result::ok).collect())
     }
 
+    /// Files each document whose domain isn't blacklisted under the terms `terms` gives
+    /// its URL, title and extract, once the title and extract are cleaned.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the index is read only or its owner threads have stopped.
     pub async fn index_documents<I, T: BlacklistProvider>(
         &self,
         documents: I,
         blacklist: &T,
+        terms: impl Fn(&str, &str, &str) -> Vec<String>,
     ) -> anyhow::Result<IndexedDocuments>
     where
         I: IntoIterator<Item = Document>,
@@ -555,8 +562,7 @@ impl TinyIndex {
                 doc.title = clean_unicode(&doc.title);
                 doc.extract = clean_unicode(&doc.extract);
 
-                let tokens = tokenize_document(&doc.url, &doc.title, &doc.extract);
-                for token in tokens {
+                for token in terms(&doc.url, &doc.title, &doc.extract) {
                     let page = self.get_key_page_index(&token);
                     let mut doc = doc.clone();
                     doc.term = Some(token);

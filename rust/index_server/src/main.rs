@@ -16,12 +16,13 @@
 //! Runs the index server until SIGTERM:
 //!
 //! ```text
-//! mwmbl-index-server SOCKET_PATH INDEX_PATH NUM_THREADS
+//! mwmbl-index-server SOCKET_PATH INDEX_PATH NUM_THREADS [--term-idf PATH]
 //! ```
 
 use std::path::PathBuf;
 
 use clap::Parser;
+use mwmbl_core::top_terms::TermIdf;
 
 #[derive(Debug, Parser)]
 #[command(name = "mwmbl-index-server")]
@@ -33,9 +34,13 @@ struct Cli {
     index_path: PathBuf,
     /// Number of partition owner threads
     num_threads: usize,
+    /// The table `mwmbl-build-term-idf` built, to file documents under their top terms
+    #[arg(long)]
+    term_idf: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    index_server::run(&cli.socket_path, &cli.index_path, cli.num_threads)
+    let term_idf = cli.term_idf.map(|path| TermIdf::load(&path)).transpose()?;
+    index_server::run(&cli.socket_path, &cli.index_path, cli.num_threads, term_idf)
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use mwmbl_core::blacklist_providers::BuiltInRulesBlacklistProvider;
-use mwmbl_core::index::read_index_page;
+use mwmbl_core::index::{read_index_page, tokenize_document};
 use mwmbl_core::indexer::{Document, IndexMode, TinyIndex};
 use mwmbl_core::rank::{QueryMatchers, get_features_regex, get_features_with, get_query_regex};
 
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
             })
             .collect();
         let start = Instant::now();
-        runtime.block_on(index.index_documents(docs, &blacklist))?;
+        runtime.block_on(index.index_documents(docs, &blacklist, tokenize_document))?;
         total += start.elapsed();
     }
     println!(

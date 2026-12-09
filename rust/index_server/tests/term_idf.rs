@@ -2,6 +2,7 @@ use std::path::Path;
 
 use index_server::term_idf::{MIN_COUNT, SAMPLE_ONE_IN, build_table};
 use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
+use mwmbl_core::index::tokenize_document;
 use mwmbl_core::indexer::{Document, IndexMode, TinyIndex, create_index};
 use mwmbl_core::top_terms::{TermIdf, term_hash};
 
@@ -13,7 +14,11 @@ async fn index_bytes(name: &str, documents: Vec<Document>) -> (Vec<u8>, usize) {
     create_index(&path, 64, true).unwrap();
     let index = TinyIndex::from_file(&path, IndexMode::WRITE, 1).unwrap();
     let indexed = index
-        .index_documents(documents, &StaticBlacklistProvider::new(Default::default()))
+        .index_documents(
+            documents,
+            &StaticBlacklistProvider::new(Default::default()),
+            tokenize_document,
+        )
         .await
         .unwrap();
     let num_copies = indexed.new_page_doc_counts().values().sum();

@@ -12,7 +12,11 @@ use axum::{
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use index_server::{api, serve};
-use mwmbl_core::indexer::{IndexMode, TinyIndex, create_index};
+use mwmbl_core::{
+    index::tokenize_document,
+    indexer::{IndexMode, TinyIndex, create_index},
+    top_terms::{TermIdf, top_terms},
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -53,11 +57,11 @@ impl Drop for Scratch {
     }
 }
 
-fn router(path: &Path) -> Router {
+fn router(path: &Path, term_idf: Option<TermIdf>) -> Router {
     let index = TinyIndex::from_file(path, IndexMode::WRITE, 2).unwrap();
     let (opened, open_index) = oneshot::channel();
     assert!(opened.send(Arc::new(index)).is_ok());
-    api::router(open_index.shared())
+    api::router(open_index.shared(), term_idf)
 }
 
 fn document() -> Value {
@@ -81,7 +85,7 @@ async fn post(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
 #[tokio::test]
 async fn indexed_documents_are_retrieved() {
     let scratch = Scratch::new("round_trip");
-    let router = router(&scratch.index());
+    let router = router(&scratch.index(), None);
 
     let (status, body) = post(&router, "/v1/documents", json!({"documents": [document()]})).await;
 
@@ -100,9 +104,35 @@ async fn indexed_documents_are_retrieved() {
 }
 
 #[tokio::test]
+async fn given_a_term_idf_table_documents_are_filed_under_their_top_terms() {
+    let scratch = Scratch::new("top_terms");
+    // Enough pages that no two of the document's terms share one, which keeps one copy of a URL.
+    create_index(&scratch.index(), 1024, true).unwrap();
+    let router = router(&scratch.index(), Some(TermIdf::new(vec![], 1.0)));
+    let (url, title, extract) = (
+        "https://rust-lang.org/",
+        "Rust",
+        "rust is a fast language for building reliable and efficient software",
+    );
+    let document = json!({"title": title, "url": url, "extract": extract});
+
+    let (status, body) = post(&router, "/v1/documents", json!({"documents": [document]})).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let terms = top_terms(url, title, extract, &TermIdf::new(vec![], 1.0));
+    let filed: serde_json::Map<String, Value> =
+        terms.iter().map(|term| (term.clone(), json!(1))).collect();
+    assert_eq!(body["new_page_doc_counts"], Value::Object(filed));
+    let tokenized = tokenize_document(url, title, extract);
+    let dropped = tokenized.iter().find(|term| !terms.contains(term)).unwrap();
+    let (_, body) = post(&router, "/v1/retrieve", json!({"terms": [dropped]})).await;
+    assert_eq!(body["results"][dropped], json!([]));
+}
+
+#[tokio::test]
 async fn read_gives_the_bytes_of_the_pages() {
     let scratch = Scratch::new("read");
-    let router = router(&scratch.index());
+    let router = router(&scratch.index(), None);
     let request = Request::post("/v1/read")
         .header("content-type", "application/json")
         .body(Body::from(
@@ -180,7 +210,7 @@ async fn start(scratch: &Scratch) -> (oneshot::Sender<()>, JoinHandle<anyhow::Re
     let index_path = scratch.index();
     let socket_path = scratch.socket();
     let server = tokio::spawn(async move {
-        serve(&socket_path, &index_path, 2, async move {
+        serve(&socket_path, &index_path, 2, None, async move {
             stopped.await.unwrap()
         })
         .await

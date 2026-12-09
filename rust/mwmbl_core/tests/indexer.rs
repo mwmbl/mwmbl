@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
-use mwmbl_core::index::pack_page;
+use mwmbl_core::index::{pack_page, tokenize_document};
 use mwmbl_core::indexer::{
     Document, DocumentSource, DocumentState, IndexMode, PageItem, Removal, TinyIndex, create_index,
 };
@@ -264,16 +264,16 @@ async fn only_another_crawlers_stored_copy_makes_an_agreement() {
     let submit =
         |user_id, crawled| vec![document("Rust", "https://rust-lang.org/", crawled, user_id)];
     index
-        .index_documents(submit(1, 1), &no_blacklist)
+        .index_documents(submit(1, 1), &no_blacklist, tokenize_document)
         .await
         .unwrap();
 
     let other = index
-        .index_documents(submit(2, 2), &no_blacklist)
+        .index_documents(submit(2, 2), &no_blacklist, tokenize_document)
         .await
         .unwrap();
     let own = index
-        .index_documents(submit(2, 3), &no_blacklist)
+        .index_documents(submit(2, 3), &no_blacklist, tokenize_document)
         .await
         .unwrap();
 
@@ -294,7 +294,7 @@ async fn agreements_against(stored: Document) -> usize {
     let no_blacklist = StaticBlacklistProvider::new(std::collections::HashSet::new());
     let submitted = vec![document("Rust", "https://rust-lang.org/", 2, 2)];
     let indexed = index
-        .index_documents(submitted, &no_blacklist)
+        .index_documents(submitted, &no_blacklist, tokenize_document)
         .await
         .unwrap();
     indexed.agreements().len()

@@ -24,7 +24,7 @@ use std::{fs, io::ErrorKind, path::Path, sync::Arc};
 
 use anyhow::{Context, bail};
 use futures_util::FutureExt;
-use mwmbl_core::indexer::TinyIndex;
+use mwmbl_core::{indexer::TinyIndex, top_terms::TermIdf};
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
@@ -32,7 +32,8 @@ use tokio::{
 };
 
 /// Serves the index at `index_path` on `socket_path` until `shutdown` completes, and then
-/// until every request already received has been answered.
+/// until every request already received has been answered. `/v1/documents` files
+/// documents under their `top_terms` given `term_idf`.
 ///
 /// The socket is bound at once, and requests wait until the server holds the index's
 /// lock. During a deploy the server being replaced keeps them until it has applied its
@@ -46,13 +47,14 @@ pub async fn serve(
     socket_path: &Path,
     index_path: &Path,
     num_threads: usize,
+    term_idf: Option<TermIdf>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let listener = bind(socket_path)?;
     let (opened, index) = oneshot::channel();
     let shutdown = shutdown.shared();
     let serving = async {
-        axum::serve(listener, api::router(index.shared()))
+        axum::serve(listener, api::router(index.shared(), term_idf))
             .with_graceful_shutdown(shutdown.clone())
             .await
             .context("The index server failed")
@@ -96,14 +98,19 @@ fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
 /// # Errors
 ///
 /// Fails as `serve` does, or if the runtime or the signal handler can't be set up.
-pub fn run(socket_path: &Path, index_path: &Path, num_threads: usize) -> anyhow::Result<()> {
+pub fn run(
+    socket_path: &Path,
+    index_path: &Path,
+    num_threads: usize,
+    term_idf: Option<TermIdf>,
+) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new().context("Could not start a runtime")?;
     let served = runtime.block_on(async {
         let mut terminate = signal(SignalKind::terminate()).context("Could not handle SIGTERM")?;
         let shutdown = async move {
             terminate.recv().await;
         };
-        serve(socket_path, index_path, num_threads, shutdown).await
+        serve(socket_path, index_path, num_threads, term_idf, shutdown).await
     });
     // A server stopped before it got its locks is still blocked waiting for one, so don't
     // wait for that.
