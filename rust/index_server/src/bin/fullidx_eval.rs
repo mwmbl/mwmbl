@@ -29,9 +29,9 @@ use mwmbl_core::constants::METADATA_BYTES;
 use mwmbl_core::index::{
     PageIoError, decode_index_page, prepare_url_for_tokenizing, tokenize_document,
 };
-use mwmbl_core::indexer::{Document, PageItem, TinyIndexMetadata};
+use mwmbl_core::indexer::{Document, DocumentSource, PageItem, TinyIndexMetadata};
 use mwmbl_core::rank::{QueryMatchers, heuristic_score, heuristic_score_bound};
-use mwmbl_core::rebuild::{empty_page, key_page_index, merge_page};
+use mwmbl_core::rebuild::{empty_page, fits_page, key_page_index, merge_page};
 use mwmbl_core::tokenizer::{clean_unicode, strip_punctuation};
 use mwmbl_core::top_terms::{STOPWORDS, TermIdf, candidate_terms, term_hash, top_terms};
 use ordered_float::OrderedFloat;
@@ -660,6 +660,55 @@ fn with_term(document: &Document, term: &str) -> Document {
     )
 }
 
+fn document_term(document: &Document) -> &str {
+    document.term().expect("Every offer is filed under a term")
+}
+
+/// Whether merging `incoming` into a page holding `stored`, whose scores for their own
+/// terms are `stored_scores`, would leave the page as it is, without the cost of a merge.
+///
+/// The page takes its terms' documents in turn, best first, and keeps the longest prefix
+/// that fits. A document that ranks below the deepest turn any term reached comes after
+/// everything stored. If it repeats a stored URL or title it is dropped; otherwise, if the
+/// page can't hold it as well, the page keeps just what it had. The one difference from
+/// merging is the order of documents tied at a turn, which production leaves to a hash
+/// map, so merging again may reorder them anyway.
+fn leaves_page(
+    page_size: usize,
+    stored: &[Document],
+    stored_scores: &[f32],
+    incoming: &[Document],
+    scorer: &mut Scorer,
+) -> anyhow::Result<bool> {
+    let mut stored_per_term: HashMap<&str, usize> = HashMap::new();
+    for document in stored {
+        *stored_per_term.entry(document_term(document)).or_default() += 1;
+    }
+    let deepest_turn = stored_per_term.values().copied().max().unwrap_or(0);
+    let urls: HashSet<&str> = stored.iter().map(Document::url).collect();
+    let titles: HashSet<&str> = stored.iter().map(Document::title).collect();
+    for document in incoming {
+        if matches!(document.source(), Some(DocumentSource::Widget)) {
+            return Ok(false);
+        }
+        let term = document_term(document);
+        let score = scorer.score(term, document);
+        let turn = stored
+            .iter()
+            .zip(stored_scores)
+            .filter(|(other, other_score)| document_term(other) == term && **other_score > score)
+            .count();
+        if turn < deepest_turn {
+            return Ok(false);
+        }
+        let repeats = urls.contains(document.url()) || titles.contains(document.title());
+        if !repeats && fits_page(page_size, stored, document)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Deserialize)]
 struct ScanSummary {
     thresholds: BTreeMap<String, f32>,
@@ -791,11 +840,13 @@ fn build(
     );
 
     let next = AtomicUsize::new(0);
+    let (merged, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let built: Mutex<BTreeMap<usize, BuiltPage>> = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| -> anyhow::Result<()> {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| -> anyhow::Result<()> {
+                    let mut scorer = Scorer::default();
                     loop {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&page) = pages.get(slot) else {
@@ -825,6 +876,7 @@ fn build(
                                 position as usize / batch
                             }
                         };
+                        let mut stored_scores: Vec<f32> = Vec::new();
                         for chunk in page_offers.chunk_by(|a, b| batch_of(a.1) == batch_of(b.1)) {
                             let incoming: Vec<Document> = chunk
                                 .iter()
@@ -832,7 +884,22 @@ fn build(
                                     with_term(&documents[*position as usize], term)
                                 })
                                 .collect();
+                            if leaves_page(
+                                page_size,
+                                &stored,
+                                &stored_scores,
+                                &incoming,
+                                &mut scorer,
+                            )? {
+                                skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            merged.fetch_add(1, Ordering::Relaxed);
                             (stored, bytes) = merge_page(page_size, &stored, &incoming)?;
+                            stored_scores = stored
+                                .iter()
+                                .map(|document| scorer.score(document_term(document), document))
+                                .collect();
                         }
                         built.lock().expect("A build worker panicked").insert(
                             page,
@@ -876,6 +943,11 @@ fn build(
         "stored": stored,
     });
     fs::write(output_dir.join("pages.json"), manifest.to_string())?;
+    eprintln!(
+        "Merged {} batches and skipped {} that could not change their page",
+        merged.into_inner(),
+        skipped.into_inner()
+    );
     eprintln!(
         "Built {} pages holding {stored} documents ({:.1} each, of {:.1} offered), {} unverified, in {:.1}s",
         pages.len(),

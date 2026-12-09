@@ -6,7 +6,7 @@
 //! in, so the pages a set of queries reads can be rebuilt alone, from every document that
 //! files under a term hashing to one of them.
 
-use crate::index::pack_page;
+use crate::index::{compress_prefix, pack_page};
 use crate::indexer::{Document, PageItem, combine_documents};
 use crate::rank::HeuristicRanker;
 
@@ -34,6 +34,20 @@ pub fn merge_page(
     let (bytes, num_stored) = pack_page(page_size, &items)?;
     stored.truncate(num_stored);
     Ok((stored, bytes))
+}
+
+/// Whether a page holding `stored` and then `extra` fits in `page_size` bytes.
+///
+/// # Errors
+///
+/// Fails if a document won't serialise or zstd fails.
+pub fn fits_page(page_size: usize, stored: &[Document], extra: &Document) -> anyhow::Result<bool> {
+    let serialised = stored
+        .iter()
+        .chain([extra])
+        .map(|document| serde_json::to_string(&PageItem(document)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(compress_prefix(&serialised, serialised.len())?.len() <= page_size)
 }
 
 /// The bytes of a page holding nothing.

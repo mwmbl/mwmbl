@@ -170,7 +170,7 @@ fn has_term(document: &Value, term: &str) -> bool {
 }
 
 /// The first `count` of the serialised documents, as a compressed JSON array.
-fn compress_prefix(serialised: &[String], count: usize) -> Result<Vec<u8>, PageIoError> {
+pub(crate) fn compress_prefix(serialised: &[String], count: usize) -> Result<Vec<u8>, PageIoError> {
     let mut json = String::from("[");
     for (position, document) in serialised.iter().take(count).enumerate() {
         if position > 0 {
