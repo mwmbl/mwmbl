@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use mwmbl_core::constants::METADATA_BYTES;
 use mwmbl_core::index::{PageIoError, decode_page};
 use mwmbl_core::indexer::{Document, TinyIndexMetadata};
@@ -23,8 +23,8 @@ pub const MIN_COUNT: u32 = 10;
 ///
 /// # Errors
 ///
-/// Fails if the input doesn't start with an index's metadata, a read fails, or the input
-/// stops before the index's last page.
+/// Fails if the input doesn't start with an index's metadata, a read fails, the input stops
+/// before the index's last page, or fewer than [`MIN_COUNT`] URLs were counted.
 pub fn build_table(mut reader: impl Read) -> anyhow::Result<TermIdf> {
     let mut metadata = [0; METADATA_BYTES];
     reader
@@ -57,6 +57,9 @@ pub fn build_table(mut reader: impl Read) -> anyhow::Result<TermIdf> {
         }
     }
     let num_urls = urls.len();
+    if num_urls < usize::try_from(MIN_COUNT)? {
+        bail!("Only {num_urls} URLs were counted, fewer than {MIN_COUNT}");
+    }
     let entries = counts
         .into_iter()
         .filter(|(_, count)| *count >= MIN_COUNT)

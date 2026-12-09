@@ -87,8 +87,9 @@ async fn only_the_sampled_urls_count() {
 }
 
 #[tokio::test]
-async fn a_truncated_index_fails() {
+async fn a_truncated_index_or_one_with_too_few_urls_fails() {
     let (bytes, _) = index_bytes("truncated", about(&urls(1, true), "python")).await;
 
     assert!(build_table(&bytes[..bytes.len() - 1]).is_err());
+    assert!(build_table(bytes.as_slice()).is_err());
 }
