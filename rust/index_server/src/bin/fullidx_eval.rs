@@ -33,7 +33,7 @@ use mwmbl_core::indexer::{Document, DocumentSource, PageItem, TinyIndexMetadata}
 use mwmbl_core::rank::{QueryMatchers, heuristic_score, heuristic_score_bound};
 use mwmbl_core::rebuild::{empty_page, fits_page, key_page_index, merge_page, serialise_page};
 use mwmbl_core::tokenizer::{clean_unicode, strip_punctuation};
-use mwmbl_core::top_terms::{STOPWORDS, TermIdf, candidate_terms, term_hash};
+use mwmbl_core::top_terms::{Field, STOPWORDS, TermIdf, candidate_terms, term_hash};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,27 @@ enum Command {
     Bench { index: PathBuf, pages: usize },
     /// Check that the scan's term enumeration matches `candidate_terms` on a docs file
     CheckTerms { docs: PathBuf },
+    /// Print the term model's features for each term on standard input, tab separated, for
+    /// `fullidx_term_model.py` to train on
+    TermFeatures,
+    /// Write the documents of evenly spread pages with the terms an IDF arm files them
+    /// under, to see what kind of terms it picks
+    SampleTerms {
+        index: PathBuf,
+        idf: PathBuf,
+        #[arg(long, default_value_t = 2000)]
+        pages: usize,
+        #[arg(long, default_value_t = 10)]
+        num_terms: usize,
+    },
+    /// As `sample-terms`, for the documents of a scan's docs file whose URLs are on
+    /// standard input
+    DocumentTerms {
+        docs: PathBuf,
+        idf: PathBuf,
+        #[arg(long, default_value_t = 10)]
+        num_terms: usize,
+    },
     /// File the scanned documents under an arm's terms and write the pages they reach
     Build {
         /// The scan's output directory
@@ -84,7 +105,8 @@ enum Command {
         index: PathBuf,
         output_dir: PathBuf,
         /// today, first:N, mindf:MIN_DF, idf:N[:MIN_DF], idf-unigrams:N[:MIN_DF] or
-        /// qlm:N:POWER (with --idf), or query-vocab (with --query-model)
+        /// qlm:N:POWER (with --idf), query-vocab (with --query-model) or model:N:THRESHOLD
+        /// (with --idf and --term-model)
         #[arg(long)]
         arm: String,
         #[arg(long)]
@@ -92,6 +114,9 @@ enum Command {
         /// Term counts in the autocomplete data, from `fullidx_eval.py query-model`
         #[arg(long)]
         query_model: Option<PathBuf>,
+        /// The term model's weights, from `fullidx_term_model.py train`
+        #[arg(long)]
+        term_model: Option<PathBuf>,
         /// Orders the documents: each seed is another arrival order
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -110,6 +135,120 @@ enum Command {
 #[derive(Deserialize)]
 struct PagesFile {
     pages: Vec<usize>,
+}
+
+/// A logistic regression over the shape of a term (its tokens' kinds and lengths), trained
+/// to tell the terms people search for from those an IDF arm picks. See
+/// `fullidx_term_model.py`, which trains it on `term_features`.
+#[derive(Deserialize)]
+struct TermModel {
+    bias: f32,
+    weights: HashMap<String, f32>,
+}
+
+/// Words that join a URL's host and path parts into terms nobody searches for, such as
+/// "www libhunt" or "com johnvh".
+const URL_WORDS: [&str; 18] = [
+    "www", "com", "org", "net", "http", "https", "html", "htm", "php", "aspx", "asp", "io", "co",
+    "uk", "de", "index", "en", "amp",
+];
+
+impl TermModel {
+    fn load(path: &Path) -> anyhow::Result<TermModel> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    fn probability(&self, term: &str) -> f32 {
+        let logit = self.bias
+            + term_features(term)
+                .iter()
+                .filter_map(|feature| self.weights.get(feature))
+                .sum::<f32>();
+        1.0 / (1.0 + (-logit).exp())
+    }
+}
+
+/// The kinds and lengths of a unigram's token or a bigram's two, and the bigram's pair of
+/// kinds.
+fn term_features(term: &str) -> Vec<String> {
+    let mut features = Vec::new();
+    match term.split_once(' ') {
+        None => {
+            features.push("unigram".to_owned());
+            token_features(term, "u.", &mut features);
+        }
+        Some((first, second)) => {
+            features.push("bigram".to_owned());
+            let first_kind = token_features(first, "b0.", &mut features);
+            let second_kind = token_features(second, "b1.", &mut features);
+            features.push(format!("pair={first_kind}|{second_kind}"));
+        }
+    }
+    features
+}
+
+fn length_bucket(length: usize) -> &'static str {
+    match length {
+        0..=1 => "1",
+        2 => "2",
+        3 => "3",
+        4..=6 => "6",
+        7..=10 => "10",
+        11..=15 => "15",
+        16..=25 => "25",
+        _ => "long",
+    }
+}
+
+fn token_kind(token: &str) -> String {
+    if !token.chars().any(char::is_alphanumeric) {
+        return "symbol".to_owned();
+    }
+    if token.chars().all(|c| c.is_ascii_digit()) {
+        let size = if token.chars().count() <= 4 {
+            "<=4"
+        } else {
+            ">4"
+        };
+        return format!("digits{size}");
+    }
+    if token.chars().all(char::is_alphabetic) {
+        return "alpha".to_owned();
+    }
+    if token.chars().all(char::is_alphanumeric) {
+        return "alnum".to_owned();
+    }
+    let has_digit = token.chars().any(|c| c.is_ascii_digit());
+    for (mark, name) in [
+        ('\'', "apostrophe"),
+        ('/', "slash"),
+        ('.', "dot"),
+        ('_', "underscore"),
+        ('-', "hyphen"),
+    ] {
+        if token.contains(mark) {
+            let digit = if has_digit { "+digit" } else { "" };
+            return format!("{name}{digit}");
+        }
+    }
+    "punct".to_owned()
+}
+
+/// Adds the token's features under `prefix`, and returns what stands for it in a pair.
+fn token_features(token: &str, prefix: &str, features: &mut Vec<String>) -> String {
+    let kind = token_kind(token);
+    features.push(format!("{prefix}kind={kind}"));
+    features.push(format!(
+        "{prefix}len={}",
+        length_bucket(token.chars().count())
+    ));
+    if STOPWORDS.contains(token) {
+        features.push(format!("{prefix}stop"));
+        return "stop".to_owned();
+    }
+    kind
 }
 
 /// About how many documents the index holds, for turning an IDF into a document count.
@@ -168,10 +307,23 @@ enum Arm {
     },
     /// Today's terms that appear in the autocomplete data
     QueryVocabulary(QueryModel),
+    /// As `Idf`, among the terms the term model gives at least `threshold`, without URL
+    /// terms that hold a URL word
+    Model {
+        idf: TermIdf,
+        model: TermModel,
+        num_terms: usize,
+        threshold: f32,
+    },
 }
 
 impl Arm {
-    fn parse(spec: &str, idf: Option<&Path>, query_model: Option<&Path>) -> anyhow::Result<Arm> {
+    fn parse(
+        spec: &str,
+        idf: Option<&Path>,
+        query_model: Option<&Path>,
+        term_model: Option<&Path>,
+    ) -> anyhow::Result<Arm> {
         let mut parts = spec.split(':');
         let name = parts.next().unwrap_or_default();
         let numbers: Vec<&str> = parts.collect();
@@ -210,6 +362,13 @@ impl Arm {
                 power: number(1)? as f32,
             },
             "query-vocab" => Arm::QueryVocabulary(load_model()?),
+            #[allow(clippy::cast_possible_truncation)]
+            "model" => Arm::Model {
+                idf: load_idf()?,
+                model: TermModel::load(term_model.context("This arm needs --term-model")?)?,
+                num_terms: count(0)?,
+                threshold: number(1)? as f32,
+            },
             _ => bail!("Unknown arm {spec}"),
         })
     }
@@ -231,7 +390,7 @@ impl Arm {
                 num_terms,
                 unigrams_only,
                 min_df,
-            } => best_terms(url, title, extract, *num_terms, |term| {
+            } => best_terms(url, title, extract, *num_terms, |term, _| {
                 let eligible = !(*unigrams_only && term.contains(' '))
                     && document_frequency(idf, term) >= *min_df;
                 eligible.then(|| idf.idf(term))
@@ -241,7 +400,7 @@ impl Arm {
                 model,
                 num_terms,
                 power,
-            } => best_terms(url, title, extract, *num_terms, |term| {
+            } => best_terms(url, title, extract, *num_terms, |term, _| {
                 #[allow(clippy::cast_precision_loss)]
                 let prior = (model.count(term) as f32 + 1.0).powf(*power);
                 Some(idf.idf(term) * prior)
@@ -250,6 +409,17 @@ impl Arm {
                 .into_iter()
                 .filter(|term| model.count(term) > 0)
                 .collect(),
+            Arm::Model {
+                idf,
+                model,
+                num_terms,
+                threshold,
+            } => best_terms(url, title, extract, *num_terms, |term, field| {
+                let url_join =
+                    field == Field::Url && term.split(' ').any(|token| URL_WORDS.contains(&token));
+                let eligible = !url_join && model.probability(term) >= *threshold;
+                eligible.then(|| idf.idf(term))
+            }),
         }
     }
 }
@@ -261,12 +431,12 @@ fn best_terms(
     title: &str,
     extract: &str,
     n: usize,
-    score: impl Fn(&str) -> Option<f32>,
+    score: impl Fn(&str, Field) -> Option<f32>,
 ) -> Vec<String> {
     let mut scored: Vec<(f32, String)> = candidate_terms(url, title, extract)
         .into_iter()
         .filter(|(term, _)| !STOPWORDS.contains(term.as_str()))
-        .filter_map(|(term, field)| Some((score(&term)? * field.weight(), term)))
+        .filter_map(|(term, field)| Some((score(&term, field)? * field.weight(), term)))
         .collect();
     scored.sort_unstable_by(|(score, term), (other_score, other_term)| {
         other_score
@@ -1130,6 +1300,94 @@ fn bench(index: &Path, num_pages: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct SampledDocument<'a> {
+    url: &'a str,
+    title: &'a str,
+    extract: &'a str,
+    /// The chosen terms, best first, with their IDF and field weight
+    terms: Vec<(String, f32, f32)>,
+    /// How many candidate terms the document has, stop words left out
+    candidates: usize,
+}
+
+fn sample_terms(
+    index: &Path,
+    idf: &Path,
+    num_pages: usize,
+    num_terms: usize,
+) -> anyhow::Result<()> {
+    let idf = TermIdf::load(idf)?;
+    let file = File::open(index)?;
+    let (_, metadata) = read_metadata(&file)?;
+    let page_size = metadata.page_size();
+    let stride = metadata.num_pages() / num_pages;
+    let mut seen = HashSet::new();
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let mut page = vec![0; page_size];
+    for sample in 0..num_pages {
+        // Offset within the stride, so the sample doesn't fall on pages of one residue
+        let page_index = sample * stride + (sample * 7919) % stride;
+        file.read_exact_at(&mut page, (METADATA_BYTES + page_index * page_size) as u64)?;
+        for document in decode_index_page::<Document>(&page).unwrap_or_default() {
+            if seen.insert(document.url().to_owned()) {
+                write_document_terms(&mut out, &as_crawled(&document), &idf, num_terms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn document_terms(docs: &Path, idf: &Path, num_terms: usize) -> anyhow::Result<()> {
+    let idf = TermIdf::load(idf)?;
+    let urls: HashSet<String> = std::io::stdin().lines().collect::<Result<_, _>>()?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let mut seen = HashSet::new();
+    for line in BufReader::new(File::open(docs)?).lines() {
+        let document: Document = serde_json::from_str(&line?)?;
+        if urls.contains(document.url()) && seen.insert(document.url().to_owned()) {
+            write_document_terms(&mut out, &as_crawled(&document), &idf, num_terms)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_document_terms(
+    out: &mut impl Write,
+    document: &Document,
+    idf: &TermIdf,
+    num_terms: usize,
+) -> anyhow::Result<()> {
+    let (url, title, extract) = (document.url(), document.title(), document.extract());
+    let mut scored: Vec<(String, f32, f32)> = candidate_terms(url, title, extract)
+        .into_iter()
+        .filter(|(term, _)| !STOPWORDS.contains(term.as_str()))
+        .map(|(term, field)| {
+            let term_idf = idf.idf(&term);
+            (term, term_idf, field.weight())
+        })
+        .collect();
+    let candidates = scored.len();
+    scored.sort_unstable_by(
+        |(term, idf, weight), (other_term, other_idf, other_weight)| {
+            (other_idf * other_weight)
+                .total_cmp(&(idf * weight))
+                .then_with(|| other_term.cmp(term))
+        },
+    );
+    scored.truncate(num_terms);
+    let sampled = SampledDocument {
+        url,
+        title,
+        extract,
+        terms: scored,
+        candidates,
+    };
+    serde_json::to_writer(&mut *out, &sampled)?;
+    writeln!(out)?;
+    Ok(())
+}
+
 /// Counts the documents whose terms `for_each_term` gets wrong, against `candidate_terms`.
 fn check_terms(docs: &Path) -> anyhow::Result<()> {
     let (mut checked, mut wrong) = (0, 0);
@@ -1196,6 +1454,24 @@ fn main() -> anyhow::Result<()> {
             },
         ),
         Command::CheckTerms { docs } => check_terms(&docs),
+        Command::TermFeatures => {
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            for line in std::io::stdin().lines() {
+                writeln!(out, "{}", term_features(&line?).join("\t"))?;
+            }
+            Ok(())
+        }
+        Command::SampleTerms {
+            index,
+            idf,
+            pages,
+            num_terms,
+        } => sample_terms(&index, &idf, pages, num_terms),
+        Command::DocumentTerms {
+            docs,
+            idf,
+            num_terms,
+        } => document_terms(&docs, &idf, num_terms),
         Command::Bench { index, pages } => bench(&index, pages),
         Command::Build {
             scan_dir,
@@ -1205,12 +1481,18 @@ fn main() -> anyhow::Result<()> {
             arm,
             idf,
             query_model,
+            term_model,
             seed,
             batch,
             threads,
             verify_depth,
         } => {
-            let arm = Arm::parse(&arm, idf.as_deref(), query_model.as_deref())?;
+            let arm = Arm::parse(
+                &arm,
+                idf.as_deref(),
+                query_model.as_deref(),
+                term_model.as_deref(),
+            )?;
             build(
                 &scan_dir,
                 &pages,
