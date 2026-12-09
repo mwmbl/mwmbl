@@ -10,6 +10,9 @@ retrieval and ranking over each arm's pages and scores them.
     candidates ARM_DIR...         ARM_DIR/candidates.jsonl: production's retrieval for each query
     report BASELINE ARM_DIR...    recall, pass-3 NDCG@10, and how many queries read an
                                   unverified page, against the baseline arm
+    query-model AUTOCOMPLETE OUT  each term's count in the scraped autocomplete queries and
+                                  suggestions, as `term<TAB>count` lines, for the arms that
+                                  favour terms people search for
 
 An arm directory is what `fullidx_eval build` writes, or `old_index_pages extract` for the
 live index. A page is unverified if the scan may have cut its offers short: too few of the
@@ -20,8 +23,10 @@ arm's offers to one of its head terms reached the scan's threshold for that term
     uv run python -m mwmbl.rankeval.evaluation.fullidx_eval report builds/today builds/first10
 """
 
+import csv
 import json
 from argparse import ArgumentParser
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +38,7 @@ from mwmbl.rankeval.evaluation.old_index_pages import (
     read_queries,
     retrieval_keys,
 )
+from mwmbl.tokenizer import get_bigrams, tokenize
 from mwmbl.rankeval.evaluation.tantivy_eval import (
     bootstrap_interval,
     load_candidates,
@@ -107,6 +113,38 @@ def run_report(args) -> None:
         )
 
 
+def query_term_counts(autocomplete: Path, eval_queries: list[str]) -> Counter:
+    """How many distinct queries and suggestions hold each unigram and bigram.
+
+    A row is dropped if its seed is an evaluation query or its suggestion contains one, so
+    the model never sees the queries it is scored on.
+    """
+    held_out = {" ".join(tokenize(query)) for query in eval_queries}
+    strings = set()
+    with open(autocomplete) as rows:
+        for row in csv.DictReader(rows):
+            seed = " ".join(tokenize(row["query"]))
+            suggestion = " ".join(tokenize(row["suggestion"]))
+            padded = f" {suggestion} "
+            if seed in held_out or any(f" {query} " in padded for query in held_out):
+                continue
+            strings |= {seed, suggestion}
+    counts = Counter()
+    for string in strings:
+        tokens = string.split()
+        counts.update(set(tokens) | set(get_bigrams(len(tokens), tokens)))
+    return counts
+
+
+def run_query_model(args):
+    eval_queries = read_queries(args.queries)
+    counts = query_term_counts(args.autocomplete, eval_queries)
+    with open(args.output, "w") as output:
+        for term, count in counts.most_common():
+            output.write(f"{term}\t{count}\n")
+    print(f"Wrote {len(counts)} terms to {args.output}")
+
+
 def run():
     parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -120,8 +158,18 @@ def run():
     report_parser.add_argument("baseline", type=Path)
     report_parser.add_argument("arms", type=Path, nargs="*")
     report_parser.add_argument("--pages", type=Path, required=True, help="what keys wrote")
+    model_parser = commands.add_parser("query-model", help="term counts in the autocomplete data")
+    model_parser.add_argument("autocomplete", type=Path)
+    model_parser.add_argument("output", type=Path)
+    model_parser.add_argument("--queries", type=Path, required=True, help="the evaluation queries, held out")
     args = parser.parse_args()
-    {"keys": run_keys, "candidates": run_candidates, "report": run_report}[args.command](args)
+    commands_by_name = {
+        "keys": run_keys,
+        "candidates": run_candidates,
+        "report": run_report,
+        "query-model": run_query_model,
+    }
+    commands_by_name[args.command](args)
 
 
 if __name__ == "__main__":

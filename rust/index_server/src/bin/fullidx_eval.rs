@@ -33,7 +33,7 @@ use mwmbl_core::indexer::{Document, DocumentSource, PageItem, TinyIndexMetadata}
 use mwmbl_core::rank::{QueryMatchers, heuristic_score, heuristic_score_bound};
 use mwmbl_core::rebuild::{empty_page, fits_page, key_page_index, merge_page, serialise_page};
 use mwmbl_core::tokenizer::{clean_unicode, strip_punctuation};
-use mwmbl_core::top_terms::{STOPWORDS, TermIdf, candidate_terms, term_hash, top_terms};
+use mwmbl_core::top_terms::{STOPWORDS, TermIdf, candidate_terms, term_hash};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
@@ -83,11 +83,15 @@ enum Command {
         /// The index the pages came from, whose metadata the output starts with
         index: PathBuf,
         output_dir: PathBuf,
-        /// today, first:N, or idf:N or idf-unigrams:N (with --idf)
+        /// today, first:N, mindf:MIN_DF, idf:N[:MIN_DF], idf-unigrams:N[:MIN_DF] or
+        /// qlm:N:POWER (with --idf), or query-vocab (with --query-model)
         #[arg(long)]
         arm: String,
         #[arg(long)]
         idf: Option<PathBuf>,
+        /// Term counts in the autocomplete data, from `fullidx_eval.py query-model`
+        #[arg(long)]
+        query_model: Option<PathBuf>,
         /// Orders the documents: each seed is another arrival order
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -108,29 +112,104 @@ struct PagesFile {
     pages: Vec<usize>,
 }
 
+/// About how many documents the index holds, for turning an IDF into a document count.
+const DOCUMENTS_IN_INDEX: f64 = 795e6;
+
+/// How many distinct autocomplete queries and suggestions hold each term, from
+/// `fullidx_eval.py query-model`.
+struct QueryModel(HashMap<String, u32>);
+
+impl QueryModel {
+    fn load(path: &Path) -> anyhow::Result<QueryModel> {
+        let mut counts = HashMap::new();
+        for line in fs::read_to_string(path)?.lines() {
+            let (term, count) = line
+                .rsplit_once('\t')
+                .with_context(|| format!("Bad query model line {line:?}"))?;
+            counts.insert(term.to_owned(), count.parse()?);
+        }
+        Ok(QueryModel(counts))
+    }
+
+    fn count(&self, term: &str) -> u32 {
+        self.0.get(term).copied().unwrap_or(0)
+    }
+}
+
+/// About how many documents in the index hold `term`.
+fn document_frequency(idf: &TermIdf, term: &str) -> f64 {
+    DOCUMENTS_IN_INDEX * f64::from(-idf.idf(term)).exp()
+}
+
 enum Arm {
     Today,
     First(usize),
+    /// Today's terms, without those fewer than `min_df` documents hold: like the old
+    /// crawler, which only sent the terms a batch had many new documents for
+    MinDf {
+        idf: TermIdf,
+        min_df: f64,
+    },
+    /// The candidate terms with the best IDF times field weight, among those at least
+    /// `min_df` documents hold
     Idf {
         idf: TermIdf,
         num_terms: usize,
         unigrams_only: bool,
+        min_df: f64,
     },
+    /// As `Idf`, with each term's score multiplied by (its query count + 1)^power, to
+    /// favour terms people search for
+    Query {
+        idf: TermIdf,
+        model: QueryModel,
+        num_terms: usize,
+        power: f32,
+    },
+    /// Today's terms that appear in the autocomplete data
+    QueryVocabulary(QueryModel),
 }
 
 impl Arm {
-    fn parse(spec: &str, idf: Option<&Path>) -> anyhow::Result<Arm> {
-        let (name, count) = spec.split_once(':').unwrap_or((spec, ""));
+    fn parse(spec: &str, idf: Option<&Path>, query_model: Option<&Path>) -> anyhow::Result<Arm> {
+        let mut parts = spec.split(':');
+        let name = parts.next().unwrap_or_default();
+        let numbers: Vec<&str> = parts.collect();
+        let number = |position: usize| -> anyhow::Result<f64> {
+            numbers
+                .get(position)
+                .with_context(|| format!("Arm {spec} needs a number in place {}", position + 1))?
+                .parse()
+                .with_context(|| format!("Arm {spec}"))
+        };
         let load_idf =
             || -> anyhow::Result<TermIdf> { TermIdf::load(idf.context("This arm needs --idf")?) };
+        let load_model = || -> anyhow::Result<QueryModel> {
+            QueryModel::load(query_model.context("This arm needs --query-model")?)
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let count = |position: usize| -> anyhow::Result<usize> { Ok(number(position)? as usize) };
         Ok(match name {
             "today" => Arm::Today,
-            "first" => Arm::First(count.parse()?),
+            "first" => Arm::First(count(0)?),
+            "mindf" => Arm::MinDf {
+                idf: load_idf()?,
+                min_df: number(0)?,
+            },
             "idf" | "idf-unigrams" => Arm::Idf {
                 idf: load_idf()?,
-                num_terms: count.parse()?,
+                num_terms: count(0)?,
                 unigrams_only: name == "idf-unigrams",
+                min_df: if numbers.len() > 1 { number(1)? } else { 0.0 },
             },
+            #[allow(clippy::cast_possible_truncation)]
+            "qlm" => Arm::Query {
+                idf: load_idf()?,
+                model: load_model()?,
+                num_terms: count(0)?,
+                power: number(1)? as f32,
+            },
+            "query-vocab" => Arm::QueryVocabulary(load_model()?),
             _ => bail!("Unknown arm {spec}"),
         })
     }
@@ -143,26 +222,51 @@ impl Arm {
                 .into_iter()
                 .take(*n)
                 .collect(),
+            Arm::MinDf { idf, min_df } => tokenize_document(url, title, extract)
+                .into_iter()
+                .filter(|term| document_frequency(idf, term) >= *min_df)
+                .collect(),
             Arm::Idf {
                 idf,
                 num_terms,
-                unigrams_only: false,
-            } => top_terms(url, title, extract, idf, *num_terms),
-            Arm::Idf {
+                unigrams_only,
+                min_df,
+            } => best_terms(url, title, extract, *num_terms, |term| {
+                let eligible = !(*unigrams_only && term.contains(' '))
+                    && document_frequency(idf, term) >= *min_df;
+                eligible.then(|| idf.idf(term))
+            }),
+            Arm::Query {
                 idf,
+                model,
                 num_terms,
-                unigrams_only: true,
-            } => top_unigrams(url, title, extract, idf, *num_terms),
+                power,
+            } => best_terms(url, title, extract, *num_terms, |term| {
+                #[allow(clippy::cast_precision_loss)]
+                let prior = (model.count(term) as f32 + 1.0).powf(*power);
+                Some(idf.idf(term) * prior)
+            }),
+            Arm::QueryVocabulary(model) => tokenize_document(url, title, extract)
+                .into_iter()
+                .filter(|term| model.count(term) > 0)
+                .collect(),
         }
     }
 }
 
-/// `top_terms` restricted to unigrams, with its scoring and tie-breaking.
-fn top_unigrams(url: &str, title: &str, extract: &str, idf: &TermIdf, n: usize) -> Vec<String> {
+/// The `n` candidate terms with the best score times field weight, skipping stop words and
+/// the terms `score` gives none, with `top_terms`'s tie-breaking.
+fn best_terms(
+    url: &str,
+    title: &str,
+    extract: &str,
+    n: usize,
+    score: impl Fn(&str) -> Option<f32>,
+) -> Vec<String> {
     let mut scored: Vec<(f32, String)> = candidate_terms(url, title, extract)
         .into_iter()
-        .filter(|(term, _)| !term.contains(' ') && !STOPWORDS.contains(term.as_str()))
-        .map(|(term, field)| (idf.idf(&term) * field.weight(), term))
+        .filter(|(term, _)| !STOPWORDS.contains(term.as_str()))
+        .filter_map(|(term, field)| Some((score(&term)? * field.weight(), term)))
         .collect();
     scored.sort_unstable_by(|(score, term), (other_score, other_term)| {
         other_score
@@ -1100,12 +1204,13 @@ fn main() -> anyhow::Result<()> {
             output_dir,
             arm,
             idf,
+            query_model,
             seed,
             batch,
             threads,
             verify_depth,
         } => {
-            let arm = Arm::parse(&arm, idf.as_deref())?;
+            let arm = Arm::parse(&arm, idf.as_deref(), query_model.as_deref())?;
             build(
                 &scan_dir,
                 &pages,
