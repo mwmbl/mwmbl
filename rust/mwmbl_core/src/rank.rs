@@ -61,6 +61,27 @@ impl Ranker for HeuristicRanker {
     }
 }
 
+/// The score `HeuristicRanker` orders `result` by, for evaluation tools.
+#[must_use]
+pub fn heuristic_score(matchers: &QueryMatchers, result: &Document) -> f32 {
+    score_result(matchers, result)
+}
+
+/// An upper bound on `heuristic_score` for `result` and any query, from its URL alone.
+/// Each of the five match scores is at most 1, and their weights sum to 10.
+#[allow(clippy::cast_precision_loss)]
+#[must_use]
+pub fn heuristic_score_bound(result: &Document) -> f32 {
+    let Ok(url) = Url::parse(result.url()) else {
+        return 0.0;
+    };
+    let Some(domain) = url.domain() else {
+        return 0.0;
+    };
+    let length_penalty = (-SCORE_LENGTH_PENALTY * result.url().len() as f32).exp();
+    length_penalty * (get_domain_score(domain) + DOMAIN_SCORE_SMOOTHING)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn score_result(matchers: &QueryMatchers, result: &Document) -> f32 {
     let Ok(features) = get_features_with(matchers, result) else {

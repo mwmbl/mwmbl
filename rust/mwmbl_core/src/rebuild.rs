@@ -1,0 +1,47 @@
+//! Rebuilding a few pages of the index as a full reindex would leave them, for evaluating
+//! how documents are filed without reindexing everything. Evaluation only: the server
+//! never calls it.
+//!
+//! A page's contents depend only on the documents offered to it and the order they come
+//! in, so the pages a set of queries reads can be rebuilt alone, from every document that
+//! files under a term hashing to one of them.
+
+use crate::index::pack_page;
+use crate::indexer::{Document, PageItem, combine_documents};
+use crate::rank::HeuristicRanker;
+
+/// The page `key` is filed on in an index of `num_pages` pages, as
+/// `TinyIndex::get_key_page_index` finds it.
+#[must_use]
+pub fn key_page_index(key: &str, num_pages: usize) -> usize {
+    murmurhash32::murmurhash3_with_seed::<0>(key.as_bytes()) as usize % num_pages
+}
+
+/// Merges `incoming` into a page holding `existing`, as the server's page owner does: the
+/// documents the page keeps, best first, and its bytes.
+///
+/// # Errors
+///
+/// Fails if the page can't be packed.
+pub fn merge_page(
+    page_size: usize,
+    existing: &[Document],
+    incoming: &[Document],
+) -> anyhow::Result<(Vec<Document>, Vec<u8>)> {
+    let ranker = HeuristicRanker::new(f32::NEG_INFINITY);
+    let mut stored = combine_documents(existing, incoming, None, &ranker);
+    let items: Vec<PageItem> = stored.iter().map(PageItem).collect();
+    let (bytes, num_stored) = pack_page(page_size, &items)?;
+    stored.truncate(num_stored);
+    Ok((stored, bytes))
+}
+
+/// The bytes of a page holding nothing.
+///
+/// # Errors
+///
+/// Fails if zstd fails.
+pub fn empty_page(page_size: usize) -> anyhow::Result<Vec<u8>> {
+    let items: Vec<PageItem> = Vec::new();
+    Ok(pack_page(page_size, &items)?.0)
+}
