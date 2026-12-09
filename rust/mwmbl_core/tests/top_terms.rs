@@ -1,0 +1,110 @@
+use mwmbl_core::top_terms::{
+    Field, TermIdf, candidate_terms, term_hash, term_probability, top_terms,
+};
+
+fn table(entries: &[(&str, f32)], default_idf: f32) -> TermIdf {
+    let entries = entries
+        .iter()
+        .map(|(term, idf)| (term_hash(term), *idf))
+        .collect();
+    TermIdf::new(entries, default_idf)
+}
+
+#[test]
+fn a_term_keeps_the_best_field_it_appears_in() {
+    let candidates = candidate_terms(
+        "https://example.com/rust-guide",
+        "Learn Rust",
+        "rust guide for beginners",
+    );
+
+    assert_eq!(candidates.get("rust"), Some(&Field::Title));
+    assert_eq!(candidates.get("learn rust"), Some(&Field::Title));
+    assert_eq!(candidates.get("rust-guide"), Some(&Field::Url));
+    assert_eq!(candidates.get("example com"), Some(&Field::Url));
+    assert_eq!(candidates.get("guide"), Some(&Field::Extract));
+    assert_eq!(candidates.get("for beginners"), Some(&Field::Extract));
+}
+
+#[test]
+fn terms_are_ranked_by_idf_times_field_weight() {
+    let idf = table(&[("rust", 2.0), ("tokio", 5.0), ("crate", 7.0)], 1.0);
+
+    // tokio: 5 x 3 = 15, crate: 7 x 1 = 7, rust: 2 x 3 = 6, then the rest at 3 or less.
+    let terms = top_terms("", "Rust tokio", "crate", &idf);
+
+    assert_eq!(terms[..3], ["tokio", "crate", "rust"]);
+}
+
+#[test]
+fn ten_terms_are_kept_and_ties_go_to_the_term_that_sorts_last() {
+    let idf = table(&[], 4.0);
+
+    let terms = top_terms("", "apple banana cherry damson elder fig", "", &idf);
+
+    assert_eq!(
+        terms,
+        [
+            "fig",
+            "elder fig",
+            "elder",
+            "damson elder",
+            "damson",
+            "cherry damson",
+            "cherry",
+            "banana cherry",
+            "banana",
+            "apple banana",
+        ]
+    );
+}
+
+#[test]
+fn the_filter_drops_junk_terms() {
+    let idf = table(&[("basanta |", 20.0), ("www libhunt", 20.0)], 1.0);
+
+    let terms = top_terms(
+        "https://www.libhunt.com/r/basanta",
+        "Basanta | Nepal",
+        "",
+        &idf,
+    );
+
+    assert!(terms.contains(&"basanta".to_owned()));
+    assert!(terms.contains(&"nepal".to_owned()));
+    assert!(!terms.contains(&"basanta |".to_owned()));
+    assert!(!terms.contains(&"www libhunt".to_owned()));
+}
+
+/// The expected values are computed in Python straight from `term_model.json`.
+#[test]
+fn the_model_gives_the_trained_probabilities() {
+    assert!((term_probability("rust") - 0.584_500_5).abs() < 1e-6);
+    assert!((term_probability("basanta |") - 0.012_639_28).abs() < 1e-6);
+}
+
+/// A table is built once and loaded by servers built later, so the hash must never change.
+#[test]
+fn term_hashes_are_stable() {
+    assert_eq!(term_hash(""), 0xefd0_1f60_ba99_2926);
+    assert_eq!(term_hash("rust"), 0x48f4_cd76_f75c_3646);
+    assert_eq!(term_hash("of the"), 0x1ec7_9b3c_1d81_58fb);
+}
+
+#[test]
+fn a_table_survives_a_round_trip_through_a_file() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("term_idf_{}.bin", std::process::id()));
+    let idf = table(&[("rust", 2.5), ("of the", 0.1), ("tokio", 13.37)], 17.0);
+
+    idf.save(&path).unwrap();
+    let loaded = TermIdf::load(&path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    std::fs::write(&path, bytes).unwrap();
+    let truncated = TermIdf::load(&path);
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(loaded, idf);
+    assert!(truncated.is_err());
+}
