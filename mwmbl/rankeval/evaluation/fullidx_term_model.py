@@ -12,6 +12,11 @@ they were trained.
 
     uv run python -m mwmbl.rankeval.evaluation.fullidx_term_model \\
         sample.jsonl query-terms.tsv term-model.json --queries queries.jsonl
+
+The model the evaluation used is `fullidx_term_model.json`, next to this file: trained on
+`sample-terms --pages 2000` of the 2026-12-01 index with the 2026-12-08 IDF table. Build
+with it as `fullidx_eval build ... --arm model:10:0.2 --term-model
+mwmbl/rankeval/evaluation/fullidx_term_model.json`.
 """
 
 import html
