@@ -139,7 +139,13 @@ fn zstd_error(code: usize) -> PageIoError {
     PageIoError::unreadable(zstd_safe::get_error_name(code))
 }
 
-fn decode_page<T: DeserializeOwned>(
+/// The documents on `page`, the bytes of one page of an index, keeping only those that
+/// belong to `term` if one is given.
+///
+/// # Errors
+///
+/// Fails as [`read_index_page`] does once it has the page's bytes.
+pub fn decode_page<T: DeserializeOwned>(
     page: &[u8],
     term: Option<&str>,
 ) -> Result<Vec<T>, PageIoError> {

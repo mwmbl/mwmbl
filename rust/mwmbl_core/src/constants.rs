@@ -22,6 +22,8 @@ macro_rules! METADATA_SIZE {
     };
 }
 pub(crate) use METADATA_SIZE;
+/// The size of the metadata block at the start of an index.
+pub const METADATA_BYTES: usize = METADATA_SIZE!();
 
 pub static INDEX_VERSION: i32 = 1;
 pub static METADATA_CONSTANT: &[u8; 17] = b"mwmbl-tiny-search";
