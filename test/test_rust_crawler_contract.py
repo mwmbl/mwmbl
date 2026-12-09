@@ -6,12 +6,10 @@ check the same files against the server's side, so a field renamed or retyped on
 fails one of the two suites.
 """
 
-import dataclasses
 import json
 from pathlib import Path
 
 from mwmbl.crawler.batch import PostResultsResponse, Result, Results
-from mwmbl.tinysearchengine.indexer import Document, DocumentState
 
 FIXTURES = Path(__file__).parent.parent / "rust" / "crawler" / "fixtures"
 
@@ -29,14 +27,12 @@ def test_the_crawlers_request_is_valid_and_uses_only_fields_the_server_reads():
     assert set(request["results"][0]) <= set(Result.model_fields)
     assert results.crawler_version == "2.0.0"
     assert results.results[0].state is None
+    assert results.include_new_items is False
 
 
-def test_the_crawler_reads_new_items_in_the_shape_the_server_sends_them():
+def test_the_crawler_reads_the_response_the_server_sends():
     response = load_fixture("results_response.json")
-    # What post_results puts in new_items for each document.
-    sent_item = dataclasses.asdict(Document(title="", url="", extract=""))
 
     PostResultsResponse.model_validate(response)
 
-    assert set(response["new_items"][0]) == set(sent_item)
-    assert response["new_items"][0]["state"] == DocumentState.ORGANIC_APPROVED.value
+    assert set(response) <= set(PostResultsResponse.model_fields)

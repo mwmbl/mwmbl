@@ -268,7 +268,6 @@ impl Crawler {
             docs,
             Some(env!("CARGO_PKG_VERSION").to_owned()),
             Some(self.device_name.clone()),
-            Some(true),
         );
         let _ = match post_results(&client, &self.params.remote_server, &results).await? {
             Submission::Accepted(response) => response,
@@ -364,7 +363,7 @@ mod tests {
         )])
         .await;
         let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
-        let results = SendResults::new(Vec::new(), None, None, Some(false));
+        let results = SendResults::new(Vec::new(), None, None);
 
         let submission = post_results(&client(), &remote_server, &results)
             .await
