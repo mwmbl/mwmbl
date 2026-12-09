@@ -1,6 +1,4 @@
-use mwmbl_core::top_terms::{
-    Field, TermIdf, candidate_terms, term_hash, term_probability, top_terms,
-};
+use mwmbl_core::top_terms::{Field, TermIdf, candidate_terms, term_hash, top_terms};
 
 fn table(entries: &[(&str, f32)], default_idf: f32) -> TermIdf {
     let entries = entries
@@ -74,13 +72,6 @@ fn the_filter_drops_junk_terms() {
     assert!(terms.contains(&"nepal".to_owned()));
     assert!(!terms.contains(&"basanta |".to_owned()));
     assert!(!terms.contains(&"www libhunt".to_owned()));
-}
-
-/// The expected values are computed in Python straight from `term_model.json`.
-#[test]
-fn the_model_gives_the_trained_probabilities() {
-    assert!((term_probability("rust") - 0.584_500_5).abs() < 1e-6);
-    assert!((term_probability("basanta |") - 0.012_639_28).abs() < 1e-6);
 }
 
 /// A table is built once and loaded by servers built later, so the hash must never change.

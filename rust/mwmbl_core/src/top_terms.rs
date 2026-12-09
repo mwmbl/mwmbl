@@ -241,20 +241,21 @@ pub fn candidate_terms(url: &str, title: &str, extract: &str) -> HashMap<String,
 /// among those the term filter keeps. Ties go to the term that sorts last.
 #[must_use]
 pub fn top_terms(url: &str, title: &str, extract: &str, idf: &TermIdf) -> Vec<String> {
-    let mut scored: Vec<(f32, String)> = candidate_terms(url, title, extract)
+    let mut scored: Vec<(f32, String, Field)> = candidate_terms(url, title, extract)
         .into_iter()
-        .filter(|(term, field)| is_eligible(term, *field))
-        .map(|(term, field)| (idf.idf(&term) * field.weight(), term))
+        .map(|(term, field)| (idf.idf(&term) * field.weight(), term, field))
         .collect();
-    scored.sort_unstable_by(|(score, term), (other_score, other_term)| {
+    scored.sort_unstable_by(|(score, term, _), (other_score, other_term, _)| {
         other_score
             .total_cmp(score)
             .then_with(|| other_term.cmp(term))
     });
+    // Filtering after sorting runs the model only on the terms it takes to find the best ten.
     scored
         .into_iter()
+        .filter(|(_, term, field)| is_eligible(term, *field))
         .take(NUM_TERMS)
-        .map(|(_, term)| term)
+        .map(|(_, term, _)| term)
         .collect()
 }
 
@@ -266,8 +267,7 @@ fn is_eligible(term: &str, field: Field) -> bool {
 }
 
 /// The probability the term model gives that `term` is one people search for.
-#[must_use]
-pub fn term_probability(term: &str) -> f32 {
+fn term_probability(term: &str) -> f32 {
     let logit = TERM_MODEL.bias
         + term_features(term)
             .iter()
@@ -355,4 +355,16 @@ fn token_features(token: &str, prefix: &str, features: &mut Vec<String>) -> Stri
         return "stop".to_owned();
     }
     kind
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expected values are computed in Python straight from `term_model.json`.
+    #[test]
+    fn the_model_gives_the_trained_probabilities() {
+        assert!((term_probability("rust") - 0.584_500_5).abs() < 1e-6);
+        assert!((term_probability("basanta |") - 0.012_639_28).abs() < 1e-6);
+    }
 }
