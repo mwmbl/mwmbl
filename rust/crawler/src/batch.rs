@@ -31,8 +31,8 @@ pub struct SendResults {
     results: Vec<SendResult>,
     crawler_version: Option<String>,
     device_name: Option<String>,
-    // The server returns the index's documents for the terms submitted, which the crawler
-    // no longer sends since it stopped keeping an index of its own.
+    // The server would return the index's documents for the submitted results' terms, and
+    // the crawler sends no terms.
     include_new_items: bool,
 }
 
