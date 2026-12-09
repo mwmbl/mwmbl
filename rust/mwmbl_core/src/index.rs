@@ -100,7 +100,7 @@ fn decompress(frame: &[u8], contents_size: usize) -> Result<Vec<u8>, PageIoError
     })
 }
 
-fn compress(contents: &[u8]) -> Result<Vec<u8>, PageIoError> {
+pub(crate) fn compress(contents: &[u8]) -> Result<Vec<u8>, PageIoError> {
     COMPRESSOR.with_borrow_mut(|compressor| {
         let compressor = match compressor {
             Some(compressor) => compressor,
@@ -264,6 +264,16 @@ pub fn read_index_page<T: DeserializeOwned>(
 ) -> Result<Vec<T>, PageIoError> {
     let page = read_page_bytes(file, offset, page_size)?;
     decode_page(&page, term)
+}
+
+/// The documents on `page`, the bytes of one page of an index, for reading a dump that
+/// streams past rather than a file.
+///
+/// # Errors
+///
+/// Fails as [`read_index_page`] does once it has the bytes.
+pub fn decode_index_page<T: DeserializeOwned>(page: &[u8]) -> Result<Vec<T>, PageIoError> {
+    decode_page(page, None)
 }
 
 /// Writes as many of `documents` as fit over the page at `offset` in `file`, returning how

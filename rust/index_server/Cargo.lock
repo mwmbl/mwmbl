@@ -736,10 +736,12 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "mwmbl_core",
+ "ordered-float",
  "serde",
  "serde_json",
  "tokio",
  "tower",
+ "zstd",
 ]
 
 [[package]]

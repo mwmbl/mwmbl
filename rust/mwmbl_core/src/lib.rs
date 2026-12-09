@@ -23,6 +23,8 @@ pub mod index;
 pub mod indexer;
 mod partition;
 pub mod rank;
+pub mod rebuild;
 pub mod term_matcher;
 pub mod tokenizer;
+pub mod top_terms;
 pub mod wiki;

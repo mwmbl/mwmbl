@@ -7,12 +7,18 @@ edition = "2024"
 name = "mwmbl-index-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "mwmbl-build-term-idf"
+path = "src/bin/build_term_idf.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8"
 clap = { version = "4.6.7", features = ["derive"] }
 futures-util = "0.3.34"
 mwmbl_core = { version = "0.1.0", path = "../mwmbl_core" }
+ordered-float = "5.5.1"
+zstd = "0.13"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1.54.1", features = ["full"] }

@@ -227,6 +227,18 @@ pub struct TinyIndexMetadata {
 }
 
 impl TinyIndexMetadata {
+    /// The size in bytes of each page of the index.
+    #[must_use]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// How many pages the index has, after its metadata.
+    #[must_use]
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
+    }
+
     fn new(page_size: usize, num_pages: usize) -> TinyIndexMetadata {
         TinyIndexMetadata {
             version: INDEX_VERSION,
@@ -259,7 +271,12 @@ impl TinyIndexMetadata {
         }
         Ok(bytes)
     }
-    fn from_bytes(bytes: &[u8]) -> Result<TinyIndexMetadata, PageIoError> {
+    /// The metadata at the start of an index file, in its first `METADATA_BYTES`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `bytes` don't start with the index's magic or the JSON after it won't parse.
+    pub fn from_bytes(bytes: &[u8]) -> Result<TinyIndexMetadata, PageIoError> {
         if !bytes.starts_with(METADATA_CONSTANT) {
             return Err(PageIoError::Unreadable(
                 "This doesn't seem to be an index file".to_owned(),
