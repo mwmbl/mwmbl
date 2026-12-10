@@ -1,5 +1,6 @@
 //! The terms the index server files a document under: the ten with the best IDF times the
-//! weight of the field they appear in, among those a learned filter doesn't drop as junk.
+//! weight of the field they appear in, among those a learned filter doesn't drop as junk, and
+//! the best term of its URL.
 //!
 //! Each term a document is filed under costs a page read and write, and crowds other
 //! documents off that page, so a document goes under a few terms that tell it apart rather
@@ -39,8 +40,8 @@ const URL_WORDS: [&str; 18] = [
     "uk", "de", "index", "en", "amp",
 ];
 
-/// Stop words are a feature of the term model, which was trained with this list; they are not
-/// filtered out. The same as `STOPWORDS` in `mwmbl/indexer/index.py`, lowercased.
+/// Words never chosen alone as a term, and a feature of the term model, which was trained with
+/// this list. The same as `STOPWORDS` in `mwmbl/indexer/index.py`, lowercased.
 static STOPWORDS: phf::Set<&'static str> = phf_set! {
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "about", "above", "across", "after",
     "again", "against", "all", "almost", "alone", "along", "already", "also", "although",
@@ -240,12 +241,25 @@ pub fn candidate_terms(url: &str, title: &str, extract: &str) -> HashMap<String,
     best_fields
 }
 
-/// The `NUM_TERMS` candidate terms with the highest IDF times field weight, best first,
-/// among those the term filter keeps. Ties go to the term that sorts last.
+/// The `NUM_TERMS` best candidates by IDF times field weight, then the URL's best term if
+/// missing: the eligible term of the URL alone with the highest IDF. Stop words alone and
+/// terms the term filter drops are never chosen. Ties go to the term that sorts last.
 #[must_use]
 pub fn top_terms(url: &str, title: &str, extract: &str, idf: &TermIdf) -> Vec<String> {
-    let mut scored: Vec<(f32, String, Field)> = candidate_terms(url, title, extract)
+    let mut terms: Vec<String> = ranked_terms(candidate_terms(url, title, extract), idf)
+        .take(NUM_TERMS)
+        .collect();
+    // Every copy of a URL shares this term, so crawler agreement can compare copies on one page.
+    let url_term = ranked_terms(candidate_terms(url, "", ""), idf).next();
+    terms.extend(url_term.filter(|term| !terms.contains(term)));
+    terms
+}
+
+/// The terms `top_terms` may choose, best IDF times field weight first.
+fn ranked_terms(candidates: HashMap<String, Field>, idf: &TermIdf) -> impl Iterator<Item = String> {
+    let mut scored: Vec<(f32, String, Field)> = candidates
         .into_iter()
+        .filter(|(term, _)| !STOPWORDS.contains(term.as_str()))
         .map(|(term, field)| (idf.idf(&term) * field.weight(), term, field))
         .collect();
     scored.sort_unstable_by(|(score, term, _), (other_score, other_term, _)| {
@@ -253,13 +267,11 @@ pub fn top_terms(url: &str, title: &str, extract: &str, idf: &TermIdf) -> Vec<St
             .total_cmp(score)
             .then_with(|| other_term.cmp(term))
     });
-    // Filtering after sorting runs the model only on the terms it takes to find the best ten.
+    // Filtering after sorting runs the model only on the terms the caller takes.
     scored
         .into_iter()
         .filter(|(_, term, field)| is_eligible(term, *field))
-        .take(NUM_TERMS)
         .map(|(_, term, _)| term)
-        .collect()
 }
 
 /// Whether the term filter keeps `term`, found best in `field`: it drops URL terms that hold
@@ -316,11 +328,7 @@ fn token_kind(token: &str) -> String {
         return "symbol".to_owned();
     }
     if token.chars().all(|c| c.is_ascii_digit()) {
-        let size = if token.chars().count() <= 4 {
-            "<=4"
-        } else {
-            ">4"
-        };
+        let size = if token.len() <= 4 { "<=4" } else { ">4" };
         return format!("digits{size}");
     }
     if token.chars().all(char::is_alphabetic) {
@@ -330,22 +338,18 @@ fn token_kind(token: &str) -> String {
         return "alnum".to_owned();
     }
     let has_digit = token.chars().any(|c| c.is_ascii_digit());
-    [
+    let marks = [
         ('\'', "apostrophe"),
         ('/', "slash"),
         ('.', "dot"),
         ('_', "underscore"),
         ('-', "hyphen"),
-    ]
-    .into_iter()
-    .find(|(mark, _)| token.contains(*mark))
-    .map_or_else(
-        || "punct".to_owned(),
-        |(_, name)| {
-            let digit = if has_digit { "+digit" } else { "" };
-            format!("{name}{digit}")
-        },
-    )
+    ];
+    let Some((_, name)) = marks.into_iter().find(|(mark, _)| token.contains(*mark)) else {
+        return "punct".to_owned();
+    };
+    let digit = if has_digit { "+digit" } else { "" };
+    format!("{name}{digit}")
 }
 
 /// Adds the token's features under `prefix`, and returns what stands for it in a pair.

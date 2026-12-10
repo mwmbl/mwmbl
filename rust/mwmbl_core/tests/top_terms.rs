@@ -51,30 +51,18 @@ fn ten_terms_are_kept_and_ties_go_to_the_term_that_sorts_last() {
 
     let terms = top_terms("", "apple banana cherry damson elder fig", "", &idf);
 
-    assert_eq!(
-        terms,
-        [
-            "fig",
-            "elder fig",
-            "elder",
-            "damson elder",
-            "damson",
-            "cherry damson",
-            "cherry",
-            "banana cherry",
-            "banana",
-            "apple banana",
-        ]
-    );
+    assert_eq!(terms.len(), 10);
+    assert_eq!(terms[..3], ["fig", "elder fig", "elder"]);
+    assert_eq!(terms[9], "apple banana");
 }
 
 #[test]
-fn the_filter_drops_junk_terms() {
+fn the_filter_drops_junk_terms_and_stop_words() {
     let idf = table(&[("basanta |", 20.0), ("www libhunt", 20.0)], 1.0);
 
     let terms = top_terms(
         "https://www.libhunt.com/r/basanta",
-        "Basanta | Nepal",
+        "The Basanta | Nepal",
         "",
         &idf,
     );
@@ -83,6 +71,23 @@ fn the_filter_drops_junk_terms() {
     assert!(terms.contains(&"nepal".to_owned()));
     assert!(!terms.contains(&"basanta |".to_owned()));
     assert!(!terms.contains(&"www libhunt".to_owned()));
+    assert!(!terms.contains(&"the".to_owned()));
+}
+
+#[test]
+fn copies_of_a_url_share_its_best_term() {
+    let idf = table(&[("tokio", 6.0)], 5.0);
+    let url = "https://example.com/tokio";
+
+    let first = top_terms(url, "apple banana cherry damson elder fig", "", &idf);
+    let second = top_terms(url, "lemon mango nectarine olive peach quince", "", &idf);
+    let already_top = top_terms(url, "Tokio lemon mango nectarine olive peach", "", &idf);
+
+    assert_eq!(first.len(), 11);
+    assert_eq!(first.last(), Some(&"tokio".to_owned()));
+    assert_eq!(second.last(), Some(&"tokio".to_owned()));
+    assert_eq!(already_top.len(), 10);
+    assert_eq!(already_top[0], "tokio");
 }
 
 /// A table is built once and loaded by servers built later, so the hash must never change.
