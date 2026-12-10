@@ -22,7 +22,7 @@ use crate::{
     constants::{
         INDEX_VERSION, ITEM_FACTORY, MAX_USER_IDS, METADATA_CONSTANT, METADATA_SIZE, PAGE_SIZE,
     },
-    index::{PageIoError, pack_page, tokenize_document},
+    index::{PageIoError, pack_page},
     partition::{PageRequest, Partitions},
     rank::Ranker,
     tokenizer::clean_unicode,
@@ -227,6 +227,16 @@ pub struct TinyIndexMetadata {
 }
 
 impl TinyIndexMetadata {
+    #[must_use]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    #[must_use]
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
+    }
+
     fn new(page_size: usize, num_pages: usize) -> TinyIndexMetadata {
         TinyIndexMetadata {
             version: INDEX_VERSION,
@@ -259,7 +269,13 @@ impl TinyIndexMetadata {
         }
         Ok(bytes)
     }
-    fn from_bytes(bytes: &[u8]) -> Result<TinyIndexMetadata, PageIoError> {
+    /// The metadata at the start of an index, from its first
+    /// [`METADATA_BYTES`](crate::constants::METADATA_BYTES).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `bytes` don't start with an index's magic or its metadata won't parse.
+    pub fn from_bytes(bytes: &[u8]) -> Result<TinyIndexMetadata, PageIoError> {
         if !bytes.starts_with(METADATA_CONSTANT) {
             return Err(PageIoError::Unreadable(
                 "This doesn't seem to be an index file".to_owned(),
@@ -520,10 +536,17 @@ impl TinyIndex {
         Ok(replies.into_iter().filter_map(Result::ok).collect())
     }
 
+    /// Files each document whose domain isn't blacklisted under the terms `terms` gives
+    /// its URL, title and extract, once the title and extract are cleaned.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the index is read only or its owner threads have stopped.
     pub async fn index_documents<I, T: BlacklistProvider>(
         &self,
         documents: I,
         blacklist: &T,
+        terms: impl Fn(&str, &str, &str) -> Vec<String>,
     ) -> anyhow::Result<IndexedDocuments>
     where
         I: IntoIterator<Item = Document>,
@@ -539,11 +562,10 @@ impl TinyIndex {
                 doc.title = clean_unicode(&doc.title);
                 doc.extract = clean_unicode(&doc.extract);
 
-                let tokens = tokenize_document(&doc.url, &doc.title, &doc.extract);
-                for token in tokens {
-                    let page = self.get_key_page_index(&token);
+                for term in terms(&doc.url, &doc.title, &doc.extract) {
+                    let page = self.get_key_page_index(&term);
                     let mut doc = doc.clone();
-                    doc.term = Some(token);
+                    doc.term = Some(term);
                     page_documents.push((page, doc));
                 }
                 submitted_by_url.insert(doc.url().to_owned(), doc.clone());

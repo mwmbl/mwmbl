@@ -19,9 +19,12 @@ class IndexServer:
     child that was already reaped returns at once, with a return code of 0.
     """
 
-    def __init__(self, binary: str, socket_path: str, index_path: str, num_threads: int):
+    def __init__(self, binary: str, socket_path: str, index_path: str, num_threads: int, term_idf_path: str | None):
         os.makedirs(os.path.dirname(socket_path), exist_ok=True)
-        self.process = subprocess.Popen([binary, socket_path, index_path, str(num_threads)])
+        command = [binary, socket_path, index_path, str(num_threads)]
+        if term_idf_path is not None:
+            command += ["--term-idf", term_idf_path]
+        self.process = subprocess.Popen(command)
         self.stopping = False
         logger.info("Started the index server (pid %d)", self.process.pid)
 

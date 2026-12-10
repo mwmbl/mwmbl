@@ -50,10 +50,23 @@ def test_python_reads_the_pages_the_server_writes(index_server):
     }
 
 
+def test_a_server_given_a_bad_term_idf_table_fails_to_start(tmp_path, index_server_binary):
+    index_path = str(tmp_path / "index.tinysearch")
+    TinyIndex.create(Document, index_path, num_pages=64, page_size=4096)
+    term_idf_path = tmp_path / "term_idf.bin"
+    term_idf_path.write_bytes(b"not a table")
+
+    server = IndexServer(index_server_binary, str(tmp_path / "index.sock"), index_path, 2, str(term_idf_path))
+
+    assert server.process.wait(10) != 0
+
+
 def test_a_server_that_dies_stops_gunicorn_and_says_so_when_stopped(tmp_path, monkeypatch, index_server_binary):
     signals = []
     monkeypatch.setattr(index_server_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-    server = IndexServer(index_server_binary, str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2)
+    server = IndexServer(
+        index_server_binary, str(tmp_path / "index.sock"), str(tmp_path / "missing.tinysearch"), 2, None
+    )
 
     server.watch()
     stopped = server.stop(1)

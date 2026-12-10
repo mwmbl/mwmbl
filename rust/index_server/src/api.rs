@@ -17,7 +17,9 @@ use futures_util::future::{Shared, join_all};
 use mwmbl_core::{
     agreement::Agreement,
     blacklist_providers::StaticBlacklistProvider,
+    index::tokenize_document,
     indexer::{Document, Removal, TinyIndex},
+    top_terms::{TermIdf, top_terms},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -25,10 +27,16 @@ use tokio::sync::oneshot;
 /// The index, once the server holds its lock.
 pub type OpenIndex = Shared<oneshot::Receiver<Arc<TinyIndex>>>;
 
-pub fn router(index: OpenIndex) -> Router {
+/// The API's routes. Given `term_idf`, `/v1/documents` files each document under its
+/// `top_terms`, and otherwise under those `tokenize_document` gives.
+pub fn router(index: OpenIndex, term_idf: Option<TermIdf>) -> Router {
+    let term_idf = term_idf.map(Arc::new);
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/documents", post(index_documents))
+        .route(
+            "/v1/documents",
+            post(move |index, request| index_documents(index, term_idf.clone(), request)),
+        )
         .route("/v1/pages", post(index_pages))
         .route("/v1/retrieve", post(retrieve))
         .route("/v1/remove", post(remove))
@@ -81,12 +89,17 @@ struct DocumentsResponse<'a> {
 /// documents before sending them, so nothing is blocked here.
 async fn index_documents(
     State(index): State<OpenIndex>,
+    term_idf: Option<Arc<TermIdf>>,
     Json(request): Json<DocumentsRequest>,
 ) -> Result<Response, ApiError> {
     let no_blacklist = StaticBlacklistProvider::new(HashSet::new());
+    let terms = |url: &str, title: &str, extract: &str| match term_idf.as_deref() {
+        Some(idf) => top_terms(url, title, extract, idf),
+        None => tokenize_document(url, title, extract),
+    };
     let index = open(index).await?;
     let result = index
-        .index_documents(request.documents, &no_blacklist)
+        .index_documents(request.documents, &no_blacklist, terms)
         .await?;
     let response = DocumentsResponse {
         stored_urls: result.stored_urls(),

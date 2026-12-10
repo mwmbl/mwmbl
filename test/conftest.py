@@ -101,7 +101,7 @@ class _ServersOnDemand(dict):
         if not os.path.exists(index_path) or (self.main_index_only and index_path != main_index_path):
             raise KeyError(index_path)
         socket_path = str(self.socket_dir / f"{len(self.servers)}.sock")
-        server = IndexServer(self.binary, socket_path, index_path, 2)
+        server = IndexServer(self.binary, socket_path, index_path, 2, None)
         client = index_client.IndexClient(socket_path)
         self.servers.append((server, client))
         self[index_path] = client
