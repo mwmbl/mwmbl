@@ -20,17 +20,19 @@
 //! curl -sL "$DUMP_URL" | zstd -dc | mwmbl-build-term-idf term-idf.bin
 //! ```
 
-use std::env;
 use std::io;
 use std::path::PathBuf;
 
-use anyhow::Context;
+use clap::Parser;
 use index_server::term_idf::build_table;
 
+#[derive(Parser)]
+struct Cli {
+    /// The file to write the table to
+    output: PathBuf,
+}
+
 fn main() -> anyhow::Result<()> {
-    let output: PathBuf = env::args_os()
-        .nth(1)
-        .context("Usage: mwmbl-build-term-idf OUTPUT")?
-        .into();
-    build_table(io::stdin().lock())?.save(&output)
+    let cli = Cli::parse();
+    build_table(io::stdin().lock())?.save(&cli.output)
 }

@@ -269,7 +269,8 @@ impl TinyIndexMetadata {
         }
         Ok(bytes)
     }
-    /// The metadata at the start of an index, from its first `METADATA_BYTES`.
+    /// The metadata at the start of an index, from its first
+    /// [`METADATA_BYTES`](crate::constants::METADATA_BYTES).
     ///
     /// # Errors
     ///
