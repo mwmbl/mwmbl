@@ -25,6 +25,17 @@ fn a_term_keeps_the_best_field_it_appears_in() {
 }
 
 #[test]
+fn only_the_first_hundred_tokens_of_a_field_are_candidates() {
+    let path: Vec<String> = (0..150).map(|i| format!("t{i}")).collect();
+
+    let candidates = candidate_terms(&format!("https://example.com/{}", path.join("/")), "", "");
+
+    assert!(candidates.contains_key("t97"));
+    assert!(!candidates.contains_key("t98"));
+    assert!(!candidates.contains_key("t97 t98"));
+}
+
+#[test]
 fn terms_are_ranked_by_idf_times_field_weight() {
     let idf = table(&[("rust", 2.0), ("tokio", 5.0), ("crate", 7.0)], 1.0);
 

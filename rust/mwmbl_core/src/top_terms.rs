@@ -19,15 +19,18 @@ use crate::index::prepare_url_for_tokenizing;
 use crate::tokenizer::{get_bigrams, tokenize};
 
 /// How many terms a document is filed under.
-pub const NUM_TERMS: usize = 10;
+const NUM_TERMS: usize = 10;
+
+/// Bounds the work on huge URLs; titles and extracts are capped at 65 and 155 chars upstream.
+const MAX_TOKENS_PER_FIELD: usize = 100;
 
 /// The probability the term model must give a term for a document to be filed under it.
 const MIN_TERM_PROBABILITY: f32 = 0.2;
 
 /// The default IDF that starts a table file.
-const DEFAULT_IDF_SIZE: usize = 4;
+const DEFAULT_IDF_SIZE: usize = size_of::<f32>();
 /// A hash and its IDF.
-const RECORD_SIZE: usize = 12;
+const RECORD_SIZE: usize = size_of::<u64>() + size_of::<f32>();
 
 /// Words that join a URL's host and path parts into terms nobody searches for, such as
 /// "www libhunt" or "com johnvh".
@@ -36,8 +39,8 @@ const URL_WORDS: [&str; 18] = [
     "uk", "de", "index", "en", "amp",
 ];
 
-/// A feature of the term model, which was trained with this list, and not a filter: stop
-/// words can be chosen. The same as `STOPWORDS` in `mwmbl/indexer/index.py`, lowercased.
+/// Stop words are a feature of the term model, which was trained with this list; they are not
+/// filtered out. The same as `STOPWORDS` in `mwmbl/indexer/index.py`, lowercased.
 static STOPWORDS: phf::Set<&'static str> = phf_set! {
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "about", "above", "across", "after",
     "again", "against", "all", "almost", "alone", "along", "already", "also", "although",
@@ -98,8 +101,7 @@ pub enum Field {
 
 impl Field {
     /// What a term's IDF is multiplied by when it appears in this field.
-    #[must_use]
-    pub fn weight(self) -> f32 {
+    fn weight(self) -> f32 {
         match self {
             Field::Extract => 1.0,
             Field::Url => 2.0,
@@ -134,7 +136,7 @@ pub struct TermIdf {
 
 impl TermIdf {
     /// A table of the `(term hash, IDF)` pairs given, in any order, with `default_idf` for
-    /// every other term.
+    /// every other term. The hashes must be distinct.
     #[must_use]
     pub fn new(mut entries: Vec<(u64, f32)>, default_idf: f32) -> TermIdf {
         entries.sort_unstable_by_key(|(hash, _)| *hash);
@@ -227,7 +229,8 @@ pub fn candidate_terms(url: &str, title: &str, extract: &str) -> HashMap<String,
         (Field::Extract, tokenize(extract)),
     ];
     let mut best_fields = HashMap::new();
-    for (field, tokens) in fields {
+    for (field, mut tokens) in fields {
+        tokens.truncate(MAX_TOKENS_PER_FIELD);
         let bigrams = get_bigrams(tokens.len(), &tokens);
         for term in tokens.into_iter().chain(bigrams) {
             let best = best_fields.entry(term).or_insert(field);
@@ -237,7 +240,7 @@ pub fn candidate_terms(url: &str, title: &str, extract: &str) -> HashMap<String,
     best_fields
 }
 
-/// The [`NUM_TERMS`] candidate terms with the highest IDF times field weight, best first,
+/// The `NUM_TERMS` candidate terms with the highest IDF times field weight, best first,
 /// among those the term filter keeps. Ties go to the term that sorts last.
 #[must_use]
 pub fn top_terms(url: &str, title: &str, extract: &str, idf: &TermIdf) -> Vec<String> {
@@ -327,19 +330,22 @@ fn token_kind(token: &str) -> String {
         return "alnum".to_owned();
     }
     let has_digit = token.chars().any(|c| c.is_ascii_digit());
-    for (mark, name) in [
+    [
         ('\'', "apostrophe"),
         ('/', "slash"),
         ('.', "dot"),
         ('_', "underscore"),
         ('-', "hyphen"),
-    ] {
-        if token.contains(mark) {
+    ]
+    .into_iter()
+    .find(|(mark, _)| token.contains(*mark))
+    .map_or_else(
+        || "punct".to_owned(),
+        |(_, name)| {
             let digit = if has_digit { "+digit" } else { "" };
-            return format!("{name}{digit}");
-        }
-    }
-    "punct".to_owned()
+            format!("{name}{digit}")
+        },
+    )
 }
 
 /// Adds the token's features under `prefix`, and returns what stands for it in a pair.
