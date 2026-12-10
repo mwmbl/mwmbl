@@ -6,7 +6,7 @@ they restart on, what they run, and how the server app is assembled.
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock
 
 import pytest
 
@@ -169,15 +169,18 @@ def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_a
             self.load_config()
 
     monkeypatch.setattr(main, "BaseApplication", FakeBaseApplication)
-    index_server = MagicMock()
-    monkeypatch.setattr(main, "IndexServer", index_server)
-    monkeypatch.setattr(main.threading, "Thread", MagicMock())
     handlers = {}
     monkeypatch.setattr(main.signal, "signal", lambda signum, handler: handlers.update({signum: handler}))
+    # The handler must be in place before the server can die and its watcher send SIGTERM.
+    handlers_when_server_started = []
+    index_server = MagicMock(side_effect=lambda *args: handlers_when_server_started.append(dict(handlers)) or DEFAULT)
+    monkeypatch.setattr(main, "IndexServer", index_server)
+    monkeypatch.setattr(main.threading, "Thread", MagicMock())
 
     main.run()
 
     # Until gunicorn replaces it, SIGTERM exits, so a server that dies at startup restarts the container.
+    assert signal.SIGTERM in handlers_when_server_started[0]
     with pytest.raises(SystemExit) as terminated:
         handlers[signal.SIGTERM](signal.SIGTERM, None)
     assert terminated.value.code == 1
