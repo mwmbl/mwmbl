@@ -108,18 +108,19 @@ async fn given_a_term_idf_table_documents_are_filed_under_their_top_terms() {
     let scratch = Scratch::new("top_terms");
     // Enough pages that no two of the document's terms share one, which keeps one copy of a URL.
     create_index(&scratch.index(), 1024, true).unwrap();
-    let router = router(&scratch.index(), Some(TermIdf::new(vec![], 1.0)));
     let (url, title, extract) = (
         "https://rust-lang.org/",
         "Rust",
         "rust is a fast language for building reliable and efficient software",
     );
+    let term_idf = TermIdf::new(vec![], 1.0);
+    let terms = top_terms(url, title, extract, &term_idf);
+    let router = router(&scratch.index(), Some(term_idf));
     let document = json!({"title": title, "url": url, "extract": extract});
 
     let (status, body) = post(&router, "/v1/documents", json!({"documents": [document]})).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    let terms = top_terms(url, title, extract, &TermIdf::new(vec![], 1.0));
     let filed: serde_json::Map<String, Value> =
         terms.iter().map(|term| (term.clone(), json!(1))).collect();
     assert_eq!(body["new_page_doc_counts"], Value::Object(filed));

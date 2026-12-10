@@ -562,10 +562,10 @@ impl TinyIndex {
                 doc.title = clean_unicode(&doc.title);
                 doc.extract = clean_unicode(&doc.extract);
 
-                for token in terms(&doc.url, &doc.title, &doc.extract) {
-                    let page = self.get_key_page_index(&token);
+                for term in terms(&doc.url, &doc.title, &doc.extract) {
+                    let page = self.get_key_page_index(&term);
                     let mut doc = doc.clone();
-                    doc.term = Some(token);
+                    doc.term = Some(term);
                     page_documents.push((page, doc));
                 }
                 submitted_by_url.insert(doc.url().to_owned(), doc.clone());

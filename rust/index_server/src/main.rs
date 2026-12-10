@@ -41,6 +41,6 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let term_idf = cli.term_idf.map(|path| TermIdf::load(&path)).transpose()?;
+    let term_idf = cli.term_idf.as_deref().map(TermIdf::load).transpose()?;
     index_server::run(&cli.socket_path, &cli.index_path, cli.num_threads, term_idf)
 }
