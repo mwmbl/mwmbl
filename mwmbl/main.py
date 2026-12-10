@@ -1,6 +1,7 @@
 import logging
 import multiprocessing
 import os
+import signal
 import sys
 import threading
 from time import sleep
@@ -86,6 +87,10 @@ def run_gunicorn(workers: int, on_exit: Callable[[object], None]):
     GunicornApp().run()
 
 
+def exit_before_gunicorn(signum, frame):
+    sys.exit(1)
+
+
 def run():
     django.setup()
 
@@ -131,6 +136,12 @@ def run():
             )
             seed_crawl_process.start()
             logger.info("Started the seed crawl worker (pid %d)", seed_crawl_process.pid)
+
+        # In its container this process is PID 1, which ignores a SIGTERM it has no handler
+        # for, and gunicorn installs its own only once it starts. Without this, an index server
+        # that dies at startup (on a bad INDEX_TERM_IDF_PATH, say) leaves the app serving
+        # searches while every write fails, instead of restarting it.
+        signal.signal(signal.SIGTERM, exit_before_gunicorn)
 
         # Before gunicorn forks, like the task queue, and stopped once the workers have
         # finished the requests that write through it.
