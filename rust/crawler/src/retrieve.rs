@@ -417,8 +417,8 @@ fn sanitize(
     // ideas: source code, all internal sub-titles (heandings), internal references, bold/italic text for keywords, latex math, images
     // secondary indexes only for source code and math latex expressions could be an incredible feature, like "code search" and "math search"
 
-    let extract = trim_size(&article_excerpt, NUM_EXTRACT_CHARS);
-    let title = trim_size(&article_title, NUM_TITLE_CHARS);
+    let extract = trim_size(&strip_control_chars(&article_excerpt), NUM_EXTRACT_CHARS);
+    let title = trim_size(&strip_control_chars(&article_title), NUM_TITLE_CHARS);
 
     CrawlResult::CrawlContent(SuccesfullCrawlResult {
         timestamp,
@@ -430,6 +430,15 @@ fn sanitize(
         extra_links,
         resolved_url,
     })
+}
+
+// The HTML parser decodes numeric character references such as `&#1;` into
+// control characters, which the server's own extraction strips.
+fn strip_control_chars(string: &str) -> String {
+    string
+        .chars()
+        .filter(|c| !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\r' | '\x7f'))
+        .collect()
 }
 
 fn trim_size(string: &str, size: usize) -> String {
@@ -494,7 +503,8 @@ mod tests {
     use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
 
     use super::{
-        CrawlResult, crawl, extract_links_from_html, fetch, sanitize, select_links, trim_size,
+        CrawlResult, crawl, extract_links_from_html, fetch, sanitize, select_links,
+        strip_control_chars, trim_size,
     };
     use crate::{
         constants::{MAX_REDIRECTS, NUM_EXTRACT_CHARS, NUM_URLS_TAKENS},
@@ -588,6 +598,24 @@ mod tests {
             HashSet::from(["https://example.com/about", "https://elsewhere.example/nav"])
         );
         assert_eq!(content.url.as_str(), "https://example.com/docs/page");
+    }
+
+    #[test]
+    fn control_chars_are_stripped_but_whitespace_is_kept() {
+        assert_eq!(strip_control_chars("a\u{1}b\u{e}c\td\ne"), "abc\td\ne");
+    }
+
+    #[test]
+    fn numeric_references_to_control_chars_are_stripped_from_title_and_extract() {
+        let page = ARTICLE
+            .replace("<title>Rust ownership", "<title>Rust&#1; ownership")
+            .replace("How ownership", "&#1;How&#x0e; ownership");
+        let result = sanitize(&page, base(), StatusCode::OK, Utc::now(), base());
+        let CrawlResult::CrawlContent(content) = result else {
+            panic!("not crawled: {result:?}");
+        };
+        assert_eq!(content.title, "Rust ownership explained");
+        assert_eq!(content.extract, "How ownership and borrowing work in Rust.");
     }
 
     #[test]
