@@ -152,6 +152,7 @@ def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_a
 ):
     monkeypatch.setenv("MWMBL_APP", "server")
     settings.RUN_BACKGROUND_TASKS = run_background_tasks
+    settings.WEB_WORKERS = 5
     context = MagicMock()
     context.Process.return_value.pid = 99
     monkeypatch.setattr(main.multiprocessing, "get_context", lambda method: context)
@@ -201,5 +202,9 @@ def test_the_server_app_starts_the_index_server_and_helper_processes_only_when_a
     assert exited.value.code == 1
     assert gunicorn_settings["bind"] == "0.0.0.0:5000"
     assert gunicorn_settings["worker_class"] == "uvicorn.workers.UvicornWorker"
+    assert gunicorn_settings["workers"] == 5
+    # Workers are recycled gracefully rather than left to grow until the OOM killer takes them.
+    assert gunicorn_settings["max_requests"] == settings.WEB_WORKER_MAX_REQUESTS
+    assert gunicorn_settings["max_requests_jitter"] == settings.WEB_WORKER_MAX_REQUESTS_JITTER
     expected_processes = 2 if run_background_tasks else 0
     assert context.Process.return_value.start.call_count == expected_processes
