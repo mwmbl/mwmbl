@@ -12,6 +12,7 @@ from mwmbl.crawler.batch import HashedBatch
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
 from mwmbl.indexer.index import prepare_url_for_tokenizing
 from mwmbl.indexer.index_client import IndexedDocuments, IndexedURLs, client_for
+from mwmbl.indexer.page_classifier import is_explicit
 from mwmbl.tinysearchengine.indexer import (
     Document,
     DocumentSource,
@@ -114,6 +115,12 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
             continue
         if document.url in blocked_urls:
             logger.info(f"Skipping indexing for blocked URL {document.url}")
+            continue
+        # Only this submitted copy is dropped: a copy already in the index stays, and no
+        # BlockedUrl is made. A crawler that sends a spoofed explicit title for someone
+        # else's URL can therefore only keep its own submission out of the index.
+        if is_explicit(document.title, document.url):
+            logger.info(f"Skipping indexing for explicit page {document.url}")
             continue
         kept.append(document)
     return kept
