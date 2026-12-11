@@ -51,7 +51,7 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
 
 #[derive(Debug)]
 enum Submission {
-    Accepted(PostResultsResponse),
+    Accepted,
     /// The server's explanation of why it wants a newer crawler.
     UpgradeRequired(String),
 }
@@ -77,10 +77,10 @@ async fn post_results(
     let Ok(response) = response.error_for_status() else {
         bail!("Error in sending result, error code: {code}");
     };
-    let Ok(response) = response.json::<PostResultsResponse>().await else {
+    if response.json::<PostResultsResponse>().await.is_err() {
         bail!("Error in parsing PostResultsResponse");
-    };
-    Ok(Submission::Accepted(response))
+    }
+    Ok(Submission::Accepted)
 }
 
 impl Crawler {
@@ -268,22 +268,18 @@ impl Crawler {
             docs,
             Some(env!("CARGO_PKG_VERSION").to_owned()),
             Some(self.device_name.clone()),
-            Some(true),
         );
-        let _ = match post_results(&client, &self.params.remote_server, &results).await? {
-            Submission::Accepted(response) => response,
-            Submission::UpgradeRequired(message) => {
-                // Waiting gives an external updater (compose timer, systemd timer) time to
-                // replace this crawler, where retrying every batch would hammer the server.
-                *self.submit_paused_until.write().await =
-                    Some(Instant::now() + UPGRADE_REQUIRED_WAIT);
-                bail!(
-                    "The server requires a newer crawler: {message} Pausing submission for {} \
-                     seconds instead of sending results the server would reject.",
-                    UPGRADE_REQUIRED_WAIT.as_secs()
-                );
-            }
-        };
+        let submission = post_results(&client, &self.params.remote_server, &results).await?;
+        if let Submission::UpgradeRequired(message) = submission {
+            // Waiting gives an external updater (compose timer, systemd timer) time to
+            // replace this crawler, where retrying every batch would hammer the server.
+            *self.submit_paused_until.write().await = Some(Instant::now() + UPGRADE_REQUIRED_WAIT);
+            bail!(
+                "The server requires a newer crawler: {message} Pausing submission for {} \
+                 seconds instead of sending results the server would reject.",
+                UPGRADE_REQUIRED_WAIT.as_secs()
+            );
+        }
         if healthcheck(&self.params.home).await.is_err() {
             eprintln!("Failed to update healthfile");
         }
@@ -364,7 +360,7 @@ mod tests {
         )])
         .await;
         let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
-        let results = SendResults::new(Vec::new(), None, None, Some(false));
+        let results = SendResults::new(Vec::new(), None, None);
 
         let submission = post_results(&client(), &remote_server, &results)
             .await
