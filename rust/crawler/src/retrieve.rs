@@ -352,7 +352,7 @@ fn sanitize(
         .clean_styles(true)
         .build();
 
-    let (article_html, article_excerpt, mut article_title) =
+    let (article_html, article_excerpt, article_title) =
         match Readability::new(html, Some(resolved_url.as_str()), Some(read_options)) {
             Ok(article) => match article.parse() {
                 Some(article) => {
@@ -391,6 +391,9 @@ fn sanitize(
             }
         };
 
+    let article_excerpt = strip_control_chars(&article_excerpt);
+    let mut article_title = strip_control_chars(&article_title);
+
     let new_links = extract_links_from_html(&article_html, &resolved_url);
     let extra_links = extract_links_from_html(html, &resolved_url);
 
@@ -407,18 +410,16 @@ fn sanitize(
     }
 
     if article_title.is_empty() {
-        article_title = Document::from(article_html)
-            .select_single("h1")
-            .text()
-            .to_string();
+        article_title =
+            strip_control_chars(&Document::from(article_html).select_single("h1").text());
     }
 
     // Note for the future: look into what we can get with markdown:
     // ideas: source code, all internal sub-titles (heandings), internal references, bold/italic text for keywords, latex math, images
     // secondary indexes only for source code and math latex expressions could be an incredible feature, like "code search" and "math search"
 
-    let extract = trim_size(&strip_control_chars(&article_excerpt), NUM_EXTRACT_CHARS);
-    let title = trim_size(&strip_control_chars(&article_title), NUM_TITLE_CHARS);
+    let extract = trim_size(&article_excerpt, NUM_EXTRACT_CHARS);
+    let title = trim_size(&article_title, NUM_TITLE_CHARS);
 
     CrawlResult::CrawlContent(SuccesfullCrawlResult {
         timestamp,
@@ -616,6 +617,16 @@ mod tests {
         };
         assert_eq!(content.title, "Rust ownership explained");
         assert_eq!(content.extract, "How ownership and borrowing work in Rust.");
+    }
+
+    #[test]
+    fn an_excerpt_of_only_control_chars_is_not_content() {
+        let page = ARTICLE.replace("How ownership and borrowing work in Rust.", "&#1;&#2;");
+        let result = sanitize(&page, base(), StatusCode::OK, Utc::now(), base());
+        assert!(
+            matches!(result, CrawlResult::NoResponseTextError { .. }),
+            "{result:?}"
+        );
     }
 
     #[test]
