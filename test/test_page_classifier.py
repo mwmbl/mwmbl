@@ -8,8 +8,12 @@ import pytest
 from mwmbl.indexer import page_classifier
 from mwmbl.indexer.blacklist_providers import StaticBlacklistProvider
 from mwmbl.indexer.blacklist_snapshot import SnapshotBlacklist
-from mwmbl.indexer.index_batches import filter_blacklisted_documents, index_documents
-from mwmbl.indexer.page_classifier import is_explicit
+from mwmbl.indexer.index_batches import (
+    filter_blacklisted_documents,
+    index_documents,
+    index_results_against_query,
+)
+from mwmbl.indexer.page_classifier import features, is_explicit, tokens
 from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
 
 NUM_PAGES = 10
@@ -41,6 +45,23 @@ def test_an_explicit_title_is_flagged(title):
     assert is_explicit(title, PAGE_URL)
 
 
+def test_tokens_ignore_accents_case_and_invisible_characters():
+    assert tokens("Café\u200bNoir ÉTÉ") == ["cafenoir", "ete"]
+
+
+def test_tokens_split_non_latin_words():
+    assert tokens("Новости дня") == ["новости", "дня"]
+
+
+def test_the_hostname_is_not_a_feature():
+    assert features("Example", "https://pornsite.example/") == features("Example", "https://other.example/")
+
+
+@pytest.mark.parametrize("word", ["teen", "about", "gay", "2024", "december"])
+def test_an_excluded_word_does_not_change_the_score(word):
+    assert features(f"{EXPLICIT_TITLE} {word}", PAGE_URL) == features(EXPLICIT_TITLE, PAGE_URL)
+
+
 @pytest.mark.parametrize(
     "title, url",
     [
@@ -49,6 +70,9 @@ def test_an_explicit_title_is_flagged(title):
         ("Ford Escort - Wikipedia", "https://en.wikipedia.org/wiki/Ford_Escort"),
         ("Sex Pistols - Wikipedia", "https://en.wikipedia.org/wiki/Sex_Pistols"),
         ("UK porn age verification rules come into force", "https://www.bbc.co.uk/news/technology-123"),
+        ("Hot yoga videos", PAGE_URL),
+        ("Gay pride videos", PAGE_URL),
+        ("Tanzania safari videos", PAGE_URL),
     ],
 )
 def test_a_benign_page_near_the_topic_is_not_flagged(title, url):
@@ -81,3 +105,13 @@ def test_indexing_drops_a_flagged_submission_but_keeps_the_stored_copy(no_blackl
 
     titles = {document.title for document in stored_documents(index_path) if document.url == PAGE_URL}
     assert titles == {stored.title}
+
+
+def test_super_search_results_drop_an_explicit_page(index_path):
+    benign = Document("Python videos", "https://example.com/python", "")
+    explicit = Document(EXPLICIT_TITLE, PAGE_URL, "")
+
+    added = index_results_against_query([benign, explicit], "videos", index_path)
+
+    assert added == 1
+    assert {document.url for document in stored_documents(index_path)} == {benign.url}

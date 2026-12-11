@@ -154,8 +154,12 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     The count is computed in the read pass, before the server stores anything, so a candidate
     later dropped by URL/title dedup or by the full-page trim is still counted;
     the figure is therefore a slight upper bound on what is persisted.
+
+    Explicit pages are dropped here rather than by the caller: Super Search reaches the index
+    only through this, with pages it crawled itself as well as those its sources returned.
     """
     tokens = tokenize(query)
+    documents = [document for document in documents if not is_explicit(document.title, document.url)]
     if not tokens or not documents:
         return set()
 
