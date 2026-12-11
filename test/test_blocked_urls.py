@@ -134,6 +134,14 @@ def test_a_blocked_url_is_found_without_blocking_its_domain(snapshot_blacklist):
 
 
 @pytest.mark.django_db
+def test_an_overridden_block_is_not_enforced(snapshot_blacklist):
+    BlockedUrl.objects.create(url=PAGE_URL, reason="classifier was wrong", overridden=True)
+    snapshot_blacklist()
+
+    assert blacklist_snapshot.get_snapshot_blacklist().filter_blocked_urls([PAGE_URL]) == set()
+
+
+@pytest.mark.django_db
 def test_every_spelling_of_a_blocked_commons_file_is_found(snapshot_blacklist):
     BlockedUrl.objects.create(url=FILE_URL, reason="abuse")
     snapshot_blacklist()
