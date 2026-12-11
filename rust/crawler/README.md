@@ -19,14 +19,11 @@ Optional:
 - `MWMBL_DEVICE_NAME` - the name this crawler shows as in your device list. Left unset or
   empty, a random one is generated and kept in the data directory. The machine's hostname is
   never used, since hostnames routinely carry their owner's name.
-- `CRAWL_MAX_TASKS` (default 64) - pages fetched at once.
-- `CRAWL_THREADS` (default 32) - threads running the crawl.
-- `BLOCKING_THREADS` (default 8) - threads parsing pages.
-- `INDEX_THREADS` (default 2) - threads reading and writing the local index, each owning a
-  share of its pages.
-- `SUBMIT_MAX_TASKS` (default 16) - batches of results submitted at once.
-- `CRAWL_DELAY_SECONDS` (default 0) - seconds between starting one fetch and the next, with
-  10% random fuzz.
+- `CRAWL_MAX_TASKS` (default 24) - pages fetched at once.
+- `CRAWL_THREADS` (default 8) - threads running the crawl.
+- `BLOCKING_THREADS` (default 4) - threads parsing pages.
+- `SUBMIT_MAX_TASKS` (default 4) - batches of results submitted at once.
+- `CRAWL_DELAY_SECONDS` (default 0.033) - seconds between starting one fetch and the next.
 
 Data lives in `~/.mwmbl`: the local index (`crawl-index.tinysearch`, about 400MB), the bloom
 filter of URLs seen and domain links (`crawl-bloom`) and the device name.
