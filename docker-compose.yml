@@ -17,16 +17,18 @@ services:
       # REQUIRED: Contact info for website administrators
       - MWMBL_CONTACT_INFO=${MWMBL_CONTACT_INFO}
 
-      # See `mwmbl-crawl --help`. Each has the crawler's own default.
+      # See `mwmbl-crawl --help`. Passed on only when set, so that an unset one takes the
+      # crawler's own default: auto-update pulls a new image but not this file.
       # Threads running the crawl.
-      - CRAWL_THREADS=${CRAWL_THREADS:-8}
+      - CRAWL_THREADS
       # Threads parsing pages.
-      - BLOCKING_THREADS=${BLOCKING_THREADS:-4}
+      - BLOCKING_THREADS
       # Pages fetched at once.
-      - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-24}
+      - CRAWL_MAX_TASKS
       # Batches of results submitted at once.
-      - SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
-      - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.033}
+      - SUBMIT_MAX_TASKS
+      # Seconds between starting one fetch and the next.
+      - CRAWL_DELAY_SECONDS
       # Empty: a random name is generated and kept in the data volume. Set it to name your crawler.
       - MWMBL_DEVICE_NAME=${MWMBL_DEVICE_NAME:-}
     volumes:

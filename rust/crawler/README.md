@@ -25,8 +25,8 @@ Optional:
 - `SUBMIT_MAX_TASKS` (default 4) - batches of results submitted at once.
 - `CRAWL_DELAY_SECONDS` (default 0.033) - seconds between starting one fetch and the next.
 
-Data lives in `~/.mwmbl`: the local index (`crawl-index.tinysearch`, about 400MB), the bloom
-filter of URLs seen and domain links (`crawl-bloom`) and the device name.
+Data lives in `~/.mwmbl`: the bloom filter of URLs seen and domain links (`crawl-bloom`) and
+the device name.
 
 ## Politeness
 
