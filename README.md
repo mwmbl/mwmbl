@@ -156,6 +156,17 @@ author (email address is in the git commit history).
 Development
 ===========
 
+### AI Usage Guidelines
+
+**Code:** We welcome code that is entirely hand-written, entirely AI-written, and everything in-between. Note that
+all code, **regardless of source**, must be high-quality, human-reviewed, and thoroughly tested -- both
+in-browser manual tests and writing unit tests (as applicable).
+
+**Communications:** We ask that all communications -- documentation, pull requests, issues, etc. -- are 
+**written by humans.** AI chatbots tend to provide dense information with too much data.
+
+**Human-Sized:** Keep all PRs around ~500 lines of code max if possible. This makes it easier to review and get it merged.
+
 ### Local Testing
 
 For trying out the service locally see the section in the Mwmbl [book](https://book.mwmbl.org/page/developers/).

@@ -84,14 +84,13 @@ Don't add further end-to-end NDCG runs that grade newly surfaced pages with Haik
 
 ## Pull requests
 
-Create a pull request for each production code change.
+Ask the human user to open the actual pull request. 
 
-Keep them small: at most 500 added lines, tests included. Say what changed, why,
-and how it was verified. Reference the issue with `Part of #<N>`, or `Closes #<N>` when
-it finishes the issue.
+If they insist, create a pull request for each production code change. Keep them small: at most 500 added lines, tests included. Say what changed, why, and how it was verified. Reference the issue with `Part of #<N>`, or `Closes #<N>` when it finishes the issue. Be very susccint; nobody wants to read a text wall.
 
-Use subagents to review each pull request with a standard code review, and where
-appropriate:
+Regardless of who opens the PR:
+
+Use subagents to review the code with a standard code review, and where appropriate:
  - Security review
  - Trust and safety review
    - Does this change allow bad actors to negatively influence search results?
@@ -100,5 +99,7 @@ appropriate:
    - Is it consistent with our values?
  - Rust style review (Rust code only): is the style spec in rust/AGENTS.md respected?
  
-Fix and push changes for any issues that can be fixed straightforwardly, and
+Remind the human user that pull requests should be small (under 500 lines) and straight-forward, include tests, etc. Notify them if they forget or make any mistakes.
+
+Fix and push changes for any issues that can be fixed straightforwardly, notify the user of such changes, and
 raise other issues with the user.
