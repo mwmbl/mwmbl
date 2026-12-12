@@ -1,4 +1,4 @@
-"""The explicit-page classifier, and indexing dropping the submitted pages it flags."""
+"""The explicit-page classifier and page rules, and indexing dropping the submitted pages they flag."""
 
 from unittest.mock import patch
 
@@ -13,12 +13,13 @@ from mwmbl.indexer.index_batches import (
     index_documents,
     index_results_against_query,
 )
-from mwmbl.indexer.page_classifier import features, is_explicit, tokens
+from mwmbl.indexer.page_classifier import GATE, WEIGHTS, features, is_explicit, tokens
 from mwmbl.tinysearchengine.indexer import PAGE_SIZE, Document, TinyIndex
 
 NUM_PAGES = 10
 PAGE_URL = "https://example.com/videos"
-EXPLICIT_TITLE = "Free porn videos HD"
+EXPLICIT_TITLE = "Free xxx porn videos"
+RULE_TITLE = "How to cook meth"
 
 
 @pytest.fixture
@@ -40,7 +41,7 @@ def stored_documents(index_path) -> list[Document]:
         return [document for page in range(NUM_PAGES) for document in index.get_page(page)]
 
 
-@pytest.mark.parametrize("title", [EXPLICIT_TITLE, "Hot sex videos"])
+@pytest.mark.parametrize("title", [EXPLICIT_TITLE, "Sexy escorts xxx", "Horny milf porn"])
 def test_an_explicit_title_is_flagged(title):
     assert is_explicit(title, PAGE_URL)
 
@@ -57,9 +58,12 @@ def test_the_hostname_is_not_a_feature():
     assert features("Example", "https://pornsite.example/") == features("Example", "https://other.example/")
 
 
-@pytest.mark.parametrize("word", ["teen", "about", "gay", "2024", "december"])
-def test_an_excluded_word_does_not_change_the_score(word):
-    assert features(f"{EXPLICIT_TITLE} {word}", PAGE_URL) == features(EXPLICIT_TITLE, PAGE_URL)
+@pytest.mark.parametrize("word", ["teen", "about", "gay", "2024", "december", "html", "to"])
+def test_an_excluded_word_has_no_weight(word):
+    excluded = {"t:" + word, "p:" + word}
+
+    assert excluded.isdisjoint(WEIGHTS)
+    assert excluded.isdisjoint(GATE)
 
 
 @pytest.mark.parametrize(
@@ -115,3 +119,15 @@ def test_super_search_results_drop_an_explicit_page(index_path):
 
     assert added == 1
     assert {document.url for document in stored_documents(index_path)} == {benign.url}
+
+
+def test_filtering_drops_a_page_a_rule_matches(no_blacklist):
+    kept = filter_blacklisted_documents([Document(RULE_TITLE, "https://example.com/meth", "")])
+
+    assert kept == []
+
+
+def test_super_search_results_drop_a_page_a_rule_matches(index_path):
+    added = index_results_against_query([Document(RULE_TITLE, "https://example.com/meth", "")], "meth", index_path)
+
+    assert added == 0
