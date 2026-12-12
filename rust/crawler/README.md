@@ -1,9 +1,8 @@
 # Mwmbl crawler
 
-The crawler volunteers run to build Mwmbl's index. It crawls the web, keeps a local index of
-what it finds, and submits the results worth having to the Mwmbl API, which merges them into
-the main index. Run it with the `docker-compose.yml` at the root of the repository; the image
-is `mwmbl/crawler:stable` and is built by `Dockerfile.crawler`.
+The crawler volunteers run to build Mwmbl's index. It crawls the web and submits what it finds
+straight into the main index via the Mwmbl API. Run it with the `docker-compose.yml` at the
+root of the repository; the image is `mwmbl/crawler:stable` and is built by `Dockerfile.crawler`.
 
 ## Configuration
 
@@ -15,21 +14,21 @@ Required:
   User-Agent of every fetch so they can reach you if the crawler causes them trouble.
 
 Optional:
-- `MWMBL_REMOTE_SERVER` (default `https://api.mwmbl.org`) - the API to submit to.
+- `MWMBL_REMOTE_SERVER` (default `https://api.mwmbl.org`) - the API to submit to and to read
+  curated domains from.
 - `MWMBL_DEVICE_NAME` - the name this crawler shows as in your device list. Left unset or
   empty, a random one is generated and kept in the data directory. The machine's hostname is
   never used, since hostnames routinely carry their owner's name.
-- `CRAWL_MAX_TASKS` (default 64) - pages fetched at once.
-- `CRAWL_THREADS` (default 32) - threads running the crawl.
-- `BLOCKING_THREADS` (default 8) - threads parsing pages.
-- `INDEX_THREADS` (default 2) - threads reading and writing the local index, each owning a
-  share of its pages.
-- `SUBMIT_MAX_TASKS` (default 16) - batches of results submitted at once.
-- `CRAWL_DELAY_SECONDS` (default 0) - seconds between starting one fetch and the next, with
-  10% random fuzz.
+- `CRAWL_MAX_TASKS` (default 16) - pages fetched at once.
+- `CRAWL_THREADS` (default 8) - threads of the async runtime doing network work.
+- `BLOCKING_THREADS` (default 4) - threads parsing downloaded pages.
+- `SUBMIT_MAX_TASKS` (default 4) - batches of results uploading at once.
+- `CRAWL_DELAY_SECONDS` (default 0.05) - minimum seconds between starting one fetch and the
+  next, across all sites.
 
-Data lives in `~/.mwmbl`: the local index (`crawl-index.tinysearch`, about 400MB), the bloom
-filter of URLs seen and domain links (`crawl-bloom`) and the device name.
+Data lives in `~/.mwmbl`: the bloom filter of URLs seen and domain links (`crawl-bloom-v2`,
+hundreds of megabytes), the device name and a health file touched on every submitted batch.
+There is no local index; crawled pages go straight to the main index (see "What it submits").
 
 ## Politeness
 
@@ -54,11 +53,13 @@ checked is the one connected to. The API in `MWMBL_REMOTE_SERVER` is exempt. The
 
 ## What it submits
 
-Every 100 pages crawled, the crawler indexes them locally, and for the 100 terms with the most
-new documents it submits what its index holds for each term that is not already from the main
-index (`POST /api/v1/crawler/results`). The server answers with the main index's results for
-those terms, which the crawler merges into its own index, marked as synced, so they are not
-submitted back.
+Crawled pages queue up and go out `SUBMIT_BATCH_SIZE` (50) at a time, submitted straight into the
+main index (`POST /api/v1/crawler/results`); there is nothing to sync back, since the crawler
+keeps no local index. Up to `SUBMIT_MAX_TASKS` batches upload at once, and the queue holds the
+newest 2,000 pages, dropping the oldest, if uploads fall behind.
+
+A 426 response means the server requires a newer crawler; submission pauses for an hour so an
+updater (the Compose timer in `deploy/crawler/`) has time to replace it before the next attempt.
 
 The request and response formats are pinned in `fixtures/`, which both the crawler's tests and
 the server's (`test/test_rust_crawler_contract.py`) check.
@@ -72,6 +73,10 @@ make rust-core   # fmt, clippy and the tests of this crate and mwmbl_core
 The tests crawl a local HTTP server only. `.github/workflows/crawler-smoke.yml` builds the
 image and runs it against the live web and a stand-in API until it has submitted and synced a
 batch.
+
+To find the `CRAWL_MAX_TASKS`, `CRAWL_THREADS` and `BLOCKING_THREADS` that crawl fastest on a
+given machine, see `make optimize` (`mwmbl/crawler/benchmark.py`), documented for volunteers in
+the [book](https://book.mwmbl.org/page/community/#tuning-speed).
 
 ## Releases
 
