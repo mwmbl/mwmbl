@@ -287,6 +287,24 @@ class CrawlerErrorReport(Schema):
     device_name: str = Field(max_length=MAX_ERROR_TAG_LENGTH, example="crawler-3f7a1c9e")
 
 
+# Far more than a crawler can drop between two reports, and bounded so a client cannot push a
+# day's counter past what Redis can hold.
+MAX_DROPPED_PER_REPORT = 1_000_000
+
+
+class QueueOverflowReport(Schema):
+    """Crawled pages a crawler threw away because its queue of pages to submit was full."""
+
+    device_name: str = Field(max_length=MAX_ERROR_TAG_LENGTH, example="crawler-3f7a1c9e")
+    crawler_version: str = Field(max_length=MAX_ERROR_TAG_LENGTH, example="2.0.13")
+    dropped: int = Field(
+        description="Pages dropped since the crawler's previous report.",
+        ge=1,
+        le=MAX_DROPPED_PER_REPORT,
+        example=120,
+    )
+
+
 class StatusResponse(Schema):
     status: str = Field(example="ok")
 

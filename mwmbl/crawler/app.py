@@ -14,6 +14,7 @@ from ninja import NinjaAPI, Query, Router, Schema
 from ninja.errors import HttpError
 from redis import Redis
 
+from mwmbl import traffic
 from mwmbl.crawler import worst_agreements
 from mwmbl.crawler.agreement import record_agreements
 from mwmbl.crawler.batch import (
@@ -23,6 +24,7 @@ from mwmbl.crawler.batch import (
     Error,
     HashedDataset,
     PostResultsResponse,
+    QueueOverflowReport,
     Results,
     StatusResponse,
 )
@@ -33,6 +35,7 @@ from mwmbl.crawler.bucket import (
     submitted_documents,
     upload_object,
 )
+from mwmbl.crawler.queue_overflow import record_queue_overflow
 from mwmbl.crawler.stats import MwmblStats, StatsManager
 from mwmbl.crawler.version import parse_release_version
 from mwmbl.crawler_errors import record_crawler_error
@@ -353,6 +356,31 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         logger.info("Crawler error from user %s (%s): %s", api_key.user.id, report.context, report.exception_type)
         sentry_sdk.capture_event(_crawler_error_event(report, api_key.user.id))
         record_crawler_error(api_key.user, report)
+        return {"status": "ok"}
+
+    @r.post(
+        "/queue-overflow",
+        response={200: StatusResponse, 401: Error},
+        summary="Report pages dropped from a full submission queue",
+        description=(
+            "Report crawled pages a crawler dropped because its queue of pages waiting to be "
+            "submitted was full. Many crawlers dropping pages at once means the server is not "
+            "taking submissions as fast as they are crawled; the counts are shown to admins. "
+            "Requires a crawl-scoped API key in the `X-API-Key` request header."
+        ),
+    )
+    def post_queue_overflow(request, report: QueueOverflowReport):
+        api_key = _get_crawl_api_key(request.headers.get("X-API-Key", ""))
+        if api_key is None:
+            return 401, {"message": INVALID_CRAWL_KEY_MESSAGE}
+
+        logger.info(
+            "Crawler %s of user %s dropped %d pages from a full submission queue",
+            report.device_name,
+            api_key.user.id,
+            report.dropped,
+        )
+        record_queue_overflow(traffic.get_redis(), utc_today(), api_key.user.id, report.device_name, report.dropped)
         return {"status": "ok"}
 
     @r.post(

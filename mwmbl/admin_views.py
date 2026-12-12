@@ -1,5 +1,5 @@
 """Admin-only status pages: the blacklist filtering state in Redis, the weekly index count,
-the search traffic counters, and paying users.
+the search traffic counters, paying users, and crawlers dropping pages from a full queue.
 
 Blacklist status: retrieval filtering, the snapshot refresh and the index purge are three
 processes talking to each other through Redis keys, and none of that state is reachable
@@ -35,7 +35,7 @@ from django.shortcuts import render
 from redis import RedisError
 
 from mwmbl import count_urls, pricing, provider_usage, quota, search_callers, search_setup, traffic
-from mwmbl.crawler import worst_agreements
+from mwmbl.crawler import queue_overflow, worst_agreements
 from mwmbl.crawler.stats import BLACKLISTED_REMOVED_COUNT_KEY
 from mwmbl.curated_domains import get_curated_domains
 from mwmbl.indexer import blacklist_snapshot, purge_queue
@@ -720,3 +720,63 @@ def worst_agreements_view(request):
     ]
     context["empty"] = not any(role["buckets"] for role in context["roles"])
     return render(request, "admin/worst_agreements.html", context)
+
+
+QUEUE_OVERFLOW_MAX_DAYS = queue_overflow.EXPIRE_SECONDS // SECONDS_PER_DAY
+QUEUE_OVERFLOW_DEFAULT_DAYS = 30
+QUEUE_OVERFLOW_WINDOW_CHOICES = [7, QUEUE_OVERFLOW_DEFAULT_DAYS, QUEUE_OVERFLOW_MAX_DAYS]
+QUEUE_OVERFLOW_TOP_USERS = 20
+
+
+def _queue_overflow_days(request: HttpRequest) -> list[date]:
+    """The days to report on, oldest first, so the chart reads left to right."""
+    try:
+        requested = int(request.GET.get("days", QUEUE_OVERFLOW_DEFAULT_DAYS))
+    except ValueError:
+        requested = QUEUE_OVERFLOW_DEFAULT_DAYS
+    count = min(max(requested, 1), QUEUE_OVERFLOW_MAX_DAYS)
+    today = utc_today()
+    return [today - timedelta(days=offset) for offset in reversed(range(count))]
+
+
+@staff_member_required
+def crawler_queue_overflow_view(request):
+    days = _queue_overflow_days(request)
+    context = {
+        "title": "Crawler queue overflow",
+        "days": days,
+        "window_choices": QUEUE_OVERFLOW_WINDOW_CHOICES,
+        "chart_height_px": CHART_HEIGHT_PX,
+    }
+
+    try:
+        overflow = queue_overflow.read_queue_overflow(traffic.get_redis(), days)
+    except RedisError as e:
+        logger.exception("Could not read crawler queue overflow from Redis")
+        context["redis_error"] = str(e)
+        return render(request, "admin/crawler_queue_overflow.html", context)
+
+    rows = [
+        {
+            "day": day,
+            "users": len(overflow[day]["dropped_by_user"]),
+            "devices": overflow[day]["devices"],
+            "dropped": sum(overflow[day]["dropped_by_user"].values()),
+        }
+        for day in days
+    ]
+    most_users = max(row["users"] for row in rows)
+    for row in rows:
+        row["height_px"] = round(row["users"] / most_users * CHART_HEIGHT_PX) if most_users else 0
+
+    dropped_by_user = queue_overflow.dropped_by_user_over(overflow)
+    top_user_ids = sorted(dropped_by_user, key=dropped_by_user.get, reverse=True)[:QUEUE_OVERFLOW_TOP_USERS]
+    usernames = dict(MwmblUser.objects.filter(id__in=top_user_ids).values_list("id", "username"))
+    context["chart"] = {"bars": rows, "most_users": most_users}
+    # Newest first, the way the other status pages list their days.
+    context["by_day"] = list(reversed(rows))
+    context["top_users"] = [
+        {"user_id": user_id, "username": usernames.get(user_id), "dropped": dropped_by_user[user_id]}
+        for user_id in top_user_ids
+    ]
+    return render(request, "admin/crawler_queue_overflow.html", context)
