@@ -241,8 +241,14 @@ class Benchmark:
                 return Result(settings, error="FAILED: crawled no pages; check the crawler's logs")
             return Result(settings, pages / (window_end - window_start).total_seconds() * 60)
         except (RuntimeError, subprocess.CalledProcessError, OSError) as error:
-            # One configuration failing must not cost the results of the rest.
-            return Result(settings, error=f"FAILED: {type(error).__name__}: {error}")
+            # One configuration failing must not cost the results of the rest. str(error) omits
+            # stderr for a CalledProcessError, which is exactly where docker says what went wrong.
+            detail = (
+                error.stderr.strip()
+                if isinstance(error, subprocess.CalledProcessError) and error.stderr
+                else str(error)
+            )
+            return Result(settings, error=f"FAILED: {type(error).__name__}: {detail}")
         finally:
             self.crawler.stop()
 

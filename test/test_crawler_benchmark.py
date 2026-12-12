@@ -270,6 +270,19 @@ def test_a_crawler_that_fails_to_start_is_reported_as_failed_and_the_sweep_conti
     assert any(result.pages_per_minute for result in results[1:])
 
 
+def test_a_called_process_error_reports_docker_s_stderr_not_just_its_exit_code():
+    # str(CalledProcessError) is just "Command '...' returned non-zero exit status 1." - the
+    # actual reason docker gave is in .stderr, which is what a user needs to fix the failure.
+    crawler = fake_crawler(lambda settings: 600)
+    crawler.start.side_effect = subprocess.CalledProcessError(
+        1, ["docker", "compose", "up"], output="", stderr="Error: container name already in use\n"
+    )
+
+    benchmark, results = run_benchmark(crawler)
+
+    assert results[0].error == "FAILED: CalledProcessError: Error: container name already in use"
+
+
 def test_main_refuses_when_there_is_no_compose_file_here(tmp_path):
     with pytest.raises(SystemExit, match="There is no"):
         main(["--compose-file", str(tmp_path / "docker-compose.yml")])
