@@ -44,7 +44,7 @@ SODIR := .venv/lib/python3.11/site-packages/mwmbl_rank
 XGB_SO := mwmbl_rank/target/release/deps/libxgboost.so
 
 .PHONY: help install install-hooks create-index patch-xgboost migrate test test-file rust-core rust-rank rust-rank-fmt rust-rank-clippy coverage coverage-python coverage-rust \
-        coverage-quick run run-background run-index-server \
+        coverage-quick run run-background run-index-server optimize \
         check fix format format-check lint lint-fix typecheck typecheck-all locked
 
 help:
@@ -63,6 +63,8 @@ help:
 	@echo "  run            Start the Django development server"
 	@echo "  run-background Start the background task processor"
 	@echo "  run-index-server Start the index server on the dev index; run and run-background write through it"
+	@echo "  optimize       Find the best CRAWL_MAX_TASKS, CRAWL_THREADS and BLOCKING_THREADS for your Compose crawler"
+	@echo "                 (about 100 minutes). Extra flags: make optimize ARGS='--tasks 16,32,64 --duration 3m'"
 	@echo ""
 	@echo "  check          Run every check CI runs: locked, format-check, lint, typecheck"
 	@echo "  fix            Auto-fix what can be auto-fixed: format + lint --fix"
@@ -181,6 +183,12 @@ run-index-server:
 	mkdir -p /tmp/mwmbl-index-server
 	cargo run --release --manifest-path rust/index_server/Cargo.toml -- \
 		/tmp/mwmbl-index-server/index.sock devdata/index-v2.tinysearch 2
+
+# Stops your Compose crawler, tries settings on it for 7 minutes each, and starts it again as it was.
+# .env is read from beside docker-compose.yml, so there is nothing to export first.
+# The system python3 and not uv: the benchmark needs only the standard library, so nothing is built.
+optimize:
+	python3 mwmbl/crawler/benchmark.py $(ARGS)
 
 # ---------------------------------------------------------------------------
 # Checks
