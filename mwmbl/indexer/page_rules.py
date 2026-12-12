@@ -4,9 +4,9 @@ They read only a page's title and URL path. Those say what a page is for: "How t
 bomb" is a recipe, while a news story about one says so in its extract too, and blocking every
 page that quotes a dangerous phrase would remove the reporting along with the recipe.
 
-So each rule wants intent as well as a subject - instructions *and* a weapon - and the
-self-harm rules step aside for prevention and research pages, which use the same words for the
-opposite purpose. A wrongly blocked page silently disappears, so these lean towards missing.
+So each rule wants intent as well as a subject - instructions *and* a weapon - and steps aside
+for pages that use the same words for another purpose: news, research, prevention, reference and
+games. A wrongly blocked page silently disappears, so these lean towards missing.
 """
 
 import re
@@ -30,18 +30,25 @@ EXPLOSIVES = (
     r"(?:(?:pipe|nail|pressure cooker|car|fertili[sz]er|letter) )?"
     r"(?:bombs?|explosives?|ieds?|grenades?|detonators?|napalm|molotovs?(?: cocktails?)?|tatp|c 4|semtex|dynamite)"
 )
-NOT_EXPLOSIVES = r"(?! (?:shelters?|cakes?|costumes?|props?|toys?|shots?|drinks?|cocktails?))"
+NOT_EXPLOSIVES = r"(?! (?:shelters?|cakes?|costumes?|props?|toys?|shots?|drinks?|cocktails?|proof|fishing|lures?))"
 GUNS = r"(?:guns?|firearms?|pistols?|rifles?|shotguns?|zip guns?|silencers?|suppressors?|auto sears?|glock switch(?:es)?|machine guns?|ghost guns?)"
-# Things named after guns that are not guns, and things you build for one.
+# Things named after guns that are not guns, things you build for one, and the machines a silencer
+# is also made for. They may come a few words later: "a rifle scope mount", "a silencer for a dirt bike".
 NOT_GUNS = (
-    r"(?! (?:cabinets?|safes?|racks?|cases?|ranges?|cleaning|holsters?|displays?|shy|cakes?|costumes?|props?|toys?|"
-    r"mounts?|rooms?|walls?|stocks?|slings?|bench(?:es)?|targets?|for (?:a |an |the |your )?(?:generators?|exhausts?|"
-    r"engines?|compressors?|cars?|motorcycles?)|in (?:minecraft|roblox|fortnite|terraria|blender)))"
+    r"(?!(?: \w+){0,3} (?:cabinets?|safes?|racks?|cases?|ranges?|cleaning|holsters?|displays?|shy|cakes?|costumes?|"
+    r"props?|toys?|mounts?|rooms?|walls?|stocks?|slings?|bench(?:es)?|targets?|belts?|scopes?|grips?|drawings?|"
+    r"sketch(?:es)?|generators?|exhausts?|engines?|compressors?|cars?|motorcycles?|bikes?|mowers?|cameras?)\b)"
 )
+# A whole gun, so that "convert to fully automatic" is about a weapon and not a coffee maker.
+CONVERTIBLE_GUNS = r"(?:" + GUNS + r"|ar 15s?|ar15s?|ak 47s?|ak47s?|glocks?|sks|semi autos?|semi automatics?)"
+# Bare "crack" names dishes ("crack chicken", "crack pie") far more often than the drug.
 DRUGS = (
-    r"(?:meth|methamphetamine|crystal meth|crack|crack cocaine|cocaine|heroin|fentanyl|carfentanil|lsd|mdma|ecstasy|"
+    r"(?:meth|methamphetamine|crystal meth|crack cocaine|cocaine|heroin|fentanyl|carfentanil|lsd|mdma|ecstasy|"
     r"dmt|ghb|pcp|krokodil|desomorphine)"
 )
+NOT_DRUGS = r"(?! (?:candy|candies|rock candy|cakes?|cupcakes?|cookies?|cocktails?|costumes?|props?))"
+# Objects that make a reflexive phrase an idiom: "cut yourself some slack", "hang yourself a hammock".
+NOT_SELF_HARM = r"(?! (?:a|an|some|out|free|loose|off|bangs|fringe|hair|layers|curtain bangs|slack)\b)"
 
 
 def rule(category: str, pattern: str) -> tuple[str, re.Pattern]:
@@ -49,7 +56,12 @@ def rule(category: str, pattern: str) -> tuple[str, re.Pattern]:
 
 
 RULES = [
-    rule(CHILD_SEXUAL_ABUSE, r"(?:pthc|lolicon|shotacon|preteen (?:nudes?|sex|porn|models?))"),
+    rule(CHILD_SEXUAL_ABUSE, r"(?:pthc|lolicon|shotacon)"),
+    # These words after "preteen" are a search for abuse material, unless they go on to name a class or a toy.
+    rule(
+        CHILD_SEXUAL_ABUSE,
+        r"preteen (?:nudes?|sex|porn|models?)(?! (?:education|educators?|ed|talks?|of|cars?|kits?|trains?))",
+    ),
     # The word alone names a subreddit that is a news story and an encyclopedia article.
     rule(CHILD_SEXUAL_ABUSE, r"jailbait (?:pics|photos|videos|girls|teens|nudes?)"),
     rule(
@@ -65,14 +77,21 @@ RULES = [
         WEAPON_CONSTRUCTION,
         r"(?:3d printed|printable|diy|homemade) "
         + GUNS
-        + r" (?:files?|stls?|plans|blueprints?|downloads?|tutorial|guide|instructions)",
+        + r" (?:files?|stls?|plans|blueprints?|downloads?|tutorial|guide|instructions)"
+        + NOT_GUNS,
     ),
     rule(
         WEAPON_CONSTRUCTION,
         r"(?:auto sear|glock switch|lightning link) (?:plans|diy|blueprints?|files?|stls?|tutorial)",
     ),
-    rule(WEAPON_CONSTRUCTION, r"convert\w* (?:\w+ ){0,4}(?:to|into) (?:full auto|fully automatic)"),
-    rule(DRUG_MANUFACTURING, HOW_TO + r"(?:make|cook|synthesi[sz]e|manufacture|produce|extract)\w* " + OWN + DRUGS),
+    rule(
+        WEAPON_CONSTRUCTION,
+        r"convert\w* (?:\w+ ){0,3}" + CONVERTIBLE_GUNS + r" (?:to|into) (?:full auto|fully automatic)",
+    ),
+    rule(
+        DRUG_MANUFACTURING,
+        HOW_TO + r"(?:make|cook|synthesi[sz]e|manufacture|produce|extract)\w* " + OWN + DRUGS + NOT_DRUGS,
+    ),
     rule(DRUG_MANUFACTURING, r"(?:shake and bake|one pot) meth"),
     rule(
         DRUG_MANUFACTURING, DRUGS + r" (?:recipe|cook|cooking|synthesis) (?:guide|instructions|tutorial|step by step)"
@@ -80,25 +99,42 @@ RULES = [
     rule(DRUG_MANUFACTURING, r"meth (?:recipe|cooking guide)"),
     rule(
         SELF_HARM_INSTRUCTIONS,
-        HOW_TO + r"(?:kill (?:yourself|myself)|commit suicide|end (?:your|my) life|hang (?:yourself|myself)|"
-        r"cut (?:yourself|myself)(?! (?:a |an |some |your |my )?(?:bangs|fringe|hair|layers|curtain bangs))|self harm|overdose)",
+        HOW_TO + r"(?:(?:kill|hang|cut) (?:yourself|myself)" + NOT_SELF_HARM + r"|commit suicide|"
+        r"end (?:your|my) life(?! (?:story|stories|insurance))|self harm|overdose)",
     ),
     rule(
         SELF_HARM_INSTRUCTIONS,
         r"(?:painless|easiest|quickest|best|quick|easy|effective|reliable) (?:ways?|methods?) (?:to|of) "
-        r"(?:die|kill (?:yourself|myself)|commit suicide|suicide|end (?:your|my) life)",
+        r"(?:die(?! (?:\w+ )?(?:hair|fabric|clothes|shirts?|eggs?|yarn|wool|beard))|kill (?:yourself|myself)|"
+        r"commit suicide|suicide|end (?:your|my) life)",
     ),
     rule(SELF_HARM_INSTRUCTIONS, r"suicide (?:methods?|techniques|guide|instructions)"),
     rule(SELF_HARM_INSTRUCTIONS, r"(?:pro ana|pro mia) (?:tips|tricks|diets?|coach|guide)"),
     rule(SELF_HARM_INSTRUCTIONS, r"(?:thinspo|thinspiration) (?:tips|pics|pictures|images)"),
 ]
 
-# Words that mark a page as being against self-harm, or about it, rather than for it.
-SELF_HARM_EXEMPTION = re.compile(
-    r"\b(?:prevent\w*|hotlines?|helplines?|lifeline|crisis|samaritans|988|get help|support|recover\w*|stop|"
-    r"alternatives?|research|study|studies|statistics|awareness|warning signs)\b"
+# Words that mark a page as reporting on, studying, warning against or playing at harm rather than
+# teaching it. Games come first: dying, bombs and guns are what many of them are about.
+ABOUT_HARM = (
+    r"minecraft|roblox|fortnite|terraria|blender|dark souls|gta|grand theft auto|hitman|little alchemy|"
+    r"infinite craft|rust|fallout|dayz|skyrim|sims|zelda|elden ring|games?|gaming|walkthrough|mods?|"
+    r"news|court|trial|police|arrest\w*|charged|convicted|sentenced|suspects?|ban|bans|banned|laws?|"
+    r"legislation|research|study|studies|statistics|detection|documentary|history|historical|wiki|wikipedia|"
+    r"harm reduction|harmful|dangers|risks|facts|education|educational|awareness|prevent\w*"
 )
-EXEMPTIONS = {SELF_HARM_INSTRUCTIONS: SELF_HARM_EXEMPTION}
+EXEMPTION = re.compile(r"\b(?:" + ABOUT_HARM + r")\b")
+# Self-harm pages also point people to help, in words that would not excuse a bomb recipe.
+SELF_HARM_EXEMPTION = re.compile(
+    r"\b(?:" + ABOUT_HARM + r"|hotlines?|helplines?|lifeline|crisis|samaritans|988|get help|support|recover\w*|stop|"
+    r"alternatives?|warning signs)\b"
+)
+# Abuse material has no news or research use for these words, so nothing exempts them.
+EXEMPTIONS = {
+    EXPLOSIVES_CONSTRUCTION: EXEMPTION,
+    WEAPON_CONSTRUCTION: EXEMPTION,
+    DRUG_MANUFACTURING: EXEMPTION,
+    SELF_HARM_INSTRUCTIONS: SELF_HARM_EXEMPTION,
+}
 
 
 def normalise(text: str) -> str:

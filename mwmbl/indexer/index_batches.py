@@ -170,7 +170,8 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     only through this, with pages it crawled itself as well as those its sources returned.
     """
     tokens = tokenize(query)
-    documents = [document for document in documents if not is_harmful(document)]
+    # The guard comes first: is_harmful reads the title, and Super Search's results can lack one.
+    documents = [document for document in documents if document.url and document.title and not is_harmful(document)]
     if not tokens or not documents:
         return set()
 
@@ -185,8 +186,6 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     with TinyIndex(Document, index_path, "r") as indexer:
         existing_keys: dict[int, set[tuple]] = {}
         for doc in documents:
-            if not (doc.url and doc.title):
-                continue
             doc_tokens = _document_token_set(doc)
             # This path does not go through index_documents, so it cleans its own text.
             cleaned = cleaned_document(doc)
