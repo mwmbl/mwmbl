@@ -12,6 +12,8 @@ from mwmbl.crawler.batch import HashedBatch
 from mwmbl.indexer.blacklist_snapshot import get_snapshot_blacklist
 from mwmbl.indexer.index import prepare_url_for_tokenizing
 from mwmbl.indexer.index_client import IndexedDocuments, IndexedURLs, client_for
+from mwmbl.indexer.page_classifier import EXPLICIT_SEXUAL, is_explicit
+from mwmbl.indexer.page_rules import matching_rule_category
 from mwmbl.tinysearchengine.indexer import (
     Document,
     DocumentSource,
@@ -115,8 +117,24 @@ def filter_blacklisted_documents(documents: list[Document]) -> list[Document]:
         if document.url in blocked_urls:
             logger.info(f"Skipping indexing for blocked URL {document.url}")
             continue
+        if is_harmful(document):
+            continue
         kept.append(document)
     return kept
+
+
+def is_harmful(document: Document) -> bool:
+    """Whether the explicit-page classifier flags the document or a page rule matches it.
+
+    Only this submitted copy is dropped: a copy already in the index stays, and no BlockedUrl
+    is made. A crawler that sends a spoofed harmful title for someone else's URL can therefore
+    only keep its own submission out of the index.
+    """
+    explicit = is_explicit(document.title, document.url)
+    category = EXPLICIT_SEXUAL if explicit else matching_rule_category(document.title, document.url)
+    if category is not None:
+        logger.info(f"Skipping indexing for {category} page {document.url}")
+    return category is not None
 
 
 def index_pages(index_path: str, page_documents: dict[int, list[Document]]) -> Counter:
@@ -147,8 +165,12 @@ def index_new_results_against_query(documents: list[Document], query: str, index
     The count is computed in the read pass, before the server stores anything, so a candidate
     later dropped by URL/title dedup or by the full-page trim is still counted;
     the figure is therefore a slight upper bound on what is persisted.
+
+    Harmful pages are dropped here rather than by the caller: Super Search reaches the index
+    only through this, with pages it crawled itself as well as those its sources returned.
     """
     tokens = tokenize(query)
+    documents = [document for document in documents if not is_harmful(document)]
     if not tokens or not documents:
         return set()
 
