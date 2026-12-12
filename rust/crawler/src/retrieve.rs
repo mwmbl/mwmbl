@@ -352,7 +352,7 @@ fn sanitize(
         .clean_styles(true)
         .build();
 
-    let (article_html, article_excerpt, mut article_title) =
+    let (article_html, article_excerpt, article_title) =
         match Readability::new(html, Some(resolved_url.as_str()), Some(read_options)) {
             Ok(article) => match article.parse() {
                 Some(article) => {
@@ -391,6 +391,9 @@ fn sanitize(
             }
         };
 
+    let article_excerpt = strip_control_chars(&article_excerpt);
+    let mut article_title = strip_control_chars(&article_title);
+
     let new_links = extract_links_from_html(&article_html, &resolved_url);
     let extra_links = extract_links_from_html(html, &resolved_url);
 
@@ -407,10 +410,8 @@ fn sanitize(
     }
 
     if article_title.is_empty() {
-        article_title = Document::from(article_html)
-            .select_single("h1")
-            .text()
-            .to_string();
+        article_title =
+            strip_control_chars(&Document::from(article_html).select_single("h1").text());
     }
 
     // Note for the future: look into what we can get with markdown:
@@ -430,6 +431,15 @@ fn sanitize(
         extra_links,
         resolved_url,
     })
+}
+
+// The HTML parser decodes numeric character references such as `&#1;` into
+// control characters, which the server's own extraction strips.
+fn strip_control_chars(string: &str) -> String {
+    string
+        .chars()
+        .filter(|c| !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\r' | '\x7f'))
+        .collect()
 }
 
 fn trim_size(string: &str, size: usize) -> String {
@@ -494,7 +504,8 @@ mod tests {
     use mwmbl_core::blacklist_providers::StaticBlacklistProvider;
 
     use super::{
-        CrawlResult, crawl, extract_links_from_html, fetch, sanitize, select_links, trim_size,
+        CrawlResult, crawl, extract_links_from_html, fetch, sanitize, select_links,
+        strip_control_chars, trim_size,
     };
     use crate::{
         constants::{MAX_REDIRECTS, NUM_EXTRACT_CHARS, NUM_URLS_TAKENS},
@@ -588,6 +599,34 @@ mod tests {
             HashSet::from(["https://example.com/about", "https://elsewhere.example/nav"])
         );
         assert_eq!(content.url.as_str(), "https://example.com/docs/page");
+    }
+
+    #[test]
+    fn control_chars_are_stripped_but_whitespace_is_kept() {
+        assert_eq!(strip_control_chars("a\u{1}b\u{e}c\td\ne"), "abc\td\ne");
+    }
+
+    #[test]
+    fn numeric_references_to_control_chars_are_stripped_from_title_and_extract() {
+        let page = ARTICLE
+            .replace("<title>Rust ownership", "<title>Rust&#1; ownership")
+            .replace("How ownership", "&#1;How&#x0e; ownership");
+        let result = sanitize(&page, base(), StatusCode::OK, Utc::now(), base());
+        let CrawlResult::CrawlContent(content) = result else {
+            panic!("not crawled: {result:?}");
+        };
+        assert_eq!(content.title, "Rust ownership explained");
+        assert_eq!(content.extract, "How ownership and borrowing work in Rust.");
+    }
+
+    #[test]
+    fn an_excerpt_of_only_control_chars_is_not_content() {
+        let page = ARTICLE.replace("How ownership and borrowing work in Rust.", "&#1;&#2;");
+        let result = sanitize(&page, base(), StatusCode::OK, Utc::now(), base());
+        assert!(
+            matches!(result, CrawlResult::NoResponseTextError { .. }),
+            "{result:?}"
+        );
     }
 
     #[test]
