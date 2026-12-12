@@ -46,6 +46,7 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     to_submit: Arc<RwLock<VecDeque<SendResult>>>,
     submit_paused_until: Arc<RwLock<Option<Instant>>>,
     count: Arc<AtomicUsize>,
+    dropped_pages: Arc<AtomicUsize>,
     device_name: String,
 }
 
@@ -83,6 +84,33 @@ async fn post_results(
     Ok(Submission::Accepted)
 }
 
+/// Posts `results` with the pages dropped since the last accepted submission, and keeps
+/// the count for the next submission unless this one is accepted.
+///
+/// # Errors
+///
+/// Fails as `post_results` does.
+async fn post_results_with_dropped_pages(
+    client: &reqwest::Client,
+    remote_server: &str,
+    results: Vec<SendResult>,
+    device_name: &str,
+    dropped_pages: &AtomicUsize,
+) -> anyhow::Result<Submission> {
+    let dropped = dropped_pages.swap(0, Ordering::SeqCst);
+    let results = SendResults::new(
+        results,
+        Some(env!("CARGO_PKG_VERSION").to_owned()),
+        Some(device_name.to_owned()),
+        dropped,
+    );
+    let submission = post_results(client, remote_server, &results).await;
+    if !matches!(submission, Ok(Submission::Accepted)) {
+        dropped_pages.fetch_add(dropped, Ordering::SeqCst);
+    }
+    submission
+}
+
 impl Crawler {
     pub async fn new(params: CrawlerParams) -> anyhow::Result<Crawler> {
         let username = Arc::new(RwLock::new(None));
@@ -102,6 +130,7 @@ impl Crawler {
             params: Arc::new(params),
             domainlinkdb,
             count: Arc::new(AtomicUsize::new(0)),
+            dropped_pages: Arc::new(AtomicUsize::new(0)),
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
             device_name,
@@ -141,6 +170,8 @@ impl Crawler {
             let db = self.domainlinkdb.clone();
             let to_submit = self.to_submit.clone();
             let count = self.count.clone();
+            let dropped_pages = self.dropped_pages.clone();
+            let submit_paused_until = self.submit_paused_until.clone();
 
             spawn(async move {
                 let url = url_queue.get_url().await;
@@ -186,10 +217,18 @@ impl Crawler {
                         result.url.as_str(),
                     );
                     lock.push_back(result.to_send_result());
-                    if lock.len() > MAX_SUBMIT_QUEUE_SIZE {
+                    let dropped = lock.len() > MAX_SUBMIT_QUEUE_SIZE;
+                    if dropped {
                         lock.pop_front();
                     }
                     drop(lock);
+                    // Pages dropped while paused for an upgrade say nothing about whether the
+                    // server keeps up, so they aren't reported.
+                    let paused = (*submit_paused_until.read().await)
+                        .is_some_and(|until| until > Instant::now());
+                    if dropped && !paused {
+                        dropped_pages.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             });
             if let Some(delay_left) = delay.checked_sub(loop_start.elapsed()) {
@@ -264,12 +303,14 @@ impl Crawler {
         docs: Vec<SendResult>,
         client: Client,
     ) -> anyhow::Result<()> {
-        let results = SendResults::new(
+        let submission = post_results_with_dropped_pages(
+            &client,
+            &self.params.remote_server,
             docs,
-            Some(env!("CARGO_PKG_VERSION").to_owned()),
-            Some(self.device_name.clone()),
-        );
-        let submission = post_results(&client, &self.params.remote_server, &results).await?;
+            &self.device_name,
+            &self.dropped_pages,
+        )
+        .await?;
         if let Submission::UpgradeRequired(message) = submission {
             // Waiting gives an external updater (compose timer, systemd timer) time to
             // replace this crawler, where retrying every batch would hammer the server.
@@ -346,11 +387,56 @@ impl Crawler {
 
 #[cfg(test)]
 mod tests {
-    use super::{Crawler, Submission, post_results};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Crawler, Submission, post_results, post_results_with_dropped_pages};
     use crate::{
         batch::SendResults,
         test_support::{TestServer, client, text},
     };
+
+    async fn post_with_dropped_pages(
+        status: u16,
+        body: &str,
+        dropped_pages: &AtomicUsize,
+    ) -> anyhow::Result<Submission> {
+        let server = TestServer::start(vec![("/api/v1/crawler/results", text(status, body))]).await;
+        let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
+        post_results_with_dropped_pages(
+            &client(),
+            &remote_server,
+            Vec::new(),
+            "blue-heron",
+            dropped_pages,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_accepted_submission_reports_the_dropped_pages() {
+        let dropped_pages = AtomicUsize::new(7);
+
+        let submission =
+            post_with_dropped_pages(200, r#"{"status": "ok", "url": null}"#, &dropped_pages).await;
+
+        assert!(
+            matches!(submission, Ok(Submission::Accepted)),
+            "{submission:?}"
+        );
+
+        assert_eq!(dropped_pages.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_submission_keeps_the_dropped_pages_for_the_next() {
+        let dropped_pages = AtomicUsize::new(7);
+
+        let submission = post_with_dropped_pages(503, "unavailable", &dropped_pages).await;
+
+        assert!(submission.is_err(), "{submission:?}");
+
+        assert_eq!(dropped_pages.load(Ordering::SeqCst), 7);
+    }
 
     #[tokio::test]
     async fn an_upgrade_required_response_is_reported_with_the_servers_message() {
@@ -360,7 +446,7 @@ mod tests {
         )])
         .await;
         let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
-        let results = SendResults::new(Vec::new(), None, None);
+        let results = SendResults::new(Vec::new(), None, None, 0);
 
         let submission = post_results(&client(), &remote_server, &results)
             .await

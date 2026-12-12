@@ -1,0 +1,43 @@
+{% extends "admin/base_site.html" %}
+{% load humanize %}
+
+{% block title %}Dropped pages | {{ site_title|default:"Django site admin" }}{% endblock %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Home</a>
+    &rsaquo; Dropped pages
+  </div>
+{% endblock %}
+
+{% block content %}
+  <div id="content-main">
+    {% if redis_error %}
+      <div class="module">
+        <h2>Redis unreachable</h2>
+        <p>{{ redis_error }}</p>
+      </div>
+    {% else %}
+      <div class="module">
+        <h2>Pages dropped per day, last {{ kept_days }} days</h2>
+        <p>
+          A crawler drops its oldest crawled page once too many are waiting to be submitted.
+          One user's crawler doing that may have a slow connection; many on the same day mean
+          the server isn't taking submissions fast enough.
+        </p>
+        <table>
+          <thead><tr><th>Date (UTC)</th><th>Users dropping pages</th><th>Pages dropped</th></tr></thead>
+          <tbody>
+            {% for day in days %}
+              <tr>
+                <td>{{ day.day }}</td>
+                <td>{{ day.users|intcomma }}</td>
+                <td>{{ day.pages|intcomma }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

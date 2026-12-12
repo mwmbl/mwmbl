@@ -32,6 +32,7 @@ pub struct SendResults {
     crawler_version: Option<String>,
     device_name: Option<String>,
     include_new_items: bool,
+    dropped_pages: usize,
 }
 
 impl SendResults {
@@ -39,12 +40,14 @@ impl SendResults {
         results: Vec<SendResult>,
         crawler_version: Option<String>,
         device_name: Option<String>,
+        dropped_pages: usize,
     ) -> Self {
         Self {
             results,
             crawler_version,
             device_name,
             include_new_items: false,
+            dropped_pages,
         }
     }
 }
@@ -77,6 +80,7 @@ mod tests {
             )],
             Some("2.0.0".to_owned()),
             Some("blue-heron".to_owned()),
+            3,
         );
 
         let sent = serde_json::to_value(&results).unwrap();

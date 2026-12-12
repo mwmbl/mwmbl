@@ -14,7 +14,7 @@ from ninja import NinjaAPI, Query, Router, Schema
 from ninja.errors import HttpError
 from redis import Redis
 
-from mwmbl.crawler import worst_agreements
+from mwmbl.crawler import dropped_pages, worst_agreements
 from mwmbl.crawler.agreement import record_agreements
 from mwmbl.crawler.batch import (
     CrawlerErrorReport,
@@ -289,6 +289,10 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         worst_agreements.record_worst_agreements(
             worst_agreements.get_redis(), indexed.agreements, api_key.user.id, utc_today()
         )
+        if results.dropped_pages:
+            dropped_pages.record_dropped_pages(
+                dropped_pages.get_redis(), api_key.user.id, results.dropped_pages, utc_today()
+            )
 
         response: dict[str, Any] = {
             "status": "ok",

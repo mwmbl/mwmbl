@@ -24,6 +24,7 @@ from django.views.generic import RedirectView
 import mwmbl.crawler.app as crawler
 from mwmbl.admin_views import (
     blacklist_status_view,
+    dropped_pages_view,
     index_count_view,
     paying_users_view,
     provider_costs_view,
@@ -69,6 +70,7 @@ urlpatterns = [
     path("admin/provider-costs/", provider_costs_view, name="provider_costs"),
     path("admin/index-count/", index_count_view, name="index_count"),
     path("admin/worst-agreements/", worst_agreements_view, name="worst_agreements"),
+    path("admin/dropped-pages/", dropped_pages_view, name="dropped_pages"),
     path("admin/", admin.site.urls),
     path("accounts/", include("allauth.urls")),
     path("", index, name="index"),

@@ -191,6 +191,10 @@ class Result(Schema):
     )
 
 
+# Far above what a crawler drops between two submissions; it bounds what one can add to the counts.
+MAX_DROPPED_PAGES = 1_000_000_000
+
+
 class Results(Schema):
     """A set of search results submitted for indexing via the results API."""
 
@@ -224,6 +228,17 @@ class Results(Schema):
         default=False,
         description=("A boolean indicating if the server should return the updated items in the response "),
         example=False,
+    )
+    dropped_pages: int = Field(
+        default=0,
+        ge=0,
+        le=MAX_DROPPED_PAGES,
+        description=(
+            "Crawled pages the crawler dropped since its last accepted submission because too many "
+            "were waiting to be submitted. Counted for the admins, to see whether crawlers are "
+            "outrunning the server."
+        ),
+        example=0,
     )
 
 
