@@ -241,3 +241,6 @@ dump.rdb
 
 # Crawler benchmarks
 benchmark-*.csv
+
+# Training data for the page classifier (scripts/train_page_classifier.py)
+devdata/page_classifier/

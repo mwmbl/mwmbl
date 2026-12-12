@@ -170,6 +170,14 @@ def test_index_results_against_query_cleans_text_that_cannot_be_stored(index_pat
     assert [d.title for d in stored] == ["Rust "]
 
 
+def test_index_results_against_query_skips_an_untitled_document_and_keeps_the_rest(index_path):
+    """The harmful-page check reads the title, so an untitled result must be skipped before it."""
+    untitled = Document(title=None, url="https://example.com/untitled", extract="rust")
+    titled = Document(title="Rust", url="https://example.com/rust", extract="rust")
+
+    assert index_results_against_query([untitled, titled], "rust", index_path) == 1
+
+
 def test_index_widget_documents_files_them_under_their_key():
     with TemporaryDirectory() as temp_dir:
         index_path = str(Path(temp_dir) / "index.tinysearch")
