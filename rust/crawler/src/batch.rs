@@ -1,4 +1,4 @@
-use mwmbl_core::indexer::{Document, DocumentState};
+use mwmbl_core::indexer::DocumentState;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -31,7 +31,7 @@ pub struct SendResults {
     results: Vec<SendResult>,
     crawler_version: Option<String>,
     device_name: Option<String>,
-    include_new_items: Option<bool>,
+    include_new_items: bool,
 }
 
 impl SendResults {
@@ -39,13 +39,12 @@ impl SendResults {
         results: Vec<SendResult>,
         crawler_version: Option<String>,
         device_name: Option<String>,
-        include_new_items: Option<bool>,
     ) -> Self {
         Self {
             results,
             crawler_version,
             device_name,
-            include_new_items,
+            include_new_items: false,
         }
     }
 }
@@ -54,17 +53,13 @@ impl SendResults {
 pub struct PostResultsResponse {
     status: String,
     url: Option<String>,
-    new_items: Option<Vec<Document>>,
 }
 
 #[cfg(test)]
 mod tests {
-    use mwmbl_core::indexer::DocumentState;
     use serde_json::Value;
 
-    use crate::batch::PostResultsResponse;
-
-    use super::{SendResult, SendResults};
+    use super::{PostResultsResponse, SendResult, SendResults};
 
     // The server's side of these is test/test_rust_crawler_contract.py, which checks the
     // same files against the API's schemas.
@@ -82,7 +77,6 @@ mod tests {
             )],
             Some("2.0.0".to_owned()),
             Some("blue-heron".to_owned()),
-            Some(true),
         );
 
         let sent = serde_json::to_value(&results).unwrap();
@@ -91,11 +85,9 @@ mod tests {
     }
 
     #[test]
-    fn the_server_response_is_read_with_its_curated_states() {
+    fn the_server_response_is_read() {
         let response: PostResultsResponse = serde_json::from_str(RESPONSE).unwrap();
-        let new_items = response.new_items.unwrap();
-        assert_eq!(new_items.len(), 1);
-        assert_eq!(new_items[0].state(), Some(&DocumentState::OrganicApproved));
-        assert_eq!(new_items[0].user_ids(), Some(&vec![3, 5]));
+        assert_eq!(response.status, "ok");
+        assert_eq!(response.url, None);
     }
 }
