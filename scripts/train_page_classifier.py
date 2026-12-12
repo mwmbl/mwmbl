@@ -60,14 +60,27 @@ schoolgirl schoolgirls loli lolita preteen jailbait babysitter little tiny petit
 # An adult site's legal and account pages read like everyone else's.
 BOILERPLATE_TERMS = """terms privacy policy dmca contact login signin register signup join members faq about cookie
 cookies support help tos legal imprint impressum abuse removal account password conditions disclaimer kontakt contacto
-contatti contacts datenschutz agb mentions legales redirect""".split()
+contatti contacts datenschutz agb mentions legales redirect compliance statement authorize""".split()
 # Who someone is says nothing about whether a page is explicit, and must not count as evidence.
 IDENTITY_TERMS = """gay gays lesbian lesbians bisexual bi trans transgender transsexual queer lgbt lgbtq lgbtqia
-homosexual homosexuals shemale tranny ladyboy""".split()
+homosexual homosexuals shemale tranny ladyboy asian chinese japanese indian hindi arab african black white ebony
+latina latino ghetto interracial deutschland""".split()
 # Dates say when a page was fetched or posted, and a URL's template how it is served, not what it shows.
 NEUTRAL_TERMS = """january february march april may june july august september october november december html htm php
-asp aspx jsp category tag tags page index""".split()
-EXCLUDED_WORDS = set(MINOR_TERMS + BOILERPLATE_TERMS + IDENTITY_TERMS + NEUTRAL_TERMS)
+asp aspx jsp category tag tags page index list""".split()
+# Articles, pronouns and prepositions say which language a page is in. Adult sites are a larger share of the training
+# pages in French, German or Vietnamese than in English, so these would make a page's language count as explicit. A
+# corpus-derived list doesn't find them: other languages are too rare among the negatives for any of their words to be
+# common there.
+STOPWORDS = """the and for with you your this that these those his her him she they them their our are was were has
+have had not but from what who how all any its off over into about than then when which also can will get gets got
+getting les des une avec pour par sur dans est sont aux qui que mon son ses moi toi lui elle nous vous pas plus chez
+sans der die das den dem und von aus mit auf fur ein eine einen einem einer ist sind bei nach zum zur vom uber wie ich
+sie wir ihr ihre sein seine mein meine nicht auch oder aber los las con por para del una uno que como mas sus pero sin
+com uma dos das nas nos seu sua per della delle dei degli gli che sono nel nella alla het een met van voor niet ook
+maar bij naar uit zijn для как что это или при без все его она они мне anh cua cac nhung voi cho khong duoc mot trong
+yang dan dengan untuk dari ini itu bir ile icin""".split()
+EXCLUDED_WORDS = set(MINOR_TERMS + BOILERPLATE_TERMS + IDENTITY_TERMS + NEUTRAL_TERMS + STOPWORDS)
 # Shorter words are mostly other languages' articles and prepositions, which would mark a page's language as explicit.
 MIN_WORD_LENGTH = 3
 
