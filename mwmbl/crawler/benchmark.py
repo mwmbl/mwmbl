@@ -128,7 +128,8 @@ class ComposeCrawler:
 
     def validate(self) -> None:
         config = json.loads(self._run("config", "--format", "json", COMPOSE_SERVICE))
-        self.environment = config["services"][COMPOSE_SERVICE].get("environment", {})
+        service = config["services"][COMPOSE_SERVICE]
+        self.environment = service.get("environment", {})
         unset = [
             name
             for name in ("MWMBL_API_KEY", "MWMBL_CONTACT_INFO")
@@ -136,6 +137,13 @@ class ComposeCrawler:
         ]
         if unset:
             raise SystemExit(f"Set {', '.join(unset)} in your environment or .env before benchmarking the crawler.")
+        image = service["image"]
+        # The benchmark only ever reuses an image already here: it runs with --pull never and
+        # --no-build, so a missing one would otherwise fail identically on every single run of
+        # the sweep rather than once, with a message that says nothing about the image at all.
+        if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode != 0:
+            pull = shlex.join([*self.command, "pull", COMPOSE_SERVICE])
+            raise SystemExit(f"No local image for {image}. Run `{pull}` or start your crawler once, then benchmark it.")
 
     def stop_existing(self) -> None:
         """Stop the user's crawler, first noting the settings it runs with: they may have come from

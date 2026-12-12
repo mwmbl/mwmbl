@@ -220,13 +220,26 @@ def test_validate_raises_when_the_required_variables_are_unset_or_placeholders(m
 def test_validate_passes_and_records_the_services_environment(monkeypatch):
     crawler = ComposeCrawler(Path("docker-compose.yml"))
     environment = {"MWMBL_API_KEY": "key", "MWMBL_CONTACT_INFO": "me@example.com", "CRAWL_MAX_TASKS": "16"}
-    monkeypatch.setattr(
-        crawler, "_run", lambda *args: json.dumps({"services": {"mwmbl-crawler": {"environment": environment}}})
-    )
+    config = json.dumps({"services": {"mwmbl-crawler": {"environment": environment, "image": "mwmbl/crawler:stable"}}})
+    monkeypatch.setattr(crawler, "_run", lambda *args: config)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0))
 
     crawler.validate()
 
     assert crawler.environment == environment
+
+
+def test_validate_raises_when_the_image_was_never_pulled_or_built(monkeypatch):
+    # --pull never and --no-build mean a missing image fails identically on every run of the
+    # sweep; catching it once up front, before anything is stopped, gives one clear message.
+    crawler = ComposeCrawler(Path("docker-compose.yml"))
+    environment = {"MWMBL_API_KEY": "key", "MWMBL_CONTACT_INFO": "me@example.com"}
+    config = json.dumps({"services": {"mwmbl-crawler": {"environment": environment, "image": "mwmbl/crawler:stable"}}})
+    monkeypatch.setattr(crawler, "_run", lambda *args: config)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 1))
+
+    with pytest.raises(SystemExit, match="No local image for mwmbl/crawler:stable"):
+        crawler.validate()
 
 
 def test_ensure_running_raises_when_the_container_has_stopped(monkeypatch):
@@ -311,7 +324,8 @@ def test_main_runs_the_sweep_end_to_end_against_a_fake_compose_crawler(tmp_path,
     def fake_run(self, *args, env=None):
         if args[0] == "config":
             environment = {"MWMBL_API_KEY": "key", "MWMBL_CONTACT_INFO": "me@example.com"}
-            return json.dumps({"services": {"mwmbl-crawler": {"environment": environment}}})
+            service = {"environment": environment, "image": "mwmbl/crawler:stable"}
+            return json.dumps({"services": {"mwmbl-crawler": service}})
         if args[0] == "ps":
             # Not running when the sweep starts, so stop_existing() (and its docker inspect
             # call, which this fake does not cover) is skipped; running once the sweep starts
@@ -326,6 +340,8 @@ def test_main_runs_the_sweep_end_to_end_against_a_fake_compose_crawler(tmp_path,
         return ""
 
     monkeypatch.setattr(benchmark_module.ComposeCrawler, "_run", fake_run)
+    # The only real subprocess.run left is validate()'s "does the image exist" check.
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args, 0))
 
     # Single values matching the crawler's defaults, so one run measures all three at once.
     status = main(
