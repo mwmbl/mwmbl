@@ -5,6 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+from mwmbl.crawler import benchmark as benchmark_module
 from mwmbl.crawler.benchmark import (
     PARAMETERS,
     Benchmark,
@@ -14,6 +17,10 @@ from mwmbl.crawler.benchmark import (
     choose_value,
     count_crawled_pages,
     format_report,
+    interrupt,
+    main,
+    parse_counts,
+    parse_duration,
 )
 
 CRAWLER_MAIN = Path(__file__).parent.parent / "rust" / "crawler" / "src" / "main.rs"
@@ -69,6 +76,12 @@ def test_each_setting_is_swept_with_the_others_at_the_best_found_so_far():
     assert len(results) == sum(len(parameter.candidates) for parameter in PARAMETERS) - 2
     assert crawler.start.call_count == len(results)
     crawler.restore.assert_called_once_with(True)
+
+    report = format_report(results, benchmark.recommended)
+    assert "RECOMMENDED" in report
+    assert "CRAWL_MAX_TASKS=64" in report
+    assert "CRAWL_THREADS=4" in report
+    assert "BLOCKING_THREADS=2" in report
 
 
 def test_a_value_within_the_tie_tolerance_of_the_best_loses_to_a_smaller_one():
@@ -158,6 +171,158 @@ def test_the_running_crawlers_other_settings_are_kept_for_every_run_and_the_rest
         {"CRAWL_MAX_TASKS": "8", "CRAWL_DELAY_SECONDS": "0.0"},
         {"CRAWL_MAX_TASKS": "64", "CRAWL_DELAY_SECONDS": "0.0"},
     ]
+
+
+def test_parse_counts_rejects_non_positive_values():
+    assert parse_counts("8,16,16,32") == (8, 16, 32)
+    with pytest.raises(Exception, match="positive integers"):
+        parse_counts("8,0,16")
+
+
+def test_parse_duration_rejects_an_unrecognised_format():
+    assert parse_duration("90s") == 90
+    assert parse_duration("5m") == 300
+    assert parse_duration("1h") == 3600
+    with pytest.raises(Exception, match="like 90s, 5m or 1h"):
+        parse_duration("5")
+
+
+def test_interrupt_raises_keyboard_interrupt_so_a_sigterm_stops_the_sweep_cleanly():
+    with pytest.raises(KeyboardInterrupt):
+        interrupt(None, None)
+
+
+def test_validate_raises_when_the_required_variables_are_unset_or_placeholders(monkeypatch):
+    crawler = ComposeCrawler(Path("docker-compose.yml"))
+    config = json.dumps(
+        {"services": {"mwmbl-crawler": {"environment": {"MWMBL_API_KEY": "", "MWMBL_CONTACT_INFO": "me@example.com"}}}}
+    )
+    monkeypatch.setattr(crawler, "_run", lambda *args: config)
+
+    with pytest.raises(SystemExit, match="MWMBL_API_KEY"):
+        crawler.validate()
+
+
+def test_validate_passes_and_records_the_services_environment(monkeypatch):
+    crawler = ComposeCrawler(Path("docker-compose.yml"))
+    environment = {"MWMBL_API_KEY": "key", "MWMBL_CONTACT_INFO": "me@example.com", "CRAWL_MAX_TASKS": "16"}
+    monkeypatch.setattr(
+        crawler, "_run", lambda *args: json.dumps({"services": {"mwmbl-crawler": {"environment": environment}}})
+    )
+
+    crawler.validate()
+
+    assert crawler.environment == environment
+
+
+def test_ensure_running_raises_when_the_container_has_stopped(monkeypatch):
+    crawler = ComposeCrawler(Path("docker-compose.yml"))
+    monkeypatch.setattr(crawler, "is_running", lambda: False)
+
+    with pytest.raises(RuntimeError, match="the crawler container stopped"):
+        crawler.ensure_running()
+
+
+def test_an_interrupted_sweep_still_restores_the_crawler_and_keeps_what_it_measured():
+    crawler = fake_crawler(lambda settings: 600)
+
+    def sleep(duration):
+        raise KeyboardInterrupt
+
+    benchmark = Benchmark(PARAMETERS, crawler, warmup_seconds=60, duration_seconds=300, sleep=sleep)
+    results = benchmark.run()
+
+    assert results == []
+    crawler.stop.assert_called()
+    crawler.restore.assert_called_once_with(True)
+
+
+def test_a_crawler_that_fails_to_start_is_reported_as_failed_and_the_sweep_continues():
+    crawler = fake_crawler(lambda settings: 600)
+    calls = {"n": 0}
+
+    def start_side_effect(env):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("container would not start")
+
+    crawler.start.side_effect = start_side_effect
+    seconds = [0.0]
+
+    def sleep(duration):
+        seconds[0] += duration
+
+    benchmark = Benchmark(
+        PARAMETERS,
+        crawler,
+        warmup_seconds=60,
+        duration_seconds=300,
+        sleep=sleep,
+        clock=lambda: seconds[0],
+        now=lambda: EPOCH + timedelta(seconds=seconds[0]),
+    )
+    results = benchmark.run()
+
+    assert "FAILED: OSError: container would not start" in results[0].error
+    assert results[0].pages_per_minute is None
+    # The next value is still tried, and succeeds: one failure does not end the sweep.
+    assert len(results) > 1
+    assert any(result.pages_per_minute for result in results[1:])
+
+
+def test_main_refuses_when_there_is_no_compose_file_here(tmp_path):
+    with pytest.raises(SystemExit, match="There is no"):
+        main(["--compose-file", str(tmp_path / "docker-compose.yml")])
+
+
+def test_main_runs_the_sweep_end_to_end_against_a_fake_compose_crawler(tmp_path, monkeypatch, capsys):
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.touch()
+    started = []
+    ps_calls = {"n": 0}
+
+    def fake_run(self, *args, env=None):
+        if args[0] == "config":
+            environment = {"MWMBL_API_KEY": "key", "MWMBL_CONTACT_INFO": "me@example.com"}
+            return json.dumps({"services": {"mwmbl-crawler": {"environment": environment}}})
+        if args[0] == "ps":
+            # Not running when the sweep starts, so stop_existing() (and its docker inspect
+            # call, which this fake does not cover) is skipped; running once the sweep starts
+            # its own container, so ensure_running() during warmup and measurement passes.
+            ps_calls["n"] += 1
+            return "" if ps_calls["n"] == 1 else "container-id"
+        if args[0] == "up":
+            started.append(env)
+            return ""
+        if args[0] == "logs":
+            return "\n".join(f"speed: 1/s | queue {i} | crawled https://example.com/{i}" for i in range(5))
+        return ""
+
+    monkeypatch.setattr(benchmark_module.ComposeCrawler, "_run", fake_run)
+
+    # Single values matching the crawler's defaults, so one run measures all three at once.
+    status = main(
+        [
+            "--tasks",
+            "16",
+            "--threads",
+            "8",
+            "--blocking-threads",
+            "4",
+            "--warmup",
+            "0s",
+            "--duration",
+            "1s",
+            "--compose-file",
+            str(compose_file),
+        ]
+    )
+
+    assert status == 0
+    assert started == [{"CRAWL_MAX_TASKS": "16", "CRAWL_THREADS": "8", "BLOCKING_THREADS": "4"}]
+    output = capsys.readouterr().out
+    assert "RECOMMENDED" in output
+    assert "CRAWL_MAX_TASKS=16" in output
 
 
 def test_the_tuned_defaults_are_the_crawlers_own():
