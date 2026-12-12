@@ -149,6 +149,20 @@ def test_pages_are_counted_from_the_logs_between_the_ends_of_the_window(monkeypa
     ]
 
 
+def test_start_never_lets_compose_build_even_for_a_service_that_can(monkeypatch):
+    # A deployment's own docker-compose.yml can define `build:` alongside `image:`, for whoever
+    # builds it themselves rather than running the published image (mwmbl/mwmbl#805's own report:
+    # one did, and --pull never alone was not enough to stop compose from building, and failing,
+    # on a host with no buildx).
+    crawler = ComposeCrawler(Path("docker-compose.yml"))
+    calls = []
+    monkeypatch.setattr(crawler, "_run", lambda *args, env=None: calls.append(args))
+
+    crawler.start({"CRAWL_MAX_TASKS": "8"})
+
+    assert calls == [("up", "-d", "--pull", "never", "--no-build", "mwmbl-crawler")]
+
+
 def test_the_running_crawlers_other_settings_are_kept_for_every_run_and_the_restore(monkeypatch):
     crawler = ComposeCrawler(Path("docker-compose.yml"))
     crawler.environment = {"CRAWL_MAX_TASKS": "", "CRAWL_DELAY_SECONDS": ""}

@@ -154,7 +154,11 @@ class ComposeCrawler:
         self.stop()
 
     def start(self, env: dict[str, str]) -> None:
-        self._run("up", "-d", "--pull", "never", COMPOSE_SERVICE, env={**self.original_env, **env})
+        # --no-build: a service can define a `build:` as well as `image:`, for anyone who builds
+        # their own deployment rather than running the published image. That build is for them to
+        # run, never for a benchmark, which only changes environment variables on a container
+        # already running the image it is going to keep running.
+        self._run("up", "-d", "--pull", "never", "--no-build", COMPOSE_SERVICE, env={**self.original_env, **env})
 
     def ensure_running(self) -> None:
         if not self.is_running():
