@@ -191,8 +191,9 @@ class Result(Schema):
     )
 
 
-# Far above what a crawler drops between two submissions; it bounds what one can add to the counts.
-MAX_DROPPED_PAGES = 1_000_000_000
+# Far above what a crawler drops between two submissions, and the crawler sends any more with
+# the next; it bounds what one submission can add to the counts.
+MAX_DROPPED_PAGES = 1_000_000
 
 
 class Results(Schema):
@@ -234,9 +235,10 @@ class Results(Schema):
         ge=0,
         le=MAX_DROPPED_PAGES,
         description=(
-            "Crawled pages the crawler dropped since its last accepted submission because too many "
-            "were waiting to be submitted. Counted for the admins, to see whether crawlers are "
-            "outrunning the server."
+            "Crawled pages the crawler dropped since its last submission without the server taking "
+            "them, because too many were waiting to be submitted or a submission failed. Counted "
+            "for the admins, to see whether crawlers are outrunning the server. Recorded before the "
+            "results are indexed, so it is not to be sent again if this submission fails."
         ),
         example=0,
     )

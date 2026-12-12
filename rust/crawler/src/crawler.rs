@@ -22,8 +22,8 @@ use crate::{
     batch::{PostResultsResponse, SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
-        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT,
-        SEND_TIMEOUT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
+        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_DROPPED_PAGES_REPORTED, MAX_SUBMIT_QUEUE_SIZE,
+        PROJECT_URL, READ_TIMEOUT, SEND_TIMEOUT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
     path_creation::{get_device_name, healthcheck},
@@ -84,12 +84,15 @@ async fn post_results(
     Ok(Submission::Accepted)
 }
 
-/// Posts `results` with the pages dropped since the last accepted submission, and keeps
-/// the count for the next submission unless this one is accepted.
+/// Posts `results` with the pages dropped since the last submission, at most what the
+/// server takes in one. The server records the count before indexing, so it is kept for the
+/// next submission only when the server turned this one away for being too old. A failed
+/// submission's own pages are lost with it, so they count as dropped too.
 ///
 /// # Errors
 ///
-/// Fails as `post_results` does.
+/// Fails if the request can't be sent, or the server answers with an error status other
+/// than 426 or a body that doesn't parse.
 async fn post_results_with_dropped_pages(
     client: &reqwest::Client,
     remote_server: &str,
@@ -97,16 +100,25 @@ async fn post_results_with_dropped_pages(
     device_name: &str,
     dropped_pages: &AtomicUsize,
 ) -> anyhow::Result<Submission> {
-    let dropped = dropped_pages.swap(0, Ordering::SeqCst);
+    let dropped = dropped_pages.swap(0, Ordering::Relaxed);
+    let reported = dropped.min(MAX_DROPPED_PAGES_REPORTED);
+    dropped_pages.fetch_add(dropped - reported, Ordering::Relaxed);
+    let num_results = results.len();
     let results = SendResults::new(
         results,
         Some(env!("CARGO_PKG_VERSION").to_owned()),
         Some(device_name.to_owned()),
-        dropped,
+        reported,
     );
     let submission = post_results(client, remote_server, &results).await;
-    if !matches!(submission, Ok(Submission::Accepted)) {
-        dropped_pages.fetch_add(dropped, Ordering::SeqCst);
+    match submission {
+        Ok(Submission::Accepted) => {}
+        Ok(Submission::UpgradeRequired(_)) => {
+            dropped_pages.fetch_add(reported, Ordering::Relaxed);
+        }
+        Err(_) => {
+            dropped_pages.fetch_add(num_results, Ordering::Relaxed);
+        }
     }
     submission
 }
@@ -224,10 +236,11 @@ impl Crawler {
                     drop(lock);
                     // Pages dropped while paused for an upgrade say nothing about whether the
                     // server keeps up, so they aren't reported.
-                    let paused = (*submit_paused_until.read().await)
-                        .is_some_and(|until| until > Instant::now());
-                    if dropped && !paused {
-                        dropped_pages.fetch_add(1, Ordering::SeqCst);
+                    if dropped
+                        && (*submit_paused_until.read().await)
+                            .is_none_or(|until| until <= Instant::now())
+                    {
+                        dropped_pages.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
@@ -391,7 +404,8 @@ mod tests {
 
     use super::{Crawler, Submission, post_results, post_results_with_dropped_pages};
     use crate::{
-        batch::SendResults,
+        batch::{SendResult, SendResults},
+        constants::MAX_DROPPED_PAGES_REPORTED,
         test_support::{TestServer, client, text},
     };
 
@@ -402,10 +416,11 @@ mod tests {
     ) -> anyhow::Result<Submission> {
         let server = TestServer::start(vec![("/api/v1/crawler/results", text(status, body))]).await;
         let remote_server = server.url("").as_str().trim_end_matches('/').to_owned();
+        let results = vec![SendResult::new("https://example.com/", "Example", "An example.", 0); 2];
         post_results_with_dropped_pages(
             &client(),
             &remote_server,
-            Vec::new(),
+            results,
             "blue-heron",
             dropped_pages,
         )
@@ -423,19 +438,44 @@ mod tests {
             matches!(submission, Ok(Submission::Accepted)),
             "{submission:?}"
         );
-
-        assert_eq!(dropped_pages.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped_pages.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
-    async fn a_failed_submission_keeps_the_dropped_pages_for_the_next() {
+    async fn a_failed_submission_counts_its_own_pages_as_dropped() {
         let dropped_pages = AtomicUsize::new(7);
 
         let submission = post_with_dropped_pages(503, "unavailable", &dropped_pages).await;
 
         assert!(submission.is_err(), "{submission:?}");
+        assert_eq!(dropped_pages.load(Ordering::Relaxed), 2);
+    }
 
-        assert_eq!(dropped_pages.load(Ordering::SeqCst), 7);
+    #[tokio::test]
+    async fn a_submission_too_old_to_be_taken_keeps_the_dropped_pages() {
+        let dropped_pages = AtomicUsize::new(7);
+
+        let submission = post_with_dropped_pages(426, "too old", &dropped_pages).await;
+
+        assert!(
+            matches!(submission, Ok(Submission::UpgradeRequired(_))),
+            "{submission:?}"
+        );
+        assert_eq!(dropped_pages.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn pages_above_the_servers_limit_wait_for_the_next_submission() {
+        let dropped_pages = AtomicUsize::new(MAX_DROPPED_PAGES_REPORTED + 5);
+
+        let submission =
+            post_with_dropped_pages(200, r#"{"status": "ok", "url": null}"#, &dropped_pages).await;
+
+        assert!(
+            matches!(submission, Ok(Submission::Accepted)),
+            "{submission:?}"
+        );
+        assert_eq!(dropped_pages.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]

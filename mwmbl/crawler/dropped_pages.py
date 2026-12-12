@@ -1,10 +1,10 @@
 """
-Pages crawlers dropped because too many were waiting to be submitted.
+Pages crawlers dropped without the server taking them: from a queue of pages waiting to be
+submitted that grew too long, or with a submission that failed.
 
-The crawler holds crawled pages until it submits them and drops the oldest once its queue is
-full. One crawler doing that may have a slow connection; many on the same day means the server
-isn't taking submissions fast enough. So each day keeps the total dropped and which users
-dropped any, and the admin page shows both.
+One crawler doing that may have a slow connection; many on the same day means the server
+isn't taking submissions fast enough. Each day keeps the pages dropped per user, so the admin
+page can show both how many users dropped pages and whether one of them accounts for most.
 """
 
 from datetime import date, timedelta
@@ -13,8 +13,7 @@ from typing import NamedTuple, Optional
 import redis
 from django.conf import settings
 
-PAGES_KEY = "crawler:dropped-pages:{day}"
-USERS_KEY = "crawler:dropped-pages-users:{day}"
+KEY = "crawler:dropped-pages:{day}"
 
 KEPT_DAYS = 90
 
@@ -32,17 +31,15 @@ class DroppedPagesDay(NamedTuple):
     day: date
     users: int
     pages: int
+    top_user_id: Optional[int]
+    top_user_pages: int
 
 
 def record_dropped_pages(client: redis.Redis, user_id: int, dropped_pages: int, day: date) -> None:
-    pages_key = PAGES_KEY.format(day=day.isoformat())
-    users_key = USERS_KEY.format(day=day.isoformat())
-    expire_seconds = int(timedelta(days=KEPT_DAYS).total_seconds())
+    key = KEY.format(day=day.isoformat())
     pipeline = client.pipeline()
-    pipeline.incrby(pages_key, dropped_pages)
-    pipeline.sadd(users_key, user_id)
-    pipeline.expire(pages_key, expire_seconds)
-    pipeline.expire(users_key, expire_seconds)
+    pipeline.hincrby(key, str(user_id), dropped_pages)
+    pipeline.expire(key, timedelta(days=KEPT_DAYS))
     pipeline.execute()
 
 
@@ -51,12 +48,18 @@ def read_dropped_pages(client: redis.Redis, today: date) -> list[DroppedPagesDay
     days = [today - timedelta(days=offset) for offset in range(KEPT_DAYS)]
     pipeline = client.pipeline()
     for day in days:
-        pipeline.get(PAGES_KEY.format(day=day.isoformat()))
-        pipeline.scard(USERS_KEY.format(day=day.isoformat()))
-    replies = pipeline.execute()
-    pages_replies = replies[0::2]
-    users_replies = replies[1::2]
-    return [
-        DroppedPagesDay(day=day, users=users, pages=int(pages or 0))
-        for day, pages, users in zip(days, pages_replies, users_replies, strict=True)
-    ]
+        pipeline.hgetall(KEY.format(day=day.isoformat()))
+    by_day = pipeline.execute()
+    return [_summarise(day, pages_by_user) for day, pages_by_user in zip(days, by_day, strict=True)]
+
+
+def _summarise(day: date, pages_by_user: dict[str, str]) -> DroppedPagesDay:
+    pages = {int(user_id): int(count) for user_id, count in pages_by_user.items()}
+    top_user_id = max(pages, key=pages.__getitem__, default=None)
+    return DroppedPagesDay(
+        day=day,
+        users=len(pages),
+        pages=sum(pages.values()),
+        top_user_id=top_user_id,
+        top_user_pages=pages[top_user_id] if top_user_id is not None else 0,
+    )

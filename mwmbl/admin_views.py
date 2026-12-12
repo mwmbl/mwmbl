@@ -726,8 +726,16 @@ def worst_agreements_view(request):
 def dropped_pages_view(request):
     context = {"title": "Dropped pages", "kept_days": dropped_pages.KEPT_DAYS}
     try:
-        context["days"] = dropped_pages.read_dropped_pages(dropped_pages.get_redis(), utc_today())
+        days = dropped_pages.read_dropped_pages(dropped_pages.get_redis(), utc_today())
     except RedisError as e:
         logger.exception("Could not read the dropped pages from Redis")
         context["redis_error"] = str(e)
+        return render(request, "admin/dropped_pages.html", context)
+
+    top_user_ids = {day.top_user_id for day in days if day.top_user_id is not None}
+    usernames = dict(MwmblUser.objects.filter(id__in=top_user_ids).values_list("id", "username"))
+    context["days"] = [
+        {"top_username": usernames.get(day.top_user_id, f"deleted user {day.top_user_id}")} | day._asdict()
+        for day in days
+    ]
     return render(request, "admin/dropped_pages.html", context)

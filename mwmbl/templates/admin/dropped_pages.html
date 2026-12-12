@@ -21,18 +21,21 @@
       <div class="module">
         <h2>Pages dropped per day, last {{ kept_days }} days</h2>
         <p>
-          A crawler drops its oldest crawled page once too many are waiting to be submitted.
-          One user's crawler doing that may have a slow connection; many on the same day mean
-          the server isn't taking submissions fast enough.
+          A crawler drops its oldest crawled page once too many are waiting to be submitted, and
+          loses a submission's pages when it fails. One user's crawler doing that may have a slow
+          connection; many on the same day mean the server isn't taking submissions fast enough.
+          Drops count on the day the server hears of them, which after an outage is the day it
+          recovers. A crawler's count is lost when it restarts, so these are lower bounds.
         </p>
         <table>
-          <thead><tr><th>Date (UTC)</th><th>Users dropping pages</th><th>Pages dropped</th></tr></thead>
+          <thead><tr><th>Date (UTC)</th><th>Users dropping pages</th><th>Pages dropped</th><th>Most dropped by</th></tr></thead>
           <tbody>
             {% for day in days %}
               <tr>
                 <td>{{ day.day }}</td>
                 <td>{{ day.users|intcomma }}</td>
                 <td>{{ day.pages|intcomma }}</td>
+                <td>{% if day.top_user_id is not None %}{{ day.top_username }} ({{ day.top_user_pages|intcomma }}){% endif %}</td>
               </tr>
             {% endfor %}
           </tbody>
