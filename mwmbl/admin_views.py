@@ -35,7 +35,7 @@ from django.shortcuts import render
 from redis import RedisError
 
 from mwmbl import count_urls, pricing, provider_usage, quota, search_callers, search_setup, traffic
-from mwmbl.crawler import worst_agreements
+from mwmbl.crawler import dropped_pages, worst_agreements
 from mwmbl.crawler.stats import BLACKLISTED_REMOVED_COUNT_KEY
 from mwmbl.curated_domains import get_curated_domains
 from mwmbl.indexer import blacklist_snapshot, purge_queue
@@ -720,3 +720,22 @@ def worst_agreements_view(request):
     ]
     context["empty"] = not any(role["buckets"] for role in context["roles"])
     return render(request, "admin/worst_agreements.html", context)
+
+
+@staff_member_required
+def dropped_pages_view(request):
+    context = {"title": "Dropped pages", "kept_days": dropped_pages.KEPT_DAYS}
+    try:
+        days = dropped_pages.read_dropped_pages(dropped_pages.get_redis(), utc_today())
+    except RedisError as e:
+        logger.exception("Could not read the dropped pages from Redis")
+        context["redis_error"] = str(e)
+        return render(request, "admin/dropped_pages.html", context)
+
+    top_user_ids = {day.top_user_id for day in days if day.top_user_id is not None}
+    usernames = dict(MwmblUser.objects.filter(id__in=top_user_ids).values_list("id", "username"))
+    context["days"] = [
+        {"top_username": usernames.get(day.top_user_id, f"deleted user {day.top_user_id}")} | day._asdict()
+        for day in days
+    ]
+    return render(request, "admin/dropped_pages.html", context)

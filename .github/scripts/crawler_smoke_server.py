@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = int(sys.argv[1])
 RESULT_FIELDS = {"url", "title", "extract", "score", "term", "state", "last_crawled"}
-REQUEST_FIELDS = {"results", "crawler_version", "device_name", "include_new_items"}
+REQUEST_FIELDS = {"results", "crawler_version", "device_name", "include_new_items", "dropped_pages"}
 # A document as the API's new_items carries it: curated, so state is an integer.
 CURATED_STATE = 7
 
@@ -23,6 +23,8 @@ def check_results(body: dict) -> list[str]:
     problems = []
     if set(body) != REQUEST_FIELDS:
         problems.append(f"request fields {sorted(body)}")
+    if not isinstance(body.get("dropped_pages"), int):
+        problems.append(f"dropped_pages {body.get('dropped_pages')!r}")
     if not body.get("results"):
         problems.append("no results")
     for result in body.get("results", []):

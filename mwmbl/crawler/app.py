@@ -14,7 +14,7 @@ from ninja import NinjaAPI, Query, Router, Schema
 from ninja.errors import HttpError
 from redis import Redis
 
-from mwmbl.crawler import worst_agreements
+from mwmbl.crawler import dropped_pages, worst_agreements
 from mwmbl.crawler.agreement import record_agreements
 from mwmbl.crawler.batch import (
     CrawlerErrorReport,
@@ -266,16 +266,26 @@ def _register_routes(r: Router | NinjaAPI, ranker: HeuristicRanker):
         if results.device_name:
             device = record_device(api_key.user, results.device_name, results.crawler_version)
 
+        # Before indexing, which is what fails or times out when the server is overloaded: the
+        # crawler doesn't send the count again, so it would be lost or, after a timeout, doubled.
+        if results.dropped_pages:
+            dropped_pages.record_dropped_pages(
+                dropped_pages.get_redis(), api_key.user.id, results.dropped_pages, utc_today()
+            )
+
         index_path = f"{settings.DATA_PATH}/{settings.INDEX_NAME}"
         try:
             indexed = index_documents(documents, index_path)
         except IndexServerUnavailable as error:
             logger.warning("Could not index results: %s", error)
             return 503, {"message": "The index is unavailable; submit the results again later."}
-        # Without api_key: the bucket is world-readable (get_batch_from_id fetches from it
+        # Without dropped_pages, which says how reliable a volunteer's connection is, and without
+        # api_key: the bucket is world-readable (get_batch_from_id fetches from it
         # with a plain unauthenticated GET), so uploading the object as submitted would
         # publish the plaintext key of any client still using the deprecated body field.
-        submitted = SubmittedResults(**results.model_dump(exclude={"api_key"}), user_id=api_key.user.id)
+        submitted = SubmittedResults(
+            **results.model_dump(exclude={"api_key", "dropped_pages"}), user_id=api_key.user.id
+        )
         filename = upload_object(submitted, now, api_key.user.username, CRAWLER_RESULTS)
 
         num_indexed = len(indexed.urls.new)
