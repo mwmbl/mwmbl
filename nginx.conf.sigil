@@ -1,3 +1,4 @@
+{{ $vars := $.APP | replace "." "_" | replace "-" "_" }}
 limit_req_zone $binary_remote_addr zone={{ $.APP }}_login:10m rate=10r/m;
 limit_req_zone $binary_remote_addr zone={{ $.APP }}_register:10m rate=3r/m;
 
@@ -5,13 +6,13 @@ limit_req_zone $binary_remote_addr zone={{ $.APP }}_register:10m rate=3r/m;
 # search traffic from about a hundred addresses at around 30 searches a minute each, which
 # no person typing searches sustains. A request to /api/v2/search/ with an API key is left
 # to the app's own per-key limit; a key that is not valid gets a 401 there.
-limit_req_zone $mwmbl_search_limit_key zone={{ $.APP }}_search:20m rate=20r/m;
+limit_req_zone ${{ $vars }}_search_limit_key zone={{ $.APP }}_search:20m rate=20r/m;
 
 # The front end is another Dokku app on this host, and it renders every mwmbl.org search
 # from one address, so it must never be limited. Whether its requests reach us from a
 # Docker address or from this host's own public one depends on how they are routed, so
 # both are exempt. Nothing from outside arrives from a private address.
-geo $mwmbl_search_from_private {
+geo ${{ $vars }}_search_from_private {
     default        0;
     127.0.0.0/8    1;
     10.0.0.0/8     1;
@@ -21,24 +22,34 @@ geo $mwmbl_search_from_private {
     fc00::/7       1;
 }
 
-map $http_x_api_key $mwmbl_search_has_api_key {
+map $http_x_api_key ${{ $vars }}_search_has_api_key {
     ""      0;
     default 1;
 }
 
 # An empty key is not limited. IPv6 is keyed on the /64, as a household or a server gets a
-# whole one and can rotate within it; the regex reads the first four groups, which misses a
-# prefix written with "::" and falls back to the whole address. The http context is shared
-# by every app on the host, so these variables are defined once per app with the same
-# name; that is allowed, and the definitions are identical, so whichever wins is the same.
-map "$mwmbl_search_from_private$mwmbl_search_has_api_key $remote_addr $server_addr $uri" $mwmbl_search_limit_key {
+# whole one and can rotate within it. nginx writes the address with "::" for its longest run
+# of zeros, which can start inside the /64, so a prefix written that way is keyed on what
+# comes before the "::": a caller cannot pick addresses that escape their /64's bucket.
+# Every variable here is named per app: the http context is shared by every app on the host,
+# and a second definition of a name silently replaces the first, so beta would set
+# production's.
+map "${{ $vars }}_search_from_private${{ $vars }}_search_has_api_key $remote_addr $server_addr $uri" ${{ $vars }}_search_limit_key {
     default "";
     "~^1. " "";
     "~^0. (\S+) \1 " "";
     # Only v2 reads the key: on v1 and the legacy endpoint a made-up one would skip the limit.
     "~^01 \S+ \S+ /api/v2/search/?$" "";
+    "~^0. ([0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,2})::\S* \S+ /(api/v[12]/)?search/?$" $1;
     "~^0. ([0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):\S* \S+ /(api/v[12]/)?search/?$" $1;
     "~^0. \S+ \S+ /(api/v[12]/)?search/?$" $binary_remote_addr;
+}
+
+# One token's worth of each limiter's rate, for the shared 429 below.
+map $uri ${{ $vars }}_retry_after {
+    default                      3;
+    /api/v1/platform/token/pair  6;
+    /api/v1/platform/register    20;
 }
 
 # No client address and no query string, so search queries are never logged. The timings
@@ -246,9 +257,9 @@ server {
   error_page 429 @rate_limited;
   location @rate_limited {
     default_type application/json;
-    add_header 'Retry-After' '3' always;
+    add_header 'Retry-After' ${{ $vars }}_retry_after always;
     add_header 'Access-Control-Allow-Origin' '*' always;
-    return 429 '{"detail": "Too many requests from your address. Anonymous search is limited to 20 a minute per IPv4 address or IPv6 /64. For more, send an API key (POST /api/v1/platform/api-keys/) with your requests to /api/v2/search/."}';
+    return 429 '{"detail": "Too many requests from your address: retry after the seconds in Retry-After. Anonymous search allows 20 a minute per IPv4 address or IPv6 /64; for more, send an API key (POST /api/v1/platform/api-keys/) with your requests to /api/v2/search/."}';
   }
 
   error_page 404 /404-error.html;
