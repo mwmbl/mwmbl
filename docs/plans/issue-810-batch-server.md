@@ -29,7 +29,7 @@ sample of URLs to two different users so their agreement can be tracked.
 | What | Where | After a restart |
 |---|---|---|
 | Frontier | In-memory per-domain priority queues, capped by `MAX_FRONTIER_URLS` | Refills from crawlers' links and the seeds |
-| URL lists (Wikipedia articles, sitemaps) | Files of one URL per line, read a chunk at a time, with a saved position | Carry on from the saved position |
+| URL lists (Wikipedia articles, sitemaps) | Files of one URL per line, rebuilt weekly from `sources.json`, read a chunk at a time, with a saved position | Carry on from the saved position |
 | Crawl state | `BloomDatabase`, recording only crawled URLs, snapshotted to file | Reloads from the snapshot |
 | Open batches | A map of batch id to user, URLs and deadline | Lost: their URLs are handed out again later |
 | Batch outcomes | An append-only JSONL log, one line per batch | Nothing to restore |
@@ -103,7 +103,7 @@ lowest-priority URLs. On an empty start, it is seeded from the curated and top d
 
 Each file in `lists/` holds one URL per line. When a domain's queue runs low, the frontier
 reads the next chunk of that domain's list into it. Each list's position is saved every
-minute to `<name>.pos`. To load the Wikipedia article list, copy the file into `lists/`.
+minute to `<name>.pos`. PR 9 fills `lists/`; until then, tests use fixtures.
 
 - A list is handed out in full over time, long URLs included, without ever being held in
   memory whole.
@@ -161,20 +161,46 @@ minor version.
 - With the flag unset, the crawler behaves as it does now.
 - With it set, the crawler crawls only URLs it was handed.
 
-## PR 9: Deploy to the crawl box
-**Estimated added lines:** ~200
-**Files:** Dockerfile.batch-server, docker-compose-batch-server.yml, .github/workflows/deploy-batch-server.yml, deploy/batch-server/README.md, scripts/batch_outcomes.py
+## PR 9: Refresh URL lists automatically
+**Estimated added lines:** ~350
+**Files:** rust/batch_server/src/{sources.rs,main.rs}, deploy/batch-server/sources.json, tests
 
-Build a Docker image and a compose file that runs the batch server, with a volume for its
-data directory, behind Caddy at `batches.mwmbl.org`. Add a deploy workflow for changes to
-`rust/batch_server`. Write a runbook covering adding URL lists and setting domain delays.
-Add a script that summarises `outcomes.jsonl` into coverage per domain and missing and
-off-batch rates per user.
+Add a `refresh-lists` subcommand. It reads `sources.json`, builds each list, and moves it
+into `lists/` atomically. Each source has a name, a domain and a kind:
 
-- A fresh box comes up from the runbook alone.
+- `wikipedia-titles`: the `all-titles-in-ns0` dump for one wiki
+  (`https://dumps.wikimedia.org/enwiki/latest/`), turned into article URLs.
+- `sitemap`: a sitemap or sitemap index, followed to its URLs, for sites like docs.rs and
+  learn.microsoft.com.
+
+A new version of a list starts again from the top; the bloom filter skips what was crawled
+within 32 days. Start with en.wikipedia.org. The dump includes redirects, so measure how
+many fetches they waste before choosing a list that leaves them out.
+
+- A source that fails to download leaves its previous list in place, and the command exits
+  non-zero.
+- A test builds both kinds from local fixtures.
+
+## PR 10: Deploy the crawl box with Ansible
+**Estimated added lines:** ~300
+**Files:** deploy/batch-server/{playbook.yml,inventory.yml,domain-delays.json,Caddyfile,docker-compose.yml,README.md}, Dockerfile.batch-server, .github/workflows/deploy-batch-server.yml, scripts/batch_outcomes.py
+
+Write one idempotent playbook that sets up the box from scratch: Docker, Caddy with TLS for
+`batches.mwmbl.org`, the firewall, the data directory, `domain-delays.json` and
+`sources.json`. It also installs two systemd timers, one that runs `refresh-lists` weekly
+and one that restarts the server if its health check fails. It pulls the image by commit
+SHA and restarts the container. CI builds the image, and the deploy workflow runs the
+playbook on every change to `rust/batch_server` or `deploy/batch-server`, so the box's
+configuration lives in git. The first deploy also runs `refresh-lists`. Add a script that
+summarises `outcomes.jsonl` into coverage per domain and missing and off-batch rates per
+user.
+
+- Running the playbook against a fresh box leaves it serving batches with the lists loaded,
+  with no manual steps.
+- A second run changes nothing.
 - A health check gates the deploy.
 
-## PR 10: Batch mode by default
+## PR 11: Batch mode by default
 **Estimated added lines:** ~80
 **Files:** rust/crawler/src/main.rs, rust/crawler/Cargo.toml, rust/crawler/README.md, mwmbl/crawler/README.md, docs/plans/issue-810-batch-server.md
 
