@@ -1,6 +1,38 @@
 limit_req_zone $binary_remote_addr zone={{ $.APP }}_login:10m rate=10r/m;
 limit_req_zone $binary_remote_addr zone={{ $.APP }}_register:10m rate=3r/m;
 
+# Anonymous search, per caller. In December 2026 a scraper with a browser user agent doubled
+# search traffic from about a hundred addresses at around 30 searches a minute each, which
+# no person typing searches sustains. API keys on /api/v2/search/ have their own limit.
+limit_req_zone $mwmbl_search_limit_key zone={{ $.APP }}_search:20m rate=20r/m;
+
+# The front end is another Dokku app on this host, and it renders every mwmbl.org search
+# from one address, so it must never be limited. Whether its requests reach us from a
+# Docker address or from this host's own public one depends on how they are routed, so
+# both are exempt. Nothing from outside arrives from a private address.
+geo $mwmbl_search_from_private {
+    default        0;
+    127.0.0.0/8    1;
+    10.0.0.0/8     1;
+    172.16.0.0/12  1;
+    192.168.0.0/16 1;
+    ::1            1;
+    fc00::/7       1;
+}
+
+# An empty key is not limited. IPv6 is keyed on the /64, as a household or a server gets a
+# whole one and can rotate within it; the regex reads the first four groups, which misses a
+# prefix written with "::" and falls back to the whole address. The http context is shared
+# by every app on the host, so these two variables are defined once per app with the same
+# name; that is allowed, and the definitions are identical, so whichever wins is the same.
+map "$mwmbl_search_from_private $remote_addr $server_addr $uri" $mwmbl_search_limit_key {
+    default "";
+    "~^1 " "";
+    "~^0 (\S+) \1 " "";
+    "~^0 ([0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):\S* \S+ /(api/v1/)?search/?$" $1;
+    "~^0 \S+ \S+ /(api/v1/)?search/?$" $binary_remote_addr;
+}
+
 # No client address and no query string, so search queries are never logged. The timings
 # show whether the app keeps up: rt is the whole request, including reading the upload
 # body, and urt is the time gunicorn took to answer. Named per app because log_format
@@ -50,6 +82,7 @@ server {
   location = /api/v1/platform/token/pair {
     limit_req zone={{ $.APP }}_login burst=5 nodelay;
     limit_req_status 429;
+    limit_req_log_level info;
 
     if ($request_method = 'OPTIONS') {
         add_header 'Access-Control-Allow-Origin' '*';
@@ -85,6 +118,7 @@ server {
   location = /api/v1/platform/register {
     limit_req zone={{ $.APP }}_register burst=2 nodelay;
     limit_req_status 429;
+    limit_req_log_level info;
 
     if ($request_method = 'OPTIONS') {
         add_header 'Access-Control-Allow-Origin' '*';
@@ -117,6 +151,11 @@ server {
   }
 
   location    / {
+    # Only search requests carry a key; everything else passes. At info, a refused request
+    # stays out of the error log, which would otherwise record the caller's address.
+    limit_req zone={{ $.APP }}_search burst=40 nodelay;
+    limit_req_status 429;
+    limit_req_log_level info;
 
 
 ## Start CORS here.  See http://enable-cors.org/server_nginx.html for comments
