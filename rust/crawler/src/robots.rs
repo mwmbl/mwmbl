@@ -164,7 +164,7 @@ pub async fn robot_allowed(
 
     let v = fetch(client, blacklist, &robot_url).await;
 
-    if let Ok((data, status, _)) = v
+    if let Ok((data, status, _, _)) = v
         && (status.is_success() || (status.is_client_error() && status.as_u16() != 429))
     {
         let robot = if status.is_client_error() && status.as_u16() != 429 {

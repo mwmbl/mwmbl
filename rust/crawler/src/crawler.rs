@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
     cmp::{max, min},
     collections::VecDeque,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -19,11 +20,13 @@ use tokio::{
 
 use crate::{
     CrawlerParams,
+    allowed_domains::{AllowedDomains, AllowedDomainsBlacklist},
     batch::{PostResultsResponse, SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
-        API_PRODUCT, MAX_DOMAIN_DELAY, MAX_DROPPED_PAGES_REPORTED, MAX_SUBMIT_QUEUE_SIZE,
-        PROJECT_URL, READ_TIMEOUT, SEND_TIMEOUT, SUBMIT_BATCH_SIZE, UPGRADE_REQUIRED_WAIT,
+        ALLOWED_DOMAINS_FILE, API_PRODUCT, MAX_DOMAIN_DELAY, MAX_DROPPED_PAGES_REPORTED,
+        MAX_SUBMIT_QUEUE_SIZE, PROJECT_URL, READ_TIMEOUT, SEND_TIMEOUT, SUBMIT_BATCH_SIZE,
+        UPGRADE_REQUIRED_WAIT,
     },
     curated_domains::{CuratedDomains, DefaultBlackList, get_default_blacklist_provider},
     path_creation::{get_device_name, healthcheck},
@@ -34,7 +37,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
+pub struct Crawler<T: BlacklistProvider = AllowedDomainsBlacklist<DefaultBlackList>> {
     url_queue: SharedURLQueue<T>,
     blacklist: T,
     username: Arc<RwLock<Option<String>>>,
@@ -127,8 +130,10 @@ impl Crawler {
     pub async fn new(params: CrawlerParams) -> anyhow::Result<Crawler> {
         let username = Arc::new(RwLock::new(None));
         let curated_domains = CuratedDomains::new(&params.remote_server);
-        let blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
-        let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
+        let allowed_domains = AllowedDomains::load(Path::new(ALLOWED_DOMAINS_FILE))?;
+        let default_blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
+        let blacklist = AllowedDomainsBlacklist::new(default_blacklist, allowed_domains.clone());
+        let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains, allowed_domains);
         let domainlinkdb = BloomDatabase::new(&params.home).await?;
         let device_name = get_device_name(&params.home, params.device_name.clone()).await;
 
@@ -188,7 +193,6 @@ impl Crawler {
             spawn(async move {
                 let url = url_queue.get_url().await;
                 let permit = permit;
-
                 let (url, result) = crawl(
                     url,
                     cache.clone(),
@@ -212,7 +216,8 @@ impl Crawler {
                     } else {
                         Duration::ZERO
                     };
-                    let time = max(time_a, time_b);
+                    let retry_after = result.retry_after().unwrap_or(Duration::ZERO);
+                    let time = max(max(time_a, time_b), retry_after);
                     let time = min(MAX_DOMAIN_DELAY, time);
                     url.release_after_delay(resolved_domain, time);
                 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     hash::{BuildHasher, RandomState},
     sync::{Arc, Weak},
     time::Duration,
@@ -23,6 +24,7 @@ use tokio::{
 };
 
 use crate::{
+    allowed_domains::AllowedDomains,
     bloomdb::{BloomDatabase, FoundURL, UrlStatus},
     constants::{
         DOMAIN_TIMEOUT, DOMAINS_VEC, KNOWN_DOMAINS_RANDOM_WEIGHT, MAX_DOMAINS_PER_QUEUE,
@@ -41,6 +43,8 @@ type Claims = HashMap<String, Arc<Mutex<(String, UrlQueue, Instant)>>>;
 pub struct SharedURLQueue<T: BlacklistProvider, const S: usize = 1000> {
     blacklist_provider: T,
     curated_domains: CuratedDomains,
+    allowed_domains: AllowedDomains,
+    seeded_domains: Arc<Mutex<HashSet<String>>>,
     domain_claims: Arc<Claims>,
     domain_scores: Arc<[RwLock<DomainQueue>; S]>,
     build_hasher: Arc<RandomState>,
@@ -174,9 +178,15 @@ async fn arc_claim_domain(
 }
 
 impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
-    pub fn new(blacklist_provider: T, curated_domains: CuratedDomains) -> SharedURLQueue<T, S> {
+    pub fn new(
+        blacklist_provider: T,
+        curated_domains: CuratedDomains,
+        allowed_domains: AllowedDomains,
+    ) -> SharedURLQueue<T, S> {
         SharedURLQueue {
             blacklist_provider,
+            allowed_domains,
+            seeded_domains: Arc::new(Mutex::new(HashSet::new())),
             //domain_urls: Arc::new(HashMap::default()),
             domain_claims: Arc::new(HashMap::default()),
             curated_domains,
@@ -195,6 +205,11 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
     pub async fn get_url(&mut self) -> ClaimedUrl {
         let mut loop_count = 0;
         loop {
+            // The blacklist refuses everything outside the allowed domains, so sampling the whole
+            // web for them would almost never find one: ask for them directly.
+            if let Some(claimed_url) = self.claim_allowed_url().await {
+                return claimed_url;
+            }
             // loop until we can claim a domain, if claim fails we yield to allow other computation to add new domains
             let total_seed = SEED_DOMAIN_RANDOM_WEIGHT + KNOWN_DOMAINS_RANDOM_WEIGHT;
             let p_seed: usize = rand::rng().random_range(0..total_seed);
@@ -306,6 +321,30 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
         // max 10k total domains
         // double_priority_queue only ever hold domain avaliable to take!! when adding : await the time
         // each domain hold a double_priority_queue with capacity
+    }
+
+    async fn claim_allowed_url(&mut self) -> Option<ClaimedUrl> {
+        let domain = self
+            .allowed_domains
+            .domains()
+            .choose(&mut rand::rng())?
+            .clone();
+        if let Some(claimed_url) = self.claim_url(&domain).await {
+            return Some(claimed_url);
+        }
+        // Nothing queued for the domain, so start from its front page, but only once: a domain
+        // whose pages link nowhere allowed would otherwise have its front page crawled again
+        // each time its delay ends.
+        let url = Url::parse(&format!("https://{domain}/")).ok()?;
+        let claim = self.claim_domain(&domain).await.ok()?;
+        if !self.seeded_domains.lock().await.insert(domain) {
+            return None;
+        }
+        Some(ClaimedUrl {
+            url,
+            released: false,
+            claim,
+        })
     }
 
     async fn claim_url(&mut self, domain: &str) -> Option<ClaimedUrl> {

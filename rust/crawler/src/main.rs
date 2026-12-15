@@ -13,6 +13,7 @@
         clippy::pedantic
     )
 )]
+mod allowed_domains;
 mod batch;
 mod bloomdb;
 mod constants;

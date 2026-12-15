@@ -14,6 +14,7 @@ chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 dom_query = { version = "0.29.0", features = ["atomic", "hashbrown", "mini_selector"] }
 futures-util = "0.3.34"
+httpdate = "1.0.3"
 hickory-resolver = "0.26.3"
 itertools = "0.15.0"
 kreuzberg = { version = "4.10.4", features = ["html", "pdf", "bundled-pdfium"] }

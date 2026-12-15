@@ -7,6 +7,9 @@ pub static BLOOM_NAME: &str = "crawl-bloom-v2";
 pub static HEALTH_FILE_NAME: &str = "indexing.health";
 pub static DATA_DIR: &str = ".mwmbl";
 
+// Read from the working directory on startup: the only domains the crawler touches.
+pub static ALLOWED_DOMAINS_FILE: &str = "domains.txt";
+
 pub static PROJECT_URL: &str = "https://github.com/mwmbl/mwmbl";
 pub static API_PRODUCT: &str = concat!("mwmbl-crawler/", env!("CARGO_PKG_VERSION"));
 // What robots.txt groups are matched against.

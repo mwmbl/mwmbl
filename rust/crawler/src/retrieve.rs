@@ -6,7 +6,12 @@ use rand::seq::IndexedRandom;
 use readabilityrs::ReadabilityOptions;
 #[cfg(feature = "servo")]
 use std::str::FromStr;
-use std::{cmp::max, collections::HashSet, panic};
+use std::{
+    cmp::max,
+    collections::HashSet,
+    panic,
+    time::{Duration, SystemTime},
+};
 use tokio::task::spawn_blocking;
 
 #[cfg(feature = "servo")]
@@ -23,7 +28,10 @@ use anyhow::{Error, bail};
 use futures_util::StreamExt;
 use mwmbl_core::blacklist_providers::BlacklistProvider;
 use readabilityrs::Readability;
-use reqwest::{Client, StatusCode, Url, header::LOCATION};
+use reqwest::{
+    Client, StatusCode, Url,
+    header::{HeaderMap, LOCATION, RETRY_AFTER},
+};
 #[cfg(feature = "servo")]
 use servo_fetch::{FetchOptions, VisibilityPolicy};
 
@@ -52,6 +60,8 @@ pub enum CrawlResult {
         url: Url,
         status: StatusCode,
         resolved_url: Url,
+        /// How long the server asked us to wait before coming back, if it said.
+        retry_after: Option<Duration>,
     },
     HtmlParsingError {
         timestamp: chrono::DateTime<Utc>,
@@ -87,6 +97,14 @@ impl SuccesfullCrawlResult {
 }
 
 impl CrawlResult {
+    /// How long the server asked us to leave the domain alone with a `Retry-After` header.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            CrawlResult::NoResponseTextError { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     pub fn get_resolved_info(&self) -> (Option<&str>, Option<StatusCode>) {
         match &self {
             crate::retrieve::CrawlResult::NoDomainError { .. }
@@ -133,6 +151,20 @@ impl CrawlResult {
     }
 }
 
+/// Reads a `Retry-After` header, which is either a number of seconds or an HTTP date. A date
+/// already past means there is nothing to wait for.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(
+        date.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
 /// Follows redirects here rather than in reqwest, so that a redirect to a blacklisted domain is
 /// refused before it is requested: reqwest's redirect policy can't wait on the blacklist. The
 /// client must therefore not follow redirects itself.
@@ -140,7 +172,7 @@ pub async fn fetch(
     client: &Client,
     blacklist: &impl BlacklistProvider,
     url: &Url,
-) -> anyhow::Result<(Vec<u8>, StatusCode, Url)> {
+) -> anyhow::Result<(Vec<u8>, StatusCode, Url, Option<Duration>)> {
     let mut url = url.clone();
     let mut redirects = 0;
     let r = loop {
@@ -168,6 +200,7 @@ pub async fn fetch(
     };
 
     let status = r.status();
+    let retry_after = parse_retry_after(r.headers());
 
     let mut stream = r.bytes_stream();
 
@@ -179,7 +212,7 @@ pub async fn fetch(
             break;
         }
     }
-    Ok((data, status, url))
+    Ok((data, status, url, retry_after))
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -188,8 +221,8 @@ async fn fetch_default(
     blacklist: &impl BlacklistProvider,
     robots_cache: &mut RobotCache,
     url: &Url,
-) -> anyhow::Result<(String, StatusCode, Url)> {
-    let (data, status, resolved_url) = fetch(client, blacklist, url).await?;
+) -> anyhow::Result<(String, StatusCode, Url, Option<Duration>)> {
+    let (data, status, resolved_url, retry_after) = fetch(client, blacklist, url).await?;
 
     if let Some(domain) = resolved_url.domain()
         && robot_allowed(&resolved_url, domain, client, blacklist, robots_cache).await?
@@ -201,13 +234,14 @@ async fn fetch_default(
                 String::from_utf8_lossy(&data).into_owned(),
                 status,
                 resolved_url,
+                retry_after,
             ));
         }
         let mut config = ExtractionConfig::default();
         config.output_format = OutputFormat::Html;
         config.use_cache = false;
         let result = extract_bytes(&data, &mime, &config).await?;
-        return Ok((result.content, status, resolved_url));
+        return Ok((result.content, status, resolved_url, retry_after));
     }
     bail!("Robots.txt unallowed or missing on resolved domain");
 }
@@ -219,7 +253,7 @@ async fn fetch_servo(
     robots_cache: &mut RobotCache,
     url: &Url,
     user_agent: &str,
-) -> anyhow::Result<(String, StatusCode, Url)> {
+) -> anyhow::Result<(String, StatusCode, Url, Option<Duration>)> {
     let options = &FetchOptions::new(url.as_str())
         .timeout(READ_TIMEOUT)
         .user_agent(user_agent)
@@ -235,7 +269,7 @@ async fn fetch_servo(
         && robot_allowed(&resolved_url, domain, client, blacklist, robots_cache).await?
     {
         // Assume 200 code for servo as the value is not exposed: https://github.com/konippi/servo-fetch/issues/586
-        return Ok((page.html, StatusCode::OK, resolved_url));
+        return Ok((page.html, StatusCode::OK, resolved_url, None));
     }
     bail!("Blacklisted, or robots.txt unallowed or missing, on resolved domain");
 }
@@ -279,7 +313,7 @@ pub async fn crawl(
     }
     .await;
 
-    let (html, status, resolved_url) = match res {
+    let (html, status, resolved_url, retry_after) = match res {
         Ok(v) => v,
         Err(err) => {
             return (
@@ -303,6 +337,7 @@ pub async fn crawl(
                 url,
                 status,
                 resolved_url,
+                retry_after,
             },
         );
     }
@@ -406,6 +441,7 @@ fn sanitize(
             status,
             url,
             resolved_url,
+            retry_after: None,
         };
     }
 
@@ -496,7 +532,10 @@ fn extract_links_from_html(html: &str, base: &Url) -> HashSet<Url> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        time::{Duration, SystemTime},
+    };
 
     use chrono::Utc;
     use reqwest::{StatusCode, Url};
@@ -741,6 +780,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_after_in_seconds_is_passed_on_with_the_error() {
+        let server = TestServer::start(vec![
+            ("/robots.txt", text(200, "")),
+            ("/article", html(429, "slow down").with_retry_after("120")),
+        ])
+        .await;
+        let (_, result) = crawl(
+            ClaimedUrl::unqueued(server.url("/article")),
+            RobotCache::new(),
+            client(),
+            &no_blacklist(),
+        )
+        .await;
+        assert_eq!(result.retry_after(), Some(Duration::from_secs(120)));
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_date_is_the_time_left_until_then() {
+        let in_a_minute = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(90));
+        let server = TestServer::start(vec![(
+            "/",
+            text(503, "busy").with_retry_after(&in_a_minute),
+        )])
+        .await;
+        let (_, _, _, retry_after) = fetch(&client(), &no_blacklist(), &server.url("/"))
+            .await
+            .unwrap();
+        let retry_after = retry_after.unwrap();
+        assert!(retry_after > Duration::from_secs(60), "{retry_after:?}");
+        assert!(retry_after <= Duration::from_secs(90), "{retry_after:?}");
+    }
+
+    #[tokio::test]
     async fn a_url_with_no_domain_is_not_crawled() {
         let url = Url::parse("http://127.0.0.1/").unwrap();
         let (_, result) = crawl(
@@ -763,7 +835,7 @@ mod tests {
             ("/new", html(200, ARTICLE)),
         ])
         .await;
-        let (_, status, resolved) = fetch(&client(), &no_blacklist(), &server.url("/old"))
+        let (_, status, resolved, _) = fetch(&client(), &no_blacklist(), &server.url("/old"))
             .await
             .unwrap();
         assert_eq!(status, StatusCode::OK);
