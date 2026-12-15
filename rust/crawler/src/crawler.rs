@@ -131,6 +131,13 @@ impl Crawler {
         let username = Arc::new(RwLock::new(None));
         let curated_domains = CuratedDomains::new(&params.remote_server);
         let allowed_domains = AllowedDomains::load(Path::new(ALLOWED_DOMAINS_FILE))?;
+        match &allowed_domains {
+            Some(allowed) => println!(
+                "Only crawling the {} domains in {ALLOWED_DOMAINS_FILE}.",
+                allowed.domains().len()
+            ),
+            None => println!("No {ALLOWED_DOMAINS_FILE}, crawling every domain."),
+        }
         let default_blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
         let blacklist = AllowedDomainsBlacklist::new(default_blacklist, allowed_domains.clone());
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains, allowed_domains);
@@ -216,8 +223,7 @@ impl Crawler {
                     } else {
                         Duration::ZERO
                     };
-                    let retry_after = result.retry_after().unwrap_or(Duration::ZERO);
-                    let time = max(max(time_a, time_b), retry_after);
+                    let time = max(time_a, time_b);
                     let time = min(MAX_DOMAIN_DELAY, time);
                     url.release_after_delay(resolved_domain, time);
                 }

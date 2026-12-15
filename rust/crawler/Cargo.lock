@@ -1362,7 +1362,6 @@ dependencies = [
  "dom_query 0.29.0",
  "futures-util",
  "hickory-resolver",
- "httpdate",
  "itertools 0.15.0",
  "kreuzberg",
  "mwmbl_core",

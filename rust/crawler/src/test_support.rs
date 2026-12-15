@@ -19,14 +19,6 @@ pub struct Route {
     content_type: &'static str,
     body: String,
     location: Option<String>,
-    retry_after: Option<String>,
-}
-
-impl Route {
-    pub fn with_retry_after(mut self, value: &str) -> Route {
-        self.retry_after = Some(value.to_owned());
-        self
-    }
 }
 
 pub fn html(status: u16, body: &str) -> Route {
@@ -35,7 +27,6 @@ pub fn html(status: u16, body: &str) -> Route {
         content_type: "text/html",
         body: body.to_owned(),
         location: None,
-        retry_after: None,
     }
 }
 
@@ -45,7 +36,6 @@ pub fn text(status: u16, body: &str) -> Route {
         content_type: "text/plain",
         body: body.to_owned(),
         location: None,
-        retry_after: None,
     }
 }
 
@@ -55,7 +45,6 @@ pub fn redirect(location: &str) -> Route {
         content_type: "text/plain",
         body: String::new(),
         location: Some(location.to_owned()),
-        retry_after: None,
     }
 }
 
@@ -96,13 +85,8 @@ impl TestServer {
                         .as_ref()
                         .map(|location| format!("Location: {location}\r\n"))
                         .unwrap_or_default();
-                    let retry_after = route
-                        .retry_after
-                        .as_ref()
-                        .map(|value| format!("Retry-After: {value}\r\n"))
-                        .unwrap_or_default();
                     let response = format!(
-                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\n{location}{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         route.status,
                         route.content_type,
                         route.body.len(),

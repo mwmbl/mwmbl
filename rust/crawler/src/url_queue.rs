@@ -43,7 +43,7 @@ type Claims = HashMap<String, Arc<Mutex<(String, UrlQueue, Instant)>>>;
 pub struct SharedURLQueue<T: BlacklistProvider, const S: usize = 1000> {
     blacklist_provider: T,
     curated_domains: CuratedDomains,
-    allowed_domains: AllowedDomains,
+    allowed_domains: Option<AllowedDomains>,
     seeded_domains: Arc<Mutex<HashSet<String>>>,
     domain_claims: Arc<Claims>,
     domain_scores: Arc<[RwLock<DomainQueue>; S]>,
@@ -181,7 +181,7 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
     pub fn new(
         blacklist_provider: T,
         curated_domains: CuratedDomains,
-        allowed_domains: AllowedDomains,
+        allowed_domains: Option<AllowedDomains>,
     ) -> SharedURLQueue<T, S> {
         SharedURLQueue {
             blacklist_provider,
@@ -326,6 +326,7 @@ impl<T: BlacklistProvider, const S: usize> SharedURLQueue<T, S> {
     async fn claim_allowed_url(&mut self) -> Option<ClaimedUrl> {
         let domain = self
             .allowed_domains
+            .as_ref()?
             .domains()
             .choose(&mut rand::rng())?
             .clone();
