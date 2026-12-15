@@ -68,9 +68,9 @@ pybloomfiltermmap3 leaves the Python dependencies.
 
 ### Constants
 
-A single crawler is expected to crawl 500M URLs a month. The URL filter is sized for 10×
-that, which leaves room for links seen but not crawled, for a faster crawler, and for a
-shared filter later.
+A single crawler is expected to crawl 500M URLs a month. The URL filter records only URLs
+that were crawled, and is sized for 10× that, which leaves room for a faster crawler and
+for a shared filter later.
 
 | filter | capacity / error | file |
 |---|---|---|
@@ -129,7 +129,9 @@ over the current month's filter. The files are `crawl-bloom-v3/urls-2026-12.bloo
 - **Keys:** URLs become the bare URL, because the file's month replaces the `YYYY-M::`
   prefix. Links stay `Group::domain`.
 - **`update_found_urls`:** if the URL is in the filter, set `last_crawled` to the first of
-  the month, as today. Then insert it. `db_times()` goes.
+  the month, as today. Then insert it only if it was crawled. Today every URL seen is
+  inserted, so a link that was merely seen looks crawled this month and is skipped until
+  the next one (#810). `db_times()` goes.
 - **`get_domain_score`:** a group counts if the links filter contains it.
 - **Background loop** (replaces the postcard save): `flush_async` both filters. At a
   month change, create the new month's files under the write lock, swap them in, then
@@ -144,7 +146,8 @@ over the current month's filter. The files are `crawl-bloom-v3/urls-2026-12.bloo
 
 Tests: keep the three existing ones, changed to the new behaviour. A month change
 replaces both files and forgets the previous month. The v2 file is deleted. Inserting a
-link never makes a URL look seen, and vice versa. Use small capacities through
+link never makes a URL look seen, and vice versa. A URL seen as a link but never crawled
+is still handed out. Use small capacities through
 `BloomConfig`, with the constants as the production values. Tests inject the current
 month, rather than reading the clock, so the month change can be tested.
 
