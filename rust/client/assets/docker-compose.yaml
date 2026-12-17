@@ -1,0 +1,36 @@
+# The compose project the client app writes for a fresh install, with no existing
+# mwmbl-crawler container to adopt. Based on the repository's docker-compose.yml, minus
+# the `build:` section: this file ships inside a standalone binary with no access to the
+# repo's build context, so it can only ever run the published image.
+#
+# Kept in sync with ../../../docker-compose.yml by the test
+# `embedded_compose_stays_in_sync_with_repo_compose` in src/embedded.rs: same image,
+# container name, volume, and environment variable names.
+services:
+  mwmbl-crawler:
+    image: mwmbl/crawler:stable
+    container_name: mwmbl-crawler
+    pull_policy: always
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      - MWMBL_API_KEY=${MWMBL_API_KEY}
+      - MWMBL_REMOTE_SERVER=${MWMBL_REMOTE_SERVER:-https://api.mwmbl.org}
+      - MWMBL_CONTACT_INFO=${MWMBL_CONTACT_INFO}
+      - CRAWL_THREADS=${CRAWL_THREADS:-8}
+      - BLOCKING_THREADS=${BLOCKING_THREADS:-4}
+      - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-16}
+      - SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
+      - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.05}
+      - MWMBL_DEVICE_NAME=${MWMBL_DEVICE_NAME:-}
+    volumes:
+      - crawler_data:/home/mwmbl/.mwmbl
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+volumes:
+  crawler_data:
