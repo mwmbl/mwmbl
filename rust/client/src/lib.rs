@@ -17,9 +17,11 @@
 //! The standalone client app that will run a volunteer's crawler directly, instead of
 //! through Docker (see issue #815).
 //!
-//! This first slice is just the process-supervision core: spawning `crawler_rs`,
-//! checking whether it's still running, stopping it, and reading its health file. No
-//! window, no settings UI and no update checking yet - those are follow-ups.
+//! So far: the process-supervision core (spawn `crawler_rs`, poll whether it's still
+//! running, stop it, read its health file) and the settings a volunteer configures,
+//! persisted as `client.toml`. No window and no update checking yet - those are
+//! follow-ups.
 
 pub mod health;
 pub mod process;
+pub mod settings;
