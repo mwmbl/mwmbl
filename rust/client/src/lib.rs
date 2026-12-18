@@ -25,6 +25,7 @@
 pub mod binary;
 pub mod crawler_process;
 pub mod health;
+pub mod paths;
 pub mod process;
 pub mod settings;
 
