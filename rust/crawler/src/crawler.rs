@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    CrawlerParams,
+    CrawlerParams, PerformanceParams,
     batch::{PostResultsResponse, SendResult, SendResults},
     bloomdb::BloomDatabase,
     constants::{
@@ -48,6 +48,7 @@ pub struct Crawler<T: BlacklistProvider = DefaultBlackList> {
     count: Arc<AtomicUsize>,
     dropped_pages: Arc<AtomicUsize>,
     device_name: String,
+    crawl_delay_seconds: f32,
 }
 
 #[derive(Debug)]
@@ -124,28 +125,33 @@ async fn post_results_with_dropped_pages(
 }
 
 impl Crawler {
-    pub async fn new(params: CrawlerParams) -> anyhow::Result<Crawler> {
+    pub async fn new(
+        crawler_params: CrawlerParams,
+        perf_params: PerformanceParams,
+    ) -> anyhow::Result<Crawler> {
         let username = Arc::new(RwLock::new(None));
-        let curated_domains = CuratedDomains::new(&params.remote_server);
+        let curated_domains = CuratedDomains::new(&crawler_params.remote_server);
         let blacklist = get_default_blacklist_provider(curated_domains.clone()).await?;
         let url_queue = SharedURLQueue::new(blacklist.clone(), curated_domains);
-        let domainlinkdb = BloomDatabase::new(&params.home).await?;
-        let device_name = get_device_name(&params.home, params.device_name.clone()).await;
+        let domainlinkdb = BloomDatabase::new(&crawler_params.home).await?;
+        let device_name =
+            get_device_name(&crawler_params.home, crawler_params.device_name.clone()).await;
 
         Ok(Crawler {
             url_queue,
             blacklist,
             username,
             robots_cache: RobotCache::new(),
-            crawl_semaphore: Arc::new(Semaphore::new(params.max_crawl_task)),
-            submit_semaphore: Arc::new(Semaphore::new(params.max_submit_task)),
-            params: Arc::new(params),
+            crawl_semaphore: Arc::new(Semaphore::new(perf_params.max_crawl_task)),
+            submit_semaphore: Arc::new(Semaphore::new(perf_params.max_submit_task)),
+            params: Arc::new(crawler_params),
             domainlinkdb,
             count: Arc::new(AtomicUsize::new(0)),
             dropped_pages: Arc::new(AtomicUsize::new(0)),
             to_submit: Arc::new(RwLock::new(VecDeque::new())),
             submit_paused_until: Arc::new(RwLock::new(None)),
             device_name,
+            crawl_delay_seconds: perf_params.crawl_delay_seconds,
         })
     }
 
@@ -166,7 +172,7 @@ impl Crawler {
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let client = self.get_client()?;
         let start = Instant::now();
-        let delay = Duration::from_secs_f32(self.params.crawl_delay_seconds);
+        let delay = Duration::from_secs_f32(self.crawl_delay_seconds);
 
         self.send_to_remote().await?;
 
