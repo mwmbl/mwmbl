@@ -22,6 +22,7 @@
 //! (persisted as `client.toml`), and `crawler_process` tying the two together into what
 //! the eventual GUI drives. No window and no update checking yet - those are follow-ups.
 
+pub mod binary;
 pub mod crawler_process;
 pub mod health;
 pub mod process;
