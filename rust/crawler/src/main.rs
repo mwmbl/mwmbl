@@ -27,9 +27,9 @@ mod test_support;
 mod url_queue;
 
 use clap::{
-    CommandFactory, FromArgMatches, Parser, ValueEnum,
-    clap_derive::{Args, Subcommand},
+    CommandFactory, FromArgMatches, Parser, ValueEnum, builder::StyledStr, clap_derive::Args,
 };
+use itertools::Itertools;
 use std::path::PathBuf;
 
 use crate::crawler::Crawler;
@@ -39,7 +39,7 @@ use crate::crawler::Crawler;
 #[command(bin_name = "crawler")]
 #[command(version, about = "mwmbl crawler, rust implementation", long_about = None)]
 struct Cli {
-    #[command(subcommand)]
+    #[arg(value_enum, long)]
     preset: Option<Presets>,
     #[command(flatten)]
     crawler_params: CrawlerParams,
@@ -120,18 +120,21 @@ pub struct PerformanceOverrides {
     max_crawl_task: Option<usize>,
 }
 
-#[derive(Subcommand, ValueEnum, Clone, Debug, Default)]
+#[derive(ValueEnum, Clone, Debug, Default)]
 pub enum Presets {
     Slow,
     #[default]
     Medium,
+    /// hello
     Fast,
+    /// hello2
     UtlraFast,
+    /// hello6
     SingleThreadFast,
 }
 
 impl Presets {
-    fn info(&self) -> &'static str {
+    fn help(&self) -> &'static str {
         match self {
             Presets::Slow => "Use when ressources are limited",
             Presets::Medium => {
@@ -195,21 +198,37 @@ impl Presets {
     }
 
     #[must_use]
-    pub fn help(&self) -> String {
-        let short = self.info();
+    pub fn help_long(&self) -> String {
+        let short = self.help();
         let params = self.default_performance_values();
         format!("{short}\n\nDetails:\n{params}")
     }
 
     #[must_use]
     pub fn augment(cmd: clap::Command) -> clap::Command {
-        Presets::value_variants().iter().fold(cmd, |cmd, variant| {
-            if let Some(value) = variant.clone().to_possible_value() {
-                let help = variant.help();
-                cmd.mut_subcommand(value.get_name(), move |s| s.about(help))
-            } else {
-                cmd
-            }
+        let (long, short) = Presets::value_variants().iter().fold(
+            (
+                StyledStr::from("Possible Values:\n"),
+                StyledStr::from("Possible Values:\n"),
+            ),
+            |(mut long, mut short), variant| {
+                if let Some(value) = variant.clone().to_possible_value() {
+                    long.push_str(&color_print::cformat!(
+                        "<s>\t{}</>\n\t\t{}\n",
+                        value.get_name(),
+                        variant.help_long().lines().join("\n\t\t")
+                    ));
+                    short.push_str(&color_print::cformat!(
+                        "<s>\t{}</>\n\t\t{}\n",
+                        value.get_name(),
+                        variant.help().lines().join("\n\t\t")
+                    ));
+                }
+                (long, short)
+            },
+        );
+        cmd.mut_arg("preset", |a| {
+            a.hide_possible_values(true).help(short).long_help(long)
         })
     }
 }
@@ -233,9 +252,31 @@ pub fn load_with_preset(preset: &Presets, overrides: &PerformanceOverrides) -> P
 
 fn main() -> anyhow::Result<()> {
     let cmd = Presets::augment(Cli::command());
-    let matches: clap::ArgMatches = cmd.try_get_matches()?;
-    let cli = Cli::from_arg_matches(&matches)?;
-    run(cli)
+    let cmd = cmd.mut_args(|a| {
+        let long = a.get_long().map(std::borrow::ToOwned::to_owned);
+        if let Some(long) = long {
+            a.alias(long.replace('-', "_"))
+        } else {
+            a
+        }
+    });
+
+    #[cfg(feature = "ui")]
+    {
+        let _ = claui::run(cmd, |matches| {
+            let cli = Cli::from_arg_matches(matches);
+            if let Ok(cli) = cli {
+                let _ = run(cli);
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        let matches: clap::ArgMatches = cmd.try_get_matches()?;
+        let cli = Cli::from_arg_matches(&matches)?;
+        run(cli)
+    }
 }
 
 fn run(args: Cli) -> anyhow::Result<()> {
