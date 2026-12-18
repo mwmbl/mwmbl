@@ -39,7 +39,7 @@ use crate::crawler::Crawler;
 #[command(bin_name = "crawler")]
 #[command(version, about = "mwmbl crawler, rust implementation", long_about = None)]
 struct Cli {
-    #[arg(value_enum, long)]
+    #[arg(value_enum, env = "CRAWL_SPEED_PRESET", long)]
     preset: Option<Presets>,
     #[command(flatten)]
     crawler_params: CrawlerParams,

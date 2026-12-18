@@ -16,19 +16,22 @@ services:
       - MWMBL_REMOTE_SERVER=${MWMBL_REMOTE_SERVER:-https://api.mwmbl.org}
       # REQUIRED: Contact info for website administrators
       - MWMBL_CONTACT_INFO=${MWMBL_CONTACT_INFO}
-
-      # See `mwmbl-crawl --help`. Each has the crawler's own default.
-      # Threads running the crawl.
-      - CRAWL_THREADS=${CRAWL_THREADS:-8}
-      # Threads parsing pages.
-      - BLOCKING_THREADS=${BLOCKING_THREADS:-4}
-      # Pages fetched at once.
-      - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-16}
-      # Batches of results submitted at once.
-      - SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
-      - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.05}
+      # Preset for ressource-usage vs crawl speed
+      - CRAWL_SPEED_PRESET=${CRAWL_SPEED_PRESET:-medium}
       # Empty: a random name is generated and kept in the data volume. Set it to name your crawler.
       - MWMBL_DEVICE_NAME=${MWMBL_DEVICE_NAME:-}
+
+      # Uncomment to override preset config: 
+      # See `mwmbl-crawl --help`. Each has the crawler's own default per preset.
+      # Threads running the crawl.
+      #- CRAWL_THREADS=${CRAWL_THREADS:-8}
+      # Threads parsing pages.
+      #- BLOCKING_THREADS=${BLOCKING_THREADS:-4}
+      # Pages fetched at once.
+      #- CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-16}
+      # Batches of results submitted at once.
+      #- SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
+      #- CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.05}
     volumes:
       - crawler_data:/home/mwmbl/.mwmbl
     # Compose applies deploy.restart_policy in swarm mode only, so what was here was no
