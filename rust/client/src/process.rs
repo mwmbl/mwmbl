@@ -102,7 +102,9 @@ impl ProcessHandle for RealHandle {
     }
 }
 
-#[cfg(test)]
+// `RealSpawner`'s tests shell out to `/bin/sh`, which doesn't exist on Windows; the whole
+// module is unix-only rather than each test, so the imports aren't left unused elsewhere.
+#[cfg(all(test, unix))]
 mod tests {
     use super::{ExitState, ProcessHandle, ProcessSpawner, RealSpawner};
     use std::collections::HashMap;
@@ -110,7 +112,6 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    #[cfg(unix)]
     #[test]
     fn a_missing_program_cannot_be_spawned() {
         let spawner = RealSpawner;
@@ -125,7 +126,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_short_lived_process_is_reported_as_exited_with_its_code() {
         let spawner = RealSpawner;
@@ -146,7 +146,6 @@ mod tests {
         assert_eq!(handle.poll().unwrap(), ExitState::Exited { code: Some(7) });
     }
 
-    #[cfg(unix)]
     #[test]
     fn stop_kills_a_still_running_process() {
         let spawner = RealSpawner;
