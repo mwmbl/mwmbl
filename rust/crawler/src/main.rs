@@ -26,9 +26,11 @@ mod ssrf;
 mod test_support;
 mod url_queue;
 
+use clap::{
+    CommandFactory, FromArgMatches, Parser, ValueEnum,
+    clap_derive::{Args, Subcommand},
+};
 use std::path::PathBuf;
-
-use clap::{Args, Parser};
 
 use crate::crawler::Crawler;
 
@@ -37,14 +39,12 @@ use crate::crawler::Crawler;
 #[command(bin_name = "crawler")]
 #[command(version, about = "mwmbl crawler, rust implementation", long_about = None)]
 struct Cli {
+    #[command(subcommand)]
+    preset: Option<Presets>,
     #[command(flatten)]
     crawler_params: CrawlerParams,
-    /// number of async workers
-    #[arg(env = "CRAWL_THREADS", long, default_value = "8")]
-    crawler_workers: usize,
-    /// number of blocking workers (used for html parsing)
-    #[arg(env = "BLOCKING_THREADS", long, default_value = "4")]
-    blocking_workers: usize,
+    #[command(flatten)]
+    perf_params: PerformanceOverrides,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -61,10 +61,6 @@ pub struct CrawlerParams {
     /// their owner's real name.
     #[arg(env = "MWMBL_DEVICE_NAME", long, required = false)]
     device_name: Option<String>,
-    /// Seconds to wait between starting one fetch and the next. Each
-    /// domain is also limited to the Crawl-delay its robots.txt asks for, or 5 seconds.
-    #[arg(env = "CRAWL_DELAY_SECONDS", long, default_value = "0.05", value_parser = parse_postive_f32)]
-    crawl_delay_seconds: f32,
     /// The Mwmbl API the crawler submits results to and reads curated domains from.
     #[arg(
         env = "MWMBL_REMOTE_SERVER",
@@ -72,30 +68,201 @@ pub struct CrawlerParams {
         default_value = "https://api.mwmbl.org"
     )]
     remote_server: String,
-    /// maximum amount of simultaneous indexing task that can run at any point.
-    #[arg(env = "SUBMIT_MAX_TASKS", long, default_value = "4")]
-    max_submit_task: usize,
-    /// maximum amount of simultaneous crawling task that can run at any point.
-    #[arg(env = "CRAWL_MAX_TASKS", long, default_value = "16")]
-    max_crawl_task: usize,
     /// user home directory, used to derive data path
     #[arg(env = "HOME", long)]
     home: PathBuf,
 }
 
-fn main() -> anyhow::Result<()> {
-    let args = Cli::parse();
-
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(args.crawler_workers)
-        .enable_all()
-        .max_blocking_threads(args.blocking_workers)
-        .build()?
-        .block_on(async move { tokio_main(args).await })
+#[derive(Debug, Clone, Args)]
+pub struct PerformanceParams {
+    use_current_thread: bool,
+    crawler_workers: usize,
+    blocking_workers: usize,
+    crawl_delay_seconds: f32,
+    max_submit_task: usize,
+    max_crawl_task: usize,
 }
 
-async fn tokio_main(args: Cli) -> anyhow::Result<()> {
-    let mut crawler = Crawler::new(args.crawler_params).await?;
+impl std::fmt::Display for PerformanceParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.use_current_thread {
+            writeln!(
+                f,
+                "- single core (CRAWL_THREADS and BLOCKING_THREADS ignored)"
+            )?;
+        } else {
+            writeln!(f, "- CRAWL_THREADS: {}", self.crawler_workers)?;
+            writeln!(f, "- BLOCKING_THREADS: {}", self.blocking_workers)?;
+        }
+        writeln!(f, "- CRAWL_DELAY_SECONDS: {}", self.crawl_delay_seconds)?;
+        writeln!(f, "- SUBMIT_MAX_TASKS: {}", self.max_submit_task)?;
+        writeln!(f, "- CRAWL_MAX_TASKS: {}", self.max_crawl_task)
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PerformanceOverrides {
+    /// number of async workers
+    #[arg(env = "CRAWL_THREADS", long)]
+    crawler_workers: Option<usize>,
+    /// number of blocking workers (used for html parsing)
+    #[arg(env = "BLOCKING_THREADS", long)]
+    blocking_workers: Option<usize>,
+    /// Seconds to wait between starting one fetch and the next. Each
+    /// domain is also limited to the Crawl-delay its robots.txt asks for, or 5 seconds.
+    #[arg(env = "CRAWL_DELAY_SECONDS", long, value_parser = parse_postive_f32)]
+    crawl_delay_seconds: Option<f32>,
+    /// maximum amount of simultaneous indexing task that can run at any point.
+    #[arg(env = "SUBMIT_MAX_TASKS", long)]
+    max_submit_task: Option<usize>,
+    /// maximum amount of simultaneous crawling task that can run at any point.
+    #[arg(env = "CRAWL_MAX_TASKS", long)]
+    max_crawl_task: Option<usize>,
+}
+
+#[derive(Subcommand, ValueEnum, Clone, Debug, Default)]
+pub enum Presets {
+    Slow,
+    #[default]
+    Medium,
+    Fast,
+    UtlraFast,
+    SingleThreadFast,
+}
+
+impl Presets {
+    fn info(&self) -> &'static str {
+        match self {
+            Presets::Slow => "Use when ressources are limited",
+            Presets::Medium => {
+                "[default] Use with smaller server that share ressources with others services"
+            }
+            Presets::Fast => "Use on beefy machine when you have ressources to spare",
+            Presets::UtlraFast => {
+                "Use on dedicated machines, it will try to use everything it can to crawl as fast as possible"
+            }
+            Presets::SingleThreadFast => {
+                "[Special] Use when you only want to use a single core but go as fast as possible with it.\nReduced RAM usage, no limit on network usage."
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn default_performance_values(&self) -> PerformanceParams {
+        let num_cpu = std::thread::available_parallelism().map_or(16, std::num::NonZero::get);
+        match self {
+            Presets::Slow => PerformanceParams {
+                crawler_workers: 1,
+                blocking_workers: 1,
+                crawl_delay_seconds: 0.25,
+                max_submit_task: 4,
+                max_crawl_task: 16,
+                use_current_thread: false,
+            },
+            Presets::Medium => PerformanceParams {
+                crawler_workers: num_cpu,
+                blocking_workers: num_cpu.div_ceil(2),
+                crawl_delay_seconds: 0.05,
+                max_submit_task: 4,
+                max_crawl_task: 32,
+                use_current_thread: false,
+            },
+            Presets::Fast => PerformanceParams {
+                crawler_workers: num_cpu,
+                blocking_workers: num_cpu,
+                crawl_delay_seconds: 0.01,
+                max_submit_task: 4,
+                max_crawl_task: 128,
+                use_current_thread: false,
+            },
+            Presets::UtlraFast => PerformanceParams {
+                crawler_workers: num_cpu,
+                blocking_workers: num_cpu,
+                crawl_delay_seconds: 0.0,
+                max_submit_task: 8,
+                max_crawl_task: 512,
+                use_current_thread: false,
+            },
+            Presets::SingleThreadFast => PerformanceParams {
+                crawler_workers: 0,
+                blocking_workers: 0,
+                crawl_delay_seconds: 0.0,
+                max_submit_task: 8,
+                max_crawl_task: 256,
+                use_current_thread: true,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn help(&self) -> String {
+        let short = self.info();
+        let params = self.default_performance_values();
+        format!("{short}\n\nDetails:\n{params}")
+    }
+
+    #[must_use]
+    pub fn augment(cmd: clap::Command) -> clap::Command {
+        Presets::value_variants().iter().fold(cmd, |cmd, variant| {
+            if let Some(value) = variant.clone().to_possible_value() {
+                let help = variant.help();
+                cmd.mut_subcommand(value.get_name(), move |s| s.about(help))
+            } else {
+                cmd
+            }
+        })
+    }
+}
+
+#[must_use]
+pub fn load_with_preset(preset: &Presets, overrides: &PerformanceOverrides) -> PerformanceParams {
+    let preset = preset.default_performance_values();
+    PerformanceParams {
+        crawler_workers: overrides.crawler_workers.unwrap_or(preset.crawler_workers),
+        blocking_workers: overrides
+            .blocking_workers
+            .unwrap_or(preset.blocking_workers),
+        crawl_delay_seconds: overrides
+            .crawl_delay_seconds
+            .unwrap_or(preset.crawl_delay_seconds),
+        max_submit_task: overrides.max_submit_task.unwrap_or(preset.max_submit_task),
+        max_crawl_task: overrides.max_crawl_task.unwrap_or(preset.max_crawl_task),
+        use_current_thread: preset.use_current_thread,
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let cmd = Presets::augment(Cli::command());
+    let matches: clap::ArgMatches = cmd.try_get_matches()?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    run(cli)
+}
+
+fn run(args: Cli) -> anyhow::Result<()> {
+    let perf_params = load_with_preset(&args.preset.unwrap_or_default(), &args.perf_params);
+    let crawler_params = args.crawler_params;
+
+    let mut builder = if perf_params.use_current_thread {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
+            .worker_threads(perf_params.crawler_workers)
+            .max_blocking_threads(perf_params.blocking_workers);
+        builder
+    };
+
+    builder
+        .enable_all()
+        .build()?
+        .block_on(async move { tokio_main(crawler_params, perf_params).await })
+}
+
+async fn tokio_main(
+    crawler_params: CrawlerParams,
+    perf_params: PerformanceParams,
+) -> anyhow::Result<()> {
+    let mut crawler = Crawler::new(crawler_params, perf_params).await?;
     crawler.run().await?;
     Ok(())
 }
