@@ -18,10 +18,14 @@
 //! through Docker (see issue #815).
 //!
 //! So far: the process-supervision core (spawn `crawler_rs`, poll whether it's still
-//! running, stop it, read its health file) and the settings a volunteer configures,
-//! persisted as `client.toml`. No window and no update checking yet - those are
-//! follow-ups.
+//! running, stop it, read its health file), the settings a volunteer configures
+//! (persisted as `client.toml`), and `crawler_process` tying the two together into what
+//! the eventual GUI drives. No window and no update checking yet - those are follow-ups.
 
+pub mod crawler_process;
 pub mod health;
 pub mod process;
 pub mod settings;
+
+#[cfg(test)]
+pub mod fake_process;
