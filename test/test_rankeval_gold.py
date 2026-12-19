@@ -6,8 +6,12 @@ Every harness that scores against it goes through gold_scores_for, so this is wh
 "one query, one ranking" rule has to hold.
 """
 
+import gzip
+import json
+
 import pandas as pd
 
+from mwmbl.rankeval.dataset import extension_dataset
 from mwmbl.rankeval.evaluation.evaluate import CLICK_PROPORTIONS, gold_scores_for, latest_ranking
 
 
@@ -56,6 +60,20 @@ def test_gold_scores_ignore_an_earlier_scrape():
     }
 
 
+def test_latest_ranking_keeps_one_scrape_from_a_day_with_several_engines():
+    rankings = pd.DataFrame(
+        [
+            ("piles", "https://bing-first", 1, "2026-12-19", "bing", 1000),
+            ("piles", "https://bing-second", 2, "2026-12-19", "bing", 1000),
+            ("piles", "https://yahoo-first", 1, "2026-12-19", "yahoo", 2000),
+            ("piles", "https://yahoo-second", 2, "2026-12-19", "yahoo", 2000),
+        ],
+        columns=["query", "url", "rank", "date_retrieved", "engine", "scrape_timestamp"],
+    )
+
+    assert list(latest_ranking(rankings)["url"]) == ["https://yahoo-first", "https://yahoo-second"]
+
+
 def test_gold_scores_drop_a_duplicate_url_keeping_the_best_rank():
     rankings = _rankings(
         [
@@ -78,3 +96,21 @@ def test_gold_scores_take_at_most_ten_results():
     assert len(scores) == len(CLICK_PROPORTIONS)
     assert scores["https://result-1"] == CLICK_PROPORTIONS[0]
     assert "https://result-11" not in scores
+
+
+def test_dataset_rows_record_the_engine_and_scrape_time(tmp_path, monkeypatch):
+    scrape = tmp_path / "1" / "v1" / "2026-12-19" / "dataset" / "user" / "batch.json.gz"
+    scrape.parent.mkdir(parents=True)
+    result = {"title": "NHS", "url": "https://nhs", "extract": "Piles", "timestamp": 1}
+    searches = [
+        {"query": "piles", "results": [result], "timestamp": 1000, "engine": "yahoo"},
+        {"query": "piles", "results": [result], "timestamp": 500},
+    ]
+    with gzip.open(scrape, "wt") as f:
+        json.dump({"searchResults": searches}, f)
+    monkeypatch.setattr(extension_dataset, "DOWNLOADS_DIR", tmp_path)
+
+    rows = extension_dataset.create_dataset()
+
+    assert list(rows["engine"]) == ["yahoo", None]
+    assert list(rows["scrape_timestamp"]) == [1000, 500]

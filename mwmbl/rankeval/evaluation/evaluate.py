@@ -38,9 +38,15 @@ def latest_ranking(rankings):
     the ten are not one ranking, and a URL that appears in two scrapes appears twice at
     two different ranks. Keeping only the latest date makes the gold set what it is meant
     to be - one ranking per query.
+
+    One date can still hold several scrapes, e.g. from different volunteers or different
+    engines (Bing, Yahoo, ...). Where rows carry a ``scrape_timestamp`` (datasets built
+    since extension 0.10's uploads), only the latest scrape on that date is kept.
     """
-    latest = rankings["date_retrieved"].max()
-    return rankings[rankings["date_retrieved"] == latest].sort_values("rank")
+    latest = rankings[rankings["date_retrieved"] == rankings["date_retrieved"].max()]
+    if "scrape_timestamp" in latest.columns and latest["scrape_timestamp"].notna().any():
+        latest = latest[latest["scrape_timestamp"] == latest["scrape_timestamp"].max()]
+    return latest.sort_values("rank")
 
 
 def gold_scores_for(rankings) -> dict[str, float]:

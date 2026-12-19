@@ -106,7 +106,13 @@ def download_datasets(workers: int = 16):
 
 
 def create_dataset() -> pd.DataFrame:
-    """Flatten every downloaded scrape into (query, url, snippet, rank) rows."""
+    """Flatten every downloaded scrape into (query, url, snippet, rank) rows.
+
+    Each row also records which search engine the scrape came from (``engine``, e.g.
+    ``bing``; empty before extension 0.10) and when that search was made
+    (``scrape_timestamp``, in milliseconds), which tells apart scrapes of one query
+    taken on the same day.
+    """
     dataset = []
     for path in DOWNLOADS_DIR.glob("**/*.json.gz"):
         date_match = DATE_PATTERN.search(str(path))
@@ -125,6 +131,8 @@ def create_dataset() -> pd.DataFrame:
                         "snippet": row["extract"],
                         "rank": i + 1,
                         "date_retrieved": date_str,
+                        "engine": item.get("engine"),
+                        "scrape_timestamp": item.get("timestamp"),
                     }
                 )
 
