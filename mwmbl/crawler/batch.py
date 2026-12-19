@@ -394,7 +394,7 @@ class SearchResultSet(Schema):
         example=8,
     )
     searchIndex: int = Field(
-        description="Index of the search engine used (internal identifier).",
+        description="Sequence number of this search among those made by the extension install, starting at 1.",
         example=1,
     )
     engine: str | None = Field(
