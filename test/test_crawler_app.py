@@ -185,6 +185,32 @@ def test_dataset_is_stored_under_the_hash_of_the_user_id(client, s3, monkeypatch
     stats.record_dataset.assert_called_once()
 
 
+def test_dataset_keeps_where_each_search_came_from_and_accepts_old_extensions(client, s3, monkeypatch):
+    upload = MagicMock(return_value="dataset.json.gz")
+    monkeypatch.setattr(app, "upload_object", upload)
+    monkeypatch.setattr(app, "stats_manager", MagicMock())
+    search = {"query": "q", "results": [], "timestamp": 1, "duration": 1, "success": False, "resultCount": 0}
+    dataset = _dataset("b" * app.USER_ID_LENGTH)
+    dataset["searchResults"] = [
+        {
+            **search,
+            "searchIndex": 1,
+            "engine": "bing",
+            "instance": "https://searx.example/",
+            "error_message": "No results",
+        },
+        # Extensions before 0.10 send an error object and no engine.
+        {**search, "searchIndex": 2, "error": {"name": "TypeError", "message": "NetworkError"}},
+    ]
+
+    response = client.post("/crawler/dataset", data=dataset, content_type="application/json")
+
+    assert response.status_code == 200
+    new, old = upload.call_args.args[0].searchResults
+    assert (new.engine, new.instance, new.error_message) == ("bing", "https://searx.example/", "No results")
+    assert (old.engine, old.error_message) == (None, None)
+
+
 def test_curated_domains_endpoint_lists_domains_sorted(client, monkeypatch):
     monkeypatch.setattr("mwmbl.curated_domains.get_curated_domains", lambda: {"b.example", "a.example"})
 
