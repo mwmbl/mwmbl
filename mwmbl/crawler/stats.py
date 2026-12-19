@@ -23,6 +23,9 @@ RESULTS_COUNT_KEY = "results-count-{date}"
 USER_RESULTS_COUNT_KEY = "user-results-count-{date}"
 DATASET_QUERIES_COUNT_KEY = "dataset-queries-count-{date}"
 DATASET_RESULTS_COUNT_KEY = "dataset-results-count-{date}"
+DATASET_SEARCHES_COUNT_KEY = "dataset-searches-count-{date}"
+DATASET_SUCCESSFUL_SEARCHES_COUNT_KEY = "dataset-successful-searches-count-{date}"
+DATASET_USERS_KEY = "dataset-users-{date}"
 BLACKLISTED_REMOVED_COUNT_KEY = "blacklisted-removed-count-{date}"
 CRAWLER_VERSION_RESULTS_KEY = "crawler-version-results-{date}"
 CRAWLER_VERSION_DEVICES_KEY = "crawler-version-devices-{date}:{version}"
@@ -35,7 +38,7 @@ RELEASED_CRAWLER_VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
 # payload written by the previous release, which would fail validation.
 USERS_REGISTERED_WEEKLY_KEY = "users-registered-weekly-v2-{week_start}"
 # Dated, so a payload built before UTC midnight is never served after it.
-STATS_CACHE_KEY = "stats-payload-v2-{date}"
+STATS_CACHE_KEY = "stats-payload-v3-{date}"
 LEADERBOARD_CACHE_KEY = "leaderboard-{period}-{date}"
 
 LONG_EXPIRE_SECONDS = 60 * 60 * 24 * 30
@@ -111,6 +114,9 @@ class MwmblStats(BaseModel):
     results_in_index_daily: dict[str, int]
     dataset_queries_daily: dict[str, int]
     dataset_results_daily: dict[str, int]
+    dataset_searches_daily: dict[str, int]
+    dataset_successful_searches_daily: dict[str, int]
+    dataset_users_daily: dict[str, int]
     # Always empty: kept for one release because front-ends older than mwmbl/front-end#94 read it
     # unguarded and would 500 without it.
     blacklisted_results_removed_daily: dict[str, int]
@@ -163,6 +169,9 @@ class StatsManager:
         results_indexed_daily = {}
         dataset_queries_daily = {}
         dataset_results_daily = {}
+        dataset_searches_daily = {}
+        dataset_successful_searches_daily = {}
+        dataset_users_daily = {}
 
         # Collect all unique users over 30 days for users_crawled_30d
         keys = [USERS_KEY.format(date=date - timedelta(days=i)) for i in range(30)]
@@ -193,6 +202,14 @@ class StatsManager:
                 dataset_results_count = 0
             dataset_results_daily[str(date_i)] = dataset_results_count
 
+            dataset_searches_daily[str(date_i)] = int(
+                self.redis.get(DATASET_SEARCHES_COUNT_KEY.format(date=date_i)) or 0
+            )
+            dataset_successful_searches_daily[str(date_i)] = int(
+                self.redis.get(DATASET_SUCCESSFUL_SEARCHES_COUNT_KEY.format(date=date_i)) or 0
+            )
+            dataset_users_daily[str(date_i)] = self.redis.scard(DATASET_USERS_KEY.format(date=date_i))
+
         index_stats = get_counts()
 
         user_results_count_key = USER_RESULTS_COUNT_KEY.format(date=date_time.date())
@@ -207,6 +224,9 @@ class StatsManager:
             top_user_results=user_results_counts,
             dataset_queries_daily=dataset_queries_daily,
             dataset_results_daily=dataset_results_daily,
+            dataset_searches_daily=dataset_searches_daily,
+            dataset_successful_searches_daily=dataset_successful_searches_daily,
+            dataset_users_daily=dataset_users_daily,
             blacklisted_results_removed_daily={},
             users_registered_weekly=registrations.total(),
             users_verified_weekly=registrations.verified,
@@ -457,3 +477,21 @@ class StatsManager:
         dataset_results_count_key = DATASET_RESULTS_COUNT_KEY.format(date=dataset_date)
         self.redis.incrby(dataset_results_count_key, num_successful_results)
         self.redis.expire(dataset_results_count_key, LONG_EXPIRE_SECONDS)
+
+        # Searches attempted, not just results: most failures used to be invisible, and the
+        # success rate is what says whether the extension's search sources are working.
+        num_searches = len(hashed_dataset.searchResults)
+        num_successful_searches = sum(
+            1 for search_result_set in hashed_dataset.searchResults if search_result_set.success
+        )
+        for key_template, count in [
+            (DATASET_SEARCHES_COUNT_KEY, num_searches),
+            (DATASET_SUCCESSFUL_SEARCHES_COUNT_KEY, num_successful_searches),
+        ]:
+            key = key_template.format(date=dataset_date)
+            self.redis.incrby(key, count)
+            self.redis.expire(key, LONG_EXPIRE_SECONDS)
+
+        dataset_users_key = DATASET_USERS_KEY.format(date=dataset_date)
+        self.redis.sadd(dataset_users_key, hashed_dataset.user_id_hash)
+        self.redis.expire(dataset_users_key, LONG_EXPIRE_SECONDS)

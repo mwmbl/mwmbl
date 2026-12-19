@@ -9,7 +9,14 @@ from types import SimpleNamespace
 import fakeredis
 import pytest
 
-from mwmbl.crawler.stats import DATASET_QUERIES_COUNT_KEY, DATASET_RESULTS_COUNT_KEY, StatsManager
+from mwmbl.crawler.stats import (
+    DATASET_QUERIES_COUNT_KEY,
+    DATASET_RESULTS_COUNT_KEY,
+    DATASET_SEARCHES_COUNT_KEY,
+    DATASET_SUCCESSFUL_SEARCHES_COUNT_KEY,
+    DATASET_USERS_KEY,
+    StatsManager,
+)
 from mwmbl.tinysearchengine.indexer import Document
 from mwmbl.utils import add_term_info, add_term_infos, batch, get_domain
 
@@ -69,10 +76,10 @@ def test_documents_without_a_term_are_tagged_and_unmatched_ones_dropped():
     assert result[1].term is not None
 
 
-def _dataset(day: str, successes: list[int]):
+def _dataset(day: str, successes: list[int], user_id_hash: str = "user-a"):
     results = [SimpleNamespace(success=True, results=[None] * n) for n in successes]
     results.append(SimpleNamespace(success=False, results=[None] * 50))
-    return SimpleNamespace(date=day, queryDataset=[None] * 3, searchResults=results)
+    return SimpleNamespace(date=day, user_id_hash=user_id_hash, queryDataset=[None] * 3, searchResults=results)
 
 
 def test_dataset_submissions_count_queries_and_only_successful_results():
@@ -83,6 +90,20 @@ def test_dataset_submissions_count_queries_and_only_successful_results():
     day = date(2024, 3, 5)
     assert int(redis.get(DATASET_QUERIES_COUNT_KEY.format(date=day))) == 3
     assert int(redis.get(DATASET_RESULTS_COUNT_KEY.format(date=day))) == 7
+
+
+def test_dataset_submissions_count_searches_successes_and_distinct_users():
+    redis = fakeredis.FakeStrictRedis()
+    stats = StatsManager(redis)
+
+    stats.record_dataset(_dataset("2024-03-05", [2, 5], user_id_hash="user-a"))
+    stats.record_dataset(_dataset("2024-03-05", [1], user_id_hash="user-a"))
+    stats.record_dataset(_dataset("2024-03-05", [], user_id_hash="user-b"))
+
+    day = date(2024, 3, 5)
+    assert int(redis.get(DATASET_SEARCHES_COUNT_KEY.format(date=day))) == 6
+    assert int(redis.get(DATASET_SUCCESSFUL_SEARCHES_COUNT_KEY.format(date=day))) == 3
+    assert redis.scard(DATASET_USERS_KEY.format(date=day)) == 2
 
 
 def test_a_dataset_with_an_unreadable_date_is_counted_today(monkeypatch):

@@ -397,6 +397,21 @@ class SearchResultSet(Schema):
         description="Index of the search engine used (internal identifier).",
         example=1,
     )
+    engine: str | None = Field(
+        default=None,
+        description="The SearXNG engine the results came from, such as `bing`. Absent before extension 0.10.",
+        example="bing",
+    )
+    instance: str | None = Field(
+        default=None,
+        description="The SearXNG instance searched. Absent before extension 0.10.",
+        example="https://searx.example/",
+    )
+    error_message: str | None = Field(
+        default=None,
+        description="Why the search failed, when `success` is false. Absent before extension 0.10.",
+        example="Rate limited (HTTP 429)",
+    )
 
 
 class DatasetRequest(Schema):
