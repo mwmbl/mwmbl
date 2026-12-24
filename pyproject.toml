@@ -64,17 +64,6 @@ dependencies = [
     "protego>=0.7.0",
 ]
 
-[project.optional-dependencies]
-indexer = [
-    "ujson==4.3.0",
-    "warcio==1.7.4",
-    "idna==3.3",
-    "langdetect==1.0.9",
-    "pyarrow==6.0.0",
-    "pyspark==3.2.0",
-    "Levenshtein==0.16.0",
-]
-
 [project.scripts]
 mwmbl-tinysearchengine = "mwmbl.main:run"
 
