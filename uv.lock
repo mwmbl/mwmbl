@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.11.*"
 
 [manifest]
@@ -982,7 +982,7 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'indexer'", specifier = "==6.0.0" },
     { name = "pybloomfiltermmap3", specifier = ">=0.6.0" },
     { name = "pydistinct", specifier = ">=0.6.4" },
-    { name = "pyspark", marker = "extra == 'indexer'", specifier = "==3.2.0" },
+    { name = "pyspark", marker = "extra == 'indexer'", specifier = "==3.5.8" },
     { name = "pyyaml", specifier = "==6.0" },
     { name = "redis", extras = ["hiredis"], specifier = ">=5.0.1" },
     { name = "requests", specifier = ">=2.27.1" },
@@ -1262,11 +1262,11 @@ wheels = [
 
 [[package]]
 name = "py4j"
-version = "0.10.9.2"
+version = "0.10.9.9"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/19/77/2b0efd0da6189e24ff2cc07952d1d48e4406d8a8c704d4445d222ab3eec8/py4j-0.10.9.2.tar.gz", hash = "sha256:624f97c363b8dd84822bc666b12fa7f7d97824632b2ff3d852cc491359ce7615", size = 739182, upload-time = "2021-02-27T09:25:30.726Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/31/0b210511177070c8d5d3059556194352e5753602fa64b85b7ab81ec1a009/py4j-0.10.9.9.tar.gz", hash = "sha256:f694cad19efa5bd1dee4f3e5270eb406613c974394035e5bfc4ec1aba870b879", size = 761089, upload-time = "2025-01-15T03:53:18.624Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/e2/543019a6e620b759a59f134158b4595766f9bf520a1081a2ba1a1809ba32/py4j-0.10.9.2-py2.py3-none-any.whl", hash = "sha256:bf0485388e415ff26710d2dc719cb0ede16cf1164b1ee757e0ebb2e98c471521", size = 198796, upload-time = "2021-02-27T09:25:29.46Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/db/ea0203e495be491c85af87b66e37acfd3bf756fd985f87e46fc5e3bf022c/py4j-0.10.9.9-py2.py3-none-any.whl", hash = "sha256:c7c26e4158defb37b0bb124933163641a2ff6e3a3913f7811b0ddbe07ed61533", size = 203008, upload-time = "2025-01-15T03:53:15.648Z" },
 ]
 
 [[package]]
@@ -1387,12 +1387,12 @@ crypto = [
 
 [[package]]
 name = "pyspark"
-version = "3.2.0"
+version = "3.5.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "py4j" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/0e/4528c9703863fc4df49fd4425c6f15ee5f370cff9e43cea3f8076b034e3f/pyspark-3.2.0.tar.gz", hash = "sha256:bfea06179edbfb4bc76a0f470bd3c38e12f00e1023e3ad0373558d07cff102ab", size = 281310942, upload-time = "2021-10-18T08:17:19.767Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/80/5a/3806f44eb47387e8af803508cdd6bbc0df784febf4dc010700be04a1ff89/pyspark-3.5.8.tar.gz", hash = "sha256:54cca0767b21b40e3953ad1d30f8601c53abf9cbda763653289cdcfcac52313c", size = 317817299, upload-time = "2026-01-15T11:46:14.487Z" }
 
 [[package]]
 name = "pytest"
