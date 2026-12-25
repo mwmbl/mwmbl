@@ -62,6 +62,10 @@ urlpatterns = [
     # searches (/?q=...), so the query string has to survive the redirect.
     path("", RedirectView.as_view(url=settings.FRONTEND_URL, permanent=True, query_string=True)),
     re_path(r"^stats/?$", RedirectView.as_view(url=f"{settings.FRONTEND_URL}/stats", permanent=True)),
+    re_path(
+        r"^app/domain-submissions(/new)?/?$",
+        RedirectView.as_view(url=f"{settings.FRONTEND_URL}/domain-submissions", permanent=True),
+    ),
     # TODO: these are the old APIs, deprecated and to be removed once all clients have moved over
     path("search/", search.create_router(ranker, "0.1").urls),
     path("crawler/", crawler.create_router(ranker, version="0.1").urls),

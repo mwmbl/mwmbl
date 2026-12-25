@@ -183,6 +183,14 @@ server {
   {{ if $.CLIENT_MAX_BODY_SIZE }}client_max_body_size {{ $.CLIENT_MAX_BODY_SIZE }};{{ end }}
   include {{ $.DOKKU_ROOT }}/{{ $.APP }}/nginx.conf.d/*.conf;
 
+  ## The legal pages moved to the front end. nginx serves /static/ itself, so Django can't redirect these.
+  location /static/terms-and-conditions {
+    return 301 https://mwmbl.org/terms;
+  }
+  location /static/data-privacy {
+    return 301 https://mwmbl.org/privacy;
+  }
+
   ## Static file hosting
   location /static/ {
     alias /var/lib/dokku/data/storage/{{ $.APP }}/;
