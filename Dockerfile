@@ -49,9 +49,11 @@ COPY rust/index_server /app/rust/index_server
 # package in the venv rather than a link back to /app, which the final stage lacks.
 RUN UV_PROJECT_ENVIRONMENT=/venv uv sync --frozen --no-dev --no-editable
 
-# Copy libxgboost.so (prebuilt by the xgb crate) into the mwmbl_rank package
-# directory and patch the extension's RPATH so it finds the library at runtime.
-RUN SODIR=/venv/lib/python3.11/site-packages/mwmbl_rank && \
+# Copy libxgboost.so (prebuilt by the xgb crate) next to the compiled mwmbl_rank
+# extension module and patch its RPATH so it finds the library at runtime. mwmbl_rank
+# has no __init__.py, so maturin installs it as a flat module file directly under
+# site-packages rather than inside a mwmbl_rank/ package directory.
+RUN SODIR=/venv/lib/python3.11/site-packages && \
     cp /app/mwmbl_rank/target/release/deps/libxgboost.so "$SODIR/" && \
     patchelf --set-rpath '$ORIGIN' "$SODIR/mwmbl_rank.cpython-311-x86_64-linux-gnu.so"
 
