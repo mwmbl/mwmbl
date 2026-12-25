@@ -53,7 +53,12 @@ optional = true
 [build-dependencies.dunce]
 version = "1.0.5"
 
+# mwmbl patch: default-tls pulls in native-tls -> openssl-sys, which links the system
+# libssl/libcrypto and refuses to build against anything newer than OpenSSL 3.x. This
+# crate only uses reqwest to fetch a prebuilt libxgboost.so from GitHub, so pure-Rust
+# rustls-tls (bundled webpki roots) avoids the system OpenSSL version entirely.
 [build-dependencies.reqwest]
 version = "0.12.15"
-features = ["blocking"]
+default-features = false
+features = ["blocking", "rustls-tls"]
 optional = true
