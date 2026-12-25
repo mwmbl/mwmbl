@@ -58,8 +58,9 @@ urlpatterns = [
     path("admin/dropped-pages/", dropped_pages_view, name="dropped_pages"),
     path("admin/", admin.site.urls),
     path("accounts/", include("allauth.urls")),
-    # The Django UI moved to the front end; keep old links working.
-    path("", RedirectView.as_view(url=settings.FRONTEND_URL, permanent=True)),
+    # The Django UI moved to the front end; keep old links working. Most requests here are
+    # searches (/?q=...), so the query string has to survive the redirect.
+    path("", RedirectView.as_view(url=settings.FRONTEND_URL, permanent=True, query_string=True)),
     re_path(r"^stats/?$", RedirectView.as_view(url=f"{settings.FRONTEND_URL}/stats", permanent=True)),
     # TODO: these are the old APIs, deprecated and to be removed once all clients have moved over
     path("search/", search.create_router(ranker, "0.1").urls),
