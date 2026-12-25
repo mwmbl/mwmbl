@@ -156,44 +156,6 @@ FRONTEND_URL = "https://mwmbl.org"
 
 LOGIN_REDIRECT_URL = "/"
 
-FOOTER_LINKS = [
-    {
-        "name": "Donate",
-        "icon": "ph-currency-dollar-bold",
-        "href": "https://opencollective.com/mwmbl",
-    },
-    {
-        "name": "Matrix",
-        "icon": "ph-chat-circle-text-bold",
-        "href": "https://matrix.to/#/#mwmbl:matrix.org",
-    },
-    {
-        "name": "Book",
-        "icon": "ph-book-bold",
-        "href": "https://book.mwmbl.org",
-    },
-    {
-        "name": "Blog",
-        "icon": "ph-browser-bold",
-        "href": "https://blog.mwmbl.org",
-    },
-    {
-        "name": "GitHub",
-        "icon": "ph-github-logo-bold",
-        "href": "https://github.com/mwmbl/mwmbl",
-    },
-    {
-        "name": "YouTube",
-        "icon": "ph-youtube-logo-bold",
-        "href": "https://www.youtube.com/@mwmbl",
-    },
-    {
-        "name": "Discord",
-        "icon": "ph-discord-logo-bold",
-        "href": "https://discord.gg/2BGSUYFdkD",
-    },
-]
-
 
 DATA_UPLOAD_MAX_NUMBER_FIELDS = None
 

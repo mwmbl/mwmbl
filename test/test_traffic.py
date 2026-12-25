@@ -95,9 +95,6 @@ def test_the_chain_runs_sync_because_of_allauth():
 @pytest.mark.parametrize(
     "path,query,expected_endpoint",
     [
-        ("/", {"q": "python"}, "ui_search"),
-        ("/app/home/", {"q": "pyth"}, "ui_keystroke"),
-        ("/app/home/", {"q": "python", "external": "1"}, "ui_search"),
         ("/api/v1/search/", {"s": "python"}, "v1_search"),
         ("/api/v2/search/", {"q": "python"}, "v2_search"),
         ("/api/v2/search/complete", {"q": "pyth"}, "v2_complete"),
@@ -113,7 +110,7 @@ def test_each_kind_of_search_lands_in_its_own_bucket(counting, client, path, que
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("path,query", [("/", {}), ("/app/home/", {}), ("/api/v1/docs", {})])
+@pytest.mark.parametrize("path,query", [("/", {}), ("/api/v1/docs", {})])
 def test_requests_that_are_not_searches_are_not_counted(counting, client, path, query):
     client.get(path, query, **BROWSER_HEADERS)
 
@@ -135,9 +132,8 @@ def test_every_search_route_has_a_label():
         name
         for name in view_names(get_resolver())
         if name.split(":")[-1] in {"search", "complete", "raw", "super_search"}
-        or name in {traffic.UI_INDEX_VIEW_NAME, traffic.UI_FRAGMENT_VIEW_NAME}
     }
-    labelled = set(traffic.ENDPOINT_LABELS) | {traffic.UI_INDEX_VIEW_NAME, traffic.UI_FRAGMENT_VIEW_NAME}
+    labelled = set(traffic.ENDPOINT_LABELS)
 
     assert searchy - labelled == set()
 

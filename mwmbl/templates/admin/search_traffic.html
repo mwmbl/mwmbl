@@ -54,9 +54,7 @@
         <h2>Requests per day</h2>
         {% include "admin/_traffic_table.html" with table=by_day column_header="Endpoint" label_date=1 %}
         <p class="note">
-          Endpoints with no traffic are left out. <code>ui_search</code> and
-          <code>ui_keystroke</code> are the Django UI, split because only the debounced request
-          carries <code>external=1</code> and without that the UI reads about tenfold busier.
+          Endpoints with no traffic are left out.
         </p>
       </div>
 
