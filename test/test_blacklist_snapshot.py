@@ -240,7 +240,7 @@ def test_build_snapshot_omits_curated_domains(monkeypatch):
 
 
 def test_build_snapshot_clears_the_apex_for_a_www_approval(monkeypatch):
-    """DomainSubmissionForm stores the submitted netloc, so an approval for
+    """The platform API's submit_domain stores the submitted netloc, so an approval for
     www.contactmusic.com has to clear the apex entry the blocklist actually holds."""
     monkeypatch.setattr(blacklist_snapshot, "get_curated_domains", lambda: {"www.contactmusic.test"})
     provider = CombinedBlacklistProvider([FakeRemoteProvider({"contactmusic.test"})])

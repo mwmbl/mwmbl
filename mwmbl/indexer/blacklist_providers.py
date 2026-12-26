@@ -36,8 +36,9 @@ def domain_and_parents(domain: str) -> list[str]:
 def domains_to_unblock(curated_domains: Set[str]) -> Set[str]:
     """The blocklist entries these curated domains should clear.
 
-    DomainSubmissionForm.clean_name stores whatever netloc was submitted, so an approval can
-    arrive as www.contactmusic.com while the blocklist holds the apex contactmusic.com.
+    The platform API's submit_domain stores whatever netloc normalize_domain leaves, so an
+    approval can arrive as www.contactmusic.com while the blocklist holds the apex
+    contactmusic.com.
     Stripping the www. covers that; nothing deeper is stripped, because clearing an apex
     entry on the strength of an approved subdomain would unblock every one of its siblings.
     """

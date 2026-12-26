@@ -66,14 +66,14 @@ def test_requests_are_counted_per_endpoint_per_day(redis_client):
     yesterday = utc_today() - timedelta(days=1)
     record(redis_client, "v1_search", count=10)
     record(redis_client, "v1_search", day=yesterday, count=4)
-    record(redis_client, "ui_search", count=3)
+    record(redis_client, "v2_search", count=3)
 
     days, counts = window(2)
     table = admin_views._requests_by_label(counts, admin_views.DAY, days)
 
     # Busiest first, the ten endpoints with no traffic absent rather than zero rows, and the
     # columns running from today backwards as _traffic_days orders them.
-    assert [row["endpoint"] for row in table["rows"]] == ["v1_search", "ui_search"]
+    assert [row["endpoint"] for row in table["rows"]] == ["v1_search", "v2_search"]
     assert len(traffic.ALL_ENDPOINT_LABELS) > 2
     assert table["rows"][0]["counts"] == [10, 4]
     assert table["rows"][0]["total"] == 14
@@ -86,7 +86,7 @@ def test_the_splits_slice_the_same_requests(redis_client):
     they disagree, one of them is dropping a dimension of the key."""
     record(redis_client, "v1_search", headers="neither", status="2xx", count=7)
     record(redis_client, "v1_search", headers="user_agent", status="4xx", count=2)
-    record(redis_client, "ui_keystroke", headers="user_agent+language", status="2xx", count=5)
+    record(redis_client, "legacy_search", headers="user_agent+language", status="2xx", count=5)
 
     days, counts = window(1)
     by_day = admin_views._requests_by_label(counts, admin_views.DAY, days)
@@ -102,14 +102,14 @@ def test_the_page_reads_what_the_middleware_writes(redis_client, settings, rf):
     """The two sides label an endpoint in different places, so a request the middleware
     counts under a label the page does not read shows up here rather than as a silent zero."""
     settings.SEARCH_TRAFFIC_COUNTING = True
-    request = rf.get("/app/home/", {"q": "test", "external": "1"}, HTTP_USER_AGENT="Firefox")
-    request.resolver_match = type("Match", (), {"view_name": "home"})()
+    request = rf.get("/api/v1/search/", {"s": "test"}, HTTP_USER_AGENT="Firefox")
+    request.resolver_match = type("Match", (), {"view_name": "api-v1:search"})()
 
     traffic.record_request(request, type("Response", (), {"status_code": 200})())
 
     days, counts = window(1)
     table = admin_views._requests_by_label(counts, admin_views.DAY, days)
-    assert [(row["endpoint"], row["total"]) for row in table["rows"]] == [("ui_search", 1)]
+    assert [(row["endpoint"], row["total"]) for row in table["rows"]] == [("v1_search", 1)]
 
 
 def test_user_agents_are_summed_across_days_and_ranked(redis_client):

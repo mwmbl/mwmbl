@@ -35,22 +35,7 @@ from mwmbl.api import api as v1_api
 from mwmbl.api import register_routers, v2_api
 from mwmbl.search_setup import combined_ranker, ranker, tiny_index
 from mwmbl.tinysearchengine import search
-from mwmbl.views import (
-    CurationDetailView,
-    CurationFlagListView,
-    CurationsView,
-    DomainSubmissionListView,
-    add_url,
-    approve,
-    domain_view,
-    flag_curation,
-    flag_curation_update,
-    home_fragment,
-    index,
-    memory_view,
-    revert_current_curation,
-    submit_domain,
-)
+from mwmbl.views import memory_view
 
 # Initialise the unified v1 API by registering all sub-routers with their runtime dependencies.
 # This must be called before urlpatterns is evaluated.
@@ -73,21 +58,14 @@ urlpatterns = [
     path("admin/dropped-pages/", dropped_pages_view, name="dropped_pages"),
     path("admin/", admin.site.urls),
     path("accounts/", include("allauth.urls")),
-    path("", index, name="index"),
-    # The stats page moved to the front end; keep the old api.mwmbl.org/stats links working.
+    # The Django UI moved to the front end; keep old links working. Most requests here are
+    # searches (/?q=...), so the query string has to survive the redirect.
+    path("", RedirectView.as_view(url=settings.FRONTEND_URL, permanent=True, query_string=True)),
     re_path(r"^stats/?$", RedirectView.as_view(url=f"{settings.FRONTEND_URL}/stats", permanent=True)),
-    path("app/home/", home_fragment, name="home"),
-    path("app/add/", add_url, name="add_url"),
-    path("app/domain-submissions/", DomainSubmissionListView.as_view(), name="domain_submissions"),
-    path("app/domain-submissions/new", submit_domain, name="submit_domain"),
-    path("app/approve/", approve, name="approve"),
-    path("app/revert-current/", revert_current_curation, name="revert_current"),
-    path("app/curations/", CurationsView.as_view(), name="curations"),
-    path("app/curations/<int:pk>/", CurationDetailView.as_view(), name="curation"),
-    path("app/curations/<int:curation_id>/flag/", flag_curation, name="flag_curation"),
-    path("app/flags/curation", CurationFlagListView.as_view(), name="flag_curation_list"),
-    path("app/flags/curation/<int:flag_curation_id>/update", flag_curation_update, name="flag_curation_update"),
-    path("app/domains/<str:domain>/", domain_view, name="domain"),
+    re_path(
+        r"^app/domain-submissions(/new)?/?$",
+        RedirectView.as_view(url=f"{settings.FRONTEND_URL}/domain-submissions", permanent=True),
+    ),
     # TODO: these are the old APIs, deprecated and to be removed once all clients have moved over
     path("search/", search.create_router(ranker, "0.1").urls),
     path("crawler/", crawler.create_router(ranker, version="0.1").urls),

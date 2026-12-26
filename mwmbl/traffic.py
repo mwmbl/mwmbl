@@ -50,26 +50,7 @@ ENDPOINT_LABELS = {
     "api-v2:super_search": "super_search",
 }
 
-# The Django UI is two views and three kinds of request, so it cannot be a straight lookup.
-UI_INDEX_VIEW_NAME = "index"
-UI_FRAGMENT_VIEW_NAME = "home"
-UI_SEARCH_LABEL = "ui_search"
-UI_KEYSTROKE_LABEL = "ui_keystroke"
-
-ALL_ENDPOINT_LABELS = sorted(set(ENDPOINT_LABELS.values()) | {UI_SEARCH_LABEL, UI_KEYSTROKE_LABEL})
-
-
-def _ui_endpoint_label(request: HttpRequest) -> Optional[str]:
-    """Which of the Django UI's three kinds of request this is.
-
-    Without the keystroke split the UI's search count is inflated roughly tenfold:
-    home_fragment is hit on every keystroke and only the debounced call carries external=1.
-    """
-    if not request.GET.get("q"):
-        return None
-    if request.resolver_match.view_name == UI_INDEX_VIEW_NAME:
-        return UI_SEARCH_LABEL
-    return UI_SEARCH_LABEL if request.GET.get("external") == "1" else UI_KEYSTROKE_LABEL
+ALL_ENDPOINT_LABELS = sorted(set(ENDPOINT_LABELS.values()))
 
 
 def endpoint_label(request: HttpRequest) -> Optional[str]:
@@ -81,10 +62,7 @@ def endpoint_label(request: HttpRequest) -> Optional[str]:
     """
     if request.resolver_match is None:
         return None
-    view_name = request.resolver_match.view_name
-    if view_name in (UI_INDEX_VIEW_NAME, UI_FRAGMENT_VIEW_NAME):
-        return _ui_endpoint_label(request)
-    return ENDPOINT_LABELS.get(view_name)
+    return ENDPOINT_LABELS.get(request.resolver_match.view_name)
 
 
 # The one split on the request counter, and a description rather than a judgement: which of

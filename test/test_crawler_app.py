@@ -225,3 +225,30 @@ def test_old_stats_page_redirects_to_the_front_end(client, path):
 
     assert response.status_code == 301
     assert response["Location"] == "https://mwmbl.org/stats"
+
+
+@pytest.mark.parametrize(
+    "path,location",
+    [("/", "https://mwmbl.org"), ("/?q=open+source", "https://mwmbl.org?q=open+source")],
+)
+def test_old_search_page_redirects_to_the_front_end_with_its_query(client, path, location):
+    response = client.get(path)
+
+    assert response.status_code == 301
+    assert response["Location"] == location
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/app/domain-submissions",
+        "/app/domain-submissions/",
+        "/app/domain-submissions/new",
+        "/app/domain-submissions/?page=2",
+    ],
+)
+def test_old_domain_submission_pages_redirect_to_the_front_end(client, path):
+    response = client.get(path)
+
+    assert response.status_code == 301
+    assert response["Location"] == "https://mwmbl.org/domain-submissions"

@@ -17,8 +17,6 @@ import {setupResultsLoadedListener} from "./utils/events.js";
 
   if (!redirected) {
     // Load components only after redirects are checked.
-    import("./components/molecules/add-button.js");
-    import("./components/molecules/add-result.js");
     import("./components/molecules/result.js");
   }
 })();

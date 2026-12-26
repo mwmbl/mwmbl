@@ -48,24 +48,11 @@
 <body>
   {% csrf_token %}
   <mwmbl-app></mwmbl-app>
-    {% include "_search_bar.html" %}
     <main>
       <div class="main">
         {% block content %}{% endblock %}
       </div>
     </main>
-  <div class="footer">
-    <ul class="footer-list">
-      {% for link in footer_links %}
-        <li class="footer-item">
-          <a href="{{ link.href }}" class="footer-link" target="__blank">
-            <i class="{{ link.icon }}"></i>
-            <span>{{ link.name }}</span>
-          </a>
-        </li>
-      {% endfor %}
-    </ul>
-  </div>
 {% vite_asset 'index.js' %}
 {% vite_legacy_polyfills %}
 {% vite_legacy_asset 'index-legacy.js' %}

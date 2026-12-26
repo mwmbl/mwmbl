@@ -180,7 +180,7 @@ def test_the_shares_are_of_every_served_search(counting, client):
     search(client, "203.0.113.2")
     # A served search the trim would have dropped, and traffic that is not a typed search.
     counting.incrby(
-        traffic.REQUEST_COUNT_KEY.format(date=utc_today(), endpoint="ui_search", headers="neither", status="2xx"), 4
+        traffic.REQUEST_COUNT_KEY.format(date=utc_today(), endpoint="v2_search", headers="neither", status="2xx"), 4
     )
     client.get("/api/v1/search/raw", {"s": "python"})
 

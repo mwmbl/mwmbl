@@ -29,7 +29,7 @@ from datetime import date, datetime, time, timedelta, timezone
 import redis
 from django.http import HttpRequest
 
-IDENTITY_ENDPOINTS = {"legacy_search", "v1_search", "v2_search", "ui_search"}
+IDENTITY_ENDPOINTS = {"legacy_search", "v1_search", "v2_search"}
 
 WINDOW_DAYS = 7
 
