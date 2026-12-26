@@ -158,7 +158,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[cfg(feature = "use_prebuilt_xgb")]
 fn web_copy(web_src: &str, target: &str) -> Result<()> {
     dbg!(&web_src);
-    let resp = reqwest::blocking::get(web_src)?;
+    // error_for_status turns a non-2xx response (e.g. GitHub rate-limiting the runner) into an
+    // Err here. Without it reqwest happily writes the HTML error page to disk as if it were the
+    // library, and the failure only surfaces several build steps later as a baffling linker
+    // error ("unknown directive: <") when it tries to link against that HTML as an ELF object.
+    let resp = reqwest::blocking::get(web_src)?.error_for_status()?;
     let body = resp.bytes()?;
     std::fs::write(target, &body)?;
     Ok(())
