@@ -269,8 +269,7 @@ class Ranker:
 
     def search(self, s: str, additional_results: list[Document], use_external_search: bool = True) -> list[Document]:
         # use_external_search=False is how the search-as-you-type path avoids a Wikipedia
-        # call per keystroke; get_results has taken the flag all along, but only complete()
-        # could reach it. See mwmbl.views.
+        # call per keystroke; get_results has taken the flag all along.
         results, _, _ = self.get_results(s, additional_results, use_external_search)
         return self._drop_repeated_urls(results)
 
