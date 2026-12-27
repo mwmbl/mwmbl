@@ -35,7 +35,6 @@ from mwmbl.api import api as v1_api
 from mwmbl.api import register_routers, v2_api
 from mwmbl.search_setup import combined_ranker, ranker, tiny_index
 from mwmbl.tinysearchengine import search
-from mwmbl.views import memory_view
 
 # Initialise the unified v1 API by registering all sub-routers with their runtime dependencies.
 # This must be called before urlpatterns is evaluated.
@@ -78,6 +77,5 @@ urlpatterns = [
     path("api/v1/crawler/docs", RedirectView.as_view(url="/api/v1/docs", permanent=True)),
     path("api/v1/platform/docs", RedirectView.as_view(url="/api/v1/docs", permanent=True)),
     path("api/v1/evaluate/docs", RedirectView.as_view(url="/api/v1/docs", permanent=True)),
-    path("debug/memory", memory_view, name="memory"),
     path("sentry-debug/", trigger_error),
 ] + debug_toolbar_urls()
