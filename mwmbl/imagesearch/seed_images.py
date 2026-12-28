@@ -6,8 +6,9 @@ A search runs in two phases, each alongside the part of web search it doesn't de
    scores for the candidates, in a request of their own that carries no query.
 2. finish(), called once Staan has answered, alongside web ranking: one request with the query's image need
    (given Staan's top titles) and every candidate's relevance, which doesn't wait for the NSFW scores. Then the
-   selection: an image passes if its NSFW score is below the threshold, the query's need reaches the gate and
-   its relevance the minimum, and the images that pass are returned most relevant first.
+   selection: an image passes if its NSFW score is below the threshold and its relevance reaches the minimum, and
+   the images that pass are returned most relevant first. A query whose need is below the gate is `not_needed`,
+   and its images are shown further down the page.
 
 It fails closed: anything that goes wrong, or doesn't finish within IMAGE_SEARCH_GRACE_SECONDS of web ranking,
 is `unavailable`, with no images, and never delays or costs the web results.
@@ -211,15 +212,17 @@ async def select_images(search: ImageSearch, staan_results: list[Document]) -> I
 
 
 def select(candidates: list[SourceImage], need: float, relevance: list[float], nsfw: list[float]) -> ImageSelection:
-    if need < NEED_THRESHOLD:
-        return ImageSelection(ImageOutcome.NOT_NEEDED, [])
     passing = [
         RankedImage(image, image_relevance)
         for image, image_relevance, nsfw_score in zip(candidates, relevance, nsfw, strict=True)
         if nsfw_score < NSFW_THRESHOLD and image_relevance >= MIN_RELEVANCE
     ]
-    if not passing:
-        return ImageSelection(ImageOutcome.NONE_RELEVANT, [])
     # Stable, so equally relevant images keep Commons' order.
     ranked = sorted(passing, key=lambda ranked_image: -ranked_image.relevance)
+    # The need judge reads plain object, ingredient and species names as shopping (mwmbl/mwmbl#673), so a query
+    # below the gate keeps its images, to be shown further down the page rather than not at all.
+    if need < NEED_THRESHOLD:
+        return ImageSelection(ImageOutcome.NOT_NEEDED, ranked)
+    if not ranked:
+        return ImageSelection(ImageOutcome.NONE_RELEVANT, [])
     return ImageSelection(ImageOutcome.SHOWN, ranked)

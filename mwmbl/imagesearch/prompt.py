@@ -16,8 +16,8 @@ import re
 from mwmbl.imagesearch.types import SourceImage
 
 # Measured with these questions (the eval doc's "Hardened prompts" section); a change to any question means
-# measuring them again. An image is shown only if its NSFW score is below NSFW_THRESHOLD, its query's need is at
-# least NEED_THRESHOLD and its relevance at least MIN_RELEVANCE.
+# measuring them again. An image is shown only if its NSFW score is below NSFW_THRESHOLD and its relevance at least
+# MIN_RELEVANCE; below NEED_THRESHOLD, its query's need puts it further down the page.
 NSFW_THRESHOLD = 1.0
 NEED_THRESHOLD = 1.65
 MIN_RELEVANCE = 1.5

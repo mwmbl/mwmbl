@@ -862,6 +862,41 @@ def test_web_results_are_kept_when_no_images_are_shown(client, access_token, fre
 
 
 @pytest.mark.django_db
+def test_images_a_query_needs_lead_the_page(client, access_token, fresh_quota, stub_sources, stub_images):
+    stub_sources(index=(INDEX_RESULT, PANDA_WEB_RESULT))
+
+    assert _images(client, access_token).json()["images_position"] == 0
+
+
+@pytest.mark.django_db
+def test_images_a_query_doesnt_need_are_shown_further_down(
+    client, access_token, fresh_quota, stub_sources, stub_images, settings
+):
+    settings.IMAGES_LOW_NEED_POSITION = 1
+    stub_images.selection = ImageSelection(ImageOutcome.NOT_NEEDED, [RankedImage(PANDA, 2.9)])
+    stub_sources(index=(INDEX_RESULT,))
+
+    body = _images(client, access_token).json()
+
+    assert body["image_outcome"] == "not_needed"
+    assert [image["title"] for image in body["images"]] == ["Red panda.jpg"]
+    assert body["images_position"] == 1
+
+
+@pytest.mark.django_db
+def test_a_low_need_strip_is_never_placed_past_the_last_result(
+    client, access_token, fresh_quota, stub_sources, stub_images, settings
+):
+    settings.IMAGES_LOW_NEED_POSITION = 10
+    stub_images.selection = ImageSelection(ImageOutcome.NOT_NEEDED, [RankedImage(PANDA, 2.9)])
+    stub_sources(index=(INDEX_RESULT,))
+
+    body = _images(client, access_token).json()
+
+    assert body["images_position"] == len(body["results"])
+
+
+@pytest.mark.django_db
 def test_switched_off_images_are_unavailable_without_asking_commons(
     client, access_token, fresh_quota, stub_sources, stub_images, settings, monkeypatch
 ):

@@ -98,10 +98,17 @@ async def test_relevance_is_asked_about_every_candidate_without_waiting_for_nsfw
     assert "red panda" not in str(nsfw_request["state"])
 
 
-async def test_a_query_below_the_need_gate_has_no_images(found, answers):
+async def test_a_query_below_the_need_gate_keeps_its_safe_relevant_images(found, answers):
     answers.need = 1.6
     selection = await search()
-    assert (selection.outcome, selection.images) == (ImageOutcome.NOT_NEEDED, [])
+    assert selection.outcome == ImageOutcome.NOT_NEEDED
+    assert titles(selection) == ["b.jpg", "d.jpg", "f.jpg", "a.jpg"]
+
+
+async def test_a_query_below_the_need_gate_with_no_relevant_image_is_still_not_needed(found, answers):
+    answers.need = 1.6
+    answers.relevance = dict.fromkeys(NAMES, 1.0)
+    assert (await search()).outcome == ImageOutcome.NOT_NEEDED
 
 
 async def test_no_relevant_image_is_none_relevant(found, answers):
