@@ -60,11 +60,10 @@ def run_benchmark(crawler, parameters=PARAMETERS):
 def test_each_setting_is_swept_with_the_others_at_the_best_found_so_far():
     # Tasks peak at 64, threads at 4 and blocking threads at 2, each independent of the others.
     def rate_of(settings):
-        return (
-            1000
-            - abs(settings["CRAWL_MAX_TASKS"] - 64)
-            - 100 * abs(settings["CRAWL_THREADS"] - 4)
-            - 100 * abs(settings["BLOCKING_THREADS"] - 2)
+        return 1000000 / (
+            (100 + abs(settings["CRAWL_MAX_TASKS"] - 64))
+            * (1 + abs(settings["CRAWL_THREADS"] - 4))
+            * (1 + abs(settings["BLOCKING_THREADS"] - 2))
         )
 
     crawler = fake_crawler(rate_of)
@@ -347,11 +346,11 @@ def test_main_runs_the_sweep_end_to_end_against_a_fake_compose_crawler(tmp_path,
     status = main(
         [
             "--tasks",
-            "16",
+            "28",
             "--threads",
-            "8",
+            "21",
             "--blocking-threads",
-            "4",
+            "12",
             "--warmup",
             "0s",
             "--duration",
@@ -362,10 +361,10 @@ def test_main_runs_the_sweep_end_to_end_against_a_fake_compose_crawler(tmp_path,
     )
 
     assert status == 0
-    assert started == [{"CRAWL_MAX_TASKS": "16", "CRAWL_THREADS": "8", "BLOCKING_THREADS": "4"}]
+    assert started == [{"CRAWL_MAX_TASKS": "28", "CRAWL_THREADS": "21", "BLOCKING_THREADS": "12"}]
     output = capsys.readouterr().out
     assert "RECOMMENDED" in output
-    assert "CRAWL_MAX_TASKS=16" in output
+    assert "CRAWL_MAX_TASKS=28" in output
 
 
 def test_the_tuned_defaults_are_the_crawlers_own():

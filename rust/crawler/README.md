@@ -7,6 +7,8 @@ root of the repository; the image is `mwmbl/crawler:stable` and is built by `Doc
 ## Configuration
 
 Every option is an environment variable as well as a flag; `mwmbl-crawl --help` lists them.
+When run with the root `docker-compose.yml`, Compose reads these values from the shell or
+the root `.env` file and passes them into the container; it does not create the `.env` file.
 
 Required:
 - `MWMBL_API_KEY` - the API key results are submitted with.
@@ -19,12 +21,14 @@ Optional:
 - `MWMBL_DEVICE_NAME` - the name this crawler shows as in your device list. Left unset or
   empty, a random one is generated and kept in the data directory. The machine's hostname is
   never used, since hostnames routinely carry their owner's name.
-- `CRAWL_MAX_TASKS` (default 16) - pages fetched at once.
-- `CRAWL_THREADS` (default 8) - threads of the async runtime doing network work.
-- `BLOCKING_THREADS` (default 4) - threads parsing downloaded pages.
+- `CRAWL_THREADS` (default 21) - Tokio runtime worker threads that drive the async crawler.
+- `BLOCKING_THREADS` (default 12) - maximum worker threads for blocking work such as parsing
+  pages.
+- `CRAWL_DELAY_SECONDS` (default 0.05) - minimum seconds per crawl scheduling loop
+  iteration; this is not a strict delay between individual requests.
 - `SUBMIT_MAX_TASKS` (default 4) - batches of results uploading at once.
-- `CRAWL_DELAY_SECONDS` (default 0.05) - minimum seconds between starting one fetch and the
-  next, across all sites.
+- `CRAWL_MAX_TASKS` (default 28) - maximum crawl jobs in flight, including fetching and
+  parsing pages.
 
 Data lives in `~/.mwmbl`: the bloom filter of URLs seen and domain links (`crawl-bloom-v2`,
 hundreds of megabytes), the device name and a health file touched on every submitted batch.
