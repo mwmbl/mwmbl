@@ -40,10 +40,10 @@ struct Cli {
     #[command(flatten)]
     crawler_params: CrawlerParams,
     /// number of async workers
-    #[arg(env = "CRAWL_THREADS", long, default_value = "8")]
+    #[arg(env = "CRAWL_THREADS", long, default_value = "21")]
     crawler_workers: usize,
     /// number of blocking workers (used for html parsing)
-    #[arg(env = "BLOCKING_THREADS", long, default_value = "4")]
+    #[arg(env = "BLOCKING_THREADS", long, default_value = "12")]
     blocking_workers: usize,
 }
 
@@ -61,8 +61,8 @@ pub struct CrawlerParams {
     /// their owner's real name.
     #[arg(env = "MWMBL_DEVICE_NAME", long, required = false)]
     device_name: Option<String>,
-    /// Seconds to wait between starting one fetch and the next. Each
-    /// domain is also limited to the Crawl-delay its robots.txt asks for, or 5 seconds.
+    /// Minimum seconds per crawl scheduling loop iteration, not a strict per-request delay.
+    /// Each domain also observes its robots.txt Crawl-delay, or 5 seconds.
     #[arg(env = "CRAWL_DELAY_SECONDS", long, default_value = "0.05", value_parser = parse_postive_f32)]
     crawl_delay_seconds: f32,
     /// The Mwmbl API the crawler submits results to and reads curated domains from.
@@ -76,7 +76,7 @@ pub struct CrawlerParams {
     #[arg(env = "SUBMIT_MAX_TASKS", long, default_value = "4")]
     max_submit_task: usize,
     /// maximum amount of simultaneous crawling task that can run at any point.
-    #[arg(env = "CRAWL_MAX_TASKS", long, default_value = "16")]
+    #[arg(env = "CRAWL_MAX_TASKS", long, default_value = "28")]
     max_crawl_task: usize,
     /// user home directory, used to derive data path
     #[arg(env = "HOME", long)]

@@ -18,12 +18,12 @@ services:
       - MWMBL_CONTACT_INFO=${MWMBL_CONTACT_INFO}
 
       # See `mwmbl-crawl --help`. Each has the crawler's own default.
-      # Threads running the crawl.
-      - CRAWL_THREADS=${CRAWL_THREADS:-8}
-      # Threads parsing pages.
-      - BLOCKING_THREADS=${BLOCKING_THREADS:-4}
-      # Pages fetched at once.
-      - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-16}
+      # Tokio runtime worker threads.
+      - CRAWL_THREADS=${CRAWL_THREADS:-21}
+      # Worker threads for blocking work such as page parsing.
+      - BLOCKING_THREADS=${BLOCKING_THREADS:-12}
+      # Crawl jobs in flight, including fetching and parsing.
+      - CRAWL_MAX_TASKS=${CRAWL_MAX_TASKS:-28}
       # Batches of results submitted at once.
       - SUBMIT_MAX_TASKS=${SUBMIT_MAX_TASKS:-4}
       - CRAWL_DELAY_SECONDS=${CRAWL_DELAY_SECONDS:-0.05}

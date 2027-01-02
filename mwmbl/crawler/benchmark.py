@@ -10,9 +10,9 @@ For each value it stops the crawler, starts it with the settings, lets it warm u
 pages it crawls in a fixed window. The crawler prints a `speed: N/s | queue N | crawled URL` line for
 each page it keeps, so the score is those lines in its container logs between two timestamps.
 
-Not tuned: CRAWL_DELAY_SECONDS, which caps how fast fetches start however large CRAWL_MAX_TASKS is
-and stays as your running crawler has it (set it to 0 first if it is the limit), and SUBMIT_MAX_TASKS. The
-per-site politeness (robots.txt, one request at a time per site) is not configurable at all.
+Not tuned: CRAWL_DELAY_SECONDS, which throttles the crawl scheduling loop and stays as your running
+crawler has it (set it to 0 first if it is the limit), and SUBMIT_MAX_TASKS. The per-site politeness
+(robots.txt, one request at a time per site) is not configurable at all.
 
 Run as `make optimize`, or `python3 benchmark.py` in the directory with the crawler's
 docker-compose.yml. MWMBL_API_KEY and MWMBL_CONTACT_INFO must be set in .env or the environment, as
@@ -59,9 +59,9 @@ class Parameter:
 
 
 PARAMETERS = (
-    Parameter("CRAWL_MAX_TASKS", "--tasks", 16, (8, 16, 32, 64, 128, 256)),
-    Parameter("CRAWL_THREADS", "--threads", 8, (2, 4, 8, 16)),
-    Parameter("BLOCKING_THREADS", "--blocking-threads", 4, (1, 2, 4, 8)),
+    Parameter("CRAWL_MAX_TASKS", "--tasks", 28, (8, 16, 28, 32, 64, 128, 256)),
+    Parameter("CRAWL_THREADS", "--threads", 21, (2, 4, 8, 16, 21)),
+    Parameter("BLOCKING_THREADS", "--blocking-threads", 12, (1, 2, 4, 8, 12)),
 )
 
 
